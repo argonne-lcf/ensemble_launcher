@@ -226,6 +226,31 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    `_wait_for_child_done` ends on `Done` *or* the child turning terminal, so the stop path
    never waits on a failed child.
 
+   **Child failure: one trigger, one handler.** Only the HB process declares a child dead:
+   it stopped pinging (`heartbeat_dead_threshold`), or never pinged within
+   `child_startup_timeout` of being registered (a failed launch). Its reports carry the
+   child's registration generation, so a report about a previous process is dropped and
+   can't touch the relaunch's events. The master never sets the dead events itself
+   (`comm.child_dead_event(id)` is read only). `_child_liveness_monitor` is the only code
+   that recovers a child, startup included (there is no retry loop in `_lazy_init`).
+   `_sync_with_child` only waits: for the first heartbeat or death. One monitor watches
+   one process: it makes one attempt (`scheduler.begin_recovery`, which counts
+   `Child.restarts`, reset on RUNNING) and ends, and the relaunched process gets a fresh
+   monitor from `_init_child`. Past `child_restart_retries` the child is given up on.
+   **Head-node health check** (`node_health_check`, off by default): a master checks only
+   its children's head nodes (each child checks its own children), with one command per
+   node, ssh by default (`orchestrator/node_health.py`, never mpiexec). The command runs
+   `orchestrator/node_check.py` (stdlib only, sent inline): imports, a TCP connect to
+   the master's HB address, free memory, all within `node_check_timeout`. Before launch,
+   `_check_child_heads` moves children off bad heads; on a death, `_recover_dead_child`
+   checks the head first, and a bad one is excluded and the child relaunched on its
+   other nodes (same id, wid and tasks: `_recover_dead_child` drops the head from the
+   removed record's `job_resource` before `reinstate_child`), or given up on if none is
+   left. Excluded nodes (`scheduler.exclude_nodes` ->
+   `ClusterResource.exclude_nodes`) are never placed again for the life of the process.
+   They are not checkpointed: a restarted master checks its children's heads again, so a
+   node that failed once gets a fresh chance.
+
    **Result routing is event driven on masters.** Every result batch -- streamed from a child,
    or made by `_fail_tasks` (`store.build_failed_results(idx, ...)`, which also returns the
    rows' handles) -- goes through `scheduler.queue_result(batch, idx=None)`: it looks the uids

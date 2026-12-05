@@ -46,6 +46,7 @@ from ensemble_launcher.scheduler.resource import (
 
 from .async_worker import AsyncWorker
 from .node import Node
+from .node_health import probe_nodes
 from ensemble_launcher.taskstore import TaskStore
 
 from .utils import (
@@ -263,6 +264,7 @@ class AsyncMaster(Node):
             send_retries=self._config.send_retries,
             send_timeout=self._config.send_timeout,
             io_process=self._config.comm_io_process,
+            child_startup_timeout=self._config.child_startup_timeout,
         )
         self.logger.info(f"{self.node_id}: Done with comm init")
 
@@ -353,13 +355,19 @@ class AsyncMaster(Node):
         nodes: restrict the layout to these nodes (e.g. recovered nodes on retry).
         """
         existing_ids = set(self._scheduler.state.children) if partial else set()
+        self._layout_children(partial=partial, nodes=nodes)
+        target_ids = set(self._scheduler.state.children) - existing_ids
+        return self._instantiate_children(target_ids)
+
+    def _layout_children(
+        self, partial: bool = False, nodes: Optional[JobResource] = None
+    ) -> None:
+        """Lay out children via the scheduler (no Node objects yet); see _create_children."""
         self._scheduler.create_children(
             self.level, self.node_id, reset=not partial, nodes=nodes
         )
         if not partial and not self._config.overload_orchestrator_core:
             self._apply_resource_headroom()
-        target_ids = set(self._scheduler.state.children) - existing_ids
-        return self._instantiate_children(target_ids)
 
     async def _init_child(self, child_id: str, child: Node) -> None:
         """Register a single child and start its per-child monitoring tasks.
@@ -804,17 +812,22 @@ class AsyncMaster(Node):
         )
         self.logger.info(f"Created {self._config.child_executor_name} executor")
 
-        # Create children: use restored assignment topology if available, else run policy.
+        # Lay out children: use restored assignment topology if available, else run policy.
         if ckpt_restored:
-            children = self._instantiate_children(set(self._scheduler.state.children))
             self.logger.info(
-                f"{self.node_id}: Recreated {len(children)} children from checkpoint: {list(children.keys())}"
+                f"{self.node_id}: Recreating {len(self._scheduler.state.children)} children "
+                f"from checkpoint"
             )
         else:
-            children = self._create_children()
-            self.logger.info(
-                f"{self.node_id}: Created {len(children)} children: {list(children.keys())}"
-            )
+            self._layout_children()
+        # Keep children off bad head nodes before any of them is launched.
+        await self._check_child_heads()
+        children = self._instantiate_children(set(self._scheduler.state.children))
+        self.logger.info(
+            f"{self.node_id}: Created {len(children)} children: {list(children.keys())}"
+        )
+        if not children:
+            raise RuntimeError(f"{self.node_id}: no child could be laid out on healthy nodes")
         for child_id, child in children.items():
             await self._init_child(child_id, child)
 
@@ -822,45 +835,21 @@ class AsyncMaster(Node):
         # once the child is running.
         self._scheduler.start()
 
-        # Launch and sync children, retrying failures up to 2 times
-        children_names = list(self._scheduler.state.children)
-        results = await self._launch_and_sync_children(children_names)
-        failed_names = [
-            name for name, r in zip(children_names, results) if r is not None
-        ]
-
-        max_retries = 3
-        for attempt in range(max_retries):
-            recover_tasks = []
-            for name in failed_names:
-                recover_tasks.append(self._recover_dead_child(name))
-            results = await asyncio.gather(*recover_tasks)
-
-            new_failed_names = []
-            for name, success in zip(failed_names, results):
-                if not success:
-                    new_failed_names.append(name)
-
-            failed_names = new_failed_names
-
-            if len(failed_names) == 0:
-                break
-
-        if failed_names:
-            self.logger.warning(
-                f"{self.node_id}: {len(failed_names)} children still failed after "
-                f"{max_retries} retries; giving up on them"
-            )
-            for name in failed_names:
-                self._give_up_on_child(name)
+        # Launch and sync children. A child that fails to come up is declared dead by the
+        # HB process (startup deadline), and its liveness monitor recovers it -- the same
+        # single path as a child dying later.
+        await self._launch_and_sync_children(list(self._scheduler.state.children))
 
         # Start global monitors: result senders, unplaced tasks, client/parent task updates,
         # status reporting and checkpointing.
         self._create_monitor_tasks()
 
-        # All children are launched and synced — signal each one that the master
-        # is ready so they can send Done when they finish.
+        # All children are launched and synced — signal each running one that the master
+        # is ready so they can send Done when they finish. A child still being recovered gets
+        # its Ready from its liveness monitor once it is running.
         for child_id in list(self._child_done_task.keys()):
+            if self._child_state(child_id) != ChildState.RUNNING:
+                continue
             await self._comm.send_message_to_child(
                 child_id, Ready(sender=self.node_id), retries=self._config.send_retries
             )
@@ -1096,31 +1085,34 @@ class AsyncMaster(Node):
         Returns:
             None if successful, Result object with exception if failed
         """
-        # Sync heartbeat with child
+        # Wait for the child's first heartbeat. This ends either way: the HB process declares
+        # a child that never pings dead after `child_startup_timeout`. Recovery is not done
+        # here -- the child's liveness monitor owns that.
         self.logger.debug(f"Syncing with child {child_id}")
-        if not await self._comm.sync_heartbeat_with_child(
-            child_id=child_id, timeout=600.0
-        ):
-            self.logger.error(f"Failed to sync heartbeat with child {child_id}")
+        dead = self._comm.child_dead_event(child_id)
+        if not await self._comm.sync_heartbeat_with_child(child_id=child_id):
+            self.logger.error(f"Child {child_id} died before its first heartbeat")
             return await self._get_child_exception(child_id)
         self.logger.info(f"Successfully synced heart beat with {child_id}")
-        child_dead_event = self._comm._child_dead_events.get(child_id, None)
-        if child_dead_event is not None and child_dead_event.is_set():
-            child_dead_event.clear()
 
         # Push the NodeUpdate and make sure it arrived; only then is the child RUNNING (and
-        # its sender free to send tasks): a child must have its nodes before its tasks.
+        # its sender free to send tasks): a child must have its nodes before its tasks. The
+        # child is alive (it pings), so keep trying until it is delivered or the child dies.
         if node_update is not None:
-            sent = await self._comm.send_message_to_child(
-                child_id, node_update, retries=self._config.send_retries
-            )
-            if not sent:
-                self.logger.error(f"{self.node_id}: NodeUpdate to {child_id} was not delivered")
-                failure = await self._get_child_exception(child_id)
-                if failure is None:
+            while True:
+                sent = await self._comm.send_message_to_child(
+                    child_id, node_update, retries=self._config.send_retries
+                )
+                if sent:
+                    break
+                if dead is None or dead.is_set():
+                    self.logger.error(f"{self.node_id}: {child_id} died before its NodeUpdate")
                     failure = Result(sender=child_id, data=[])
                     failure.exception = f"NodeUpdate to {child_id} was not delivered"
-                return failure
+                    return failure
+                self.logger.warning(
+                    f"{self.node_id}: NodeUpdate to {child_id} not delivered yet; retrying"
+                )
             self.logger.info(
                 f"{self.node_id}: Sent node update to {child_id} containing {len(node_update.nodes.nodes)} nodes"
             )
@@ -1762,47 +1754,50 @@ class AsyncMaster(Node):
             pass
 
     async def _child_liveness_monitor(self, child_id: str) -> None:
-        """Wait for child dead event and trigger recovery."""
-        while True:
-            try:
-                ev = self._comm._child_dead_events.get(child_id)
-                await ev.wait()
-                state = self._child_state(child_id)
-                if state in (None, ChildState.SUCCESS, ChildState.FAILED):
-                    return
-                self.logger.warning(
-                    f"{self.node_id}: Child {child_id} declared dead by HB process"
+        """The one place a dead child is handled. Waits for the HB process to declare this
+        child process dead (it stopped pinging, or never pinged within its startup
+        deadline), then gives up on it or makes one relaunch attempt.
+
+        One monitor watches one process: a relaunch starts a fresh monitor (`_init_child`)
+        on the new process's event, and this one ends. A relaunch that fails is therefore
+        noticed -- by the HB process -- and handled by that new monitor, so attempts never
+        overlap. The attempt count lives on the child's record and resets once it runs.
+        """
+        ev = self._comm.child_dead_event(child_id)
+        if ev is None:
+            return
+        try:
+            await ev.wait()
+        except asyncio.CancelledError:
+            return
+        child = self._scheduler.state.children.get(child_id)
+        if child is None or child.terminal:
+            return
+        self.logger.warning(f"{self.node_id}: Child {child_id} declared dead by HB process")
+        if not self._config.restart_children_on_failure:
+            self._give_up_on_child(child_id)
+            return
+        if child.restarts >= self._config.child_restart_retries:
+            self.logger.warning(
+                f"{self.node_id}: {child_id} failed {child.restarts} relaunches in a row"
+            )
+            self._give_up_on_child(child_id)
+            return
+        try:
+            attempt = self._scheduler.begin_recovery(child_id)
+            self.logger.info(
+                f"{self.node_id}: Relaunching {child_id} "
+                f"({attempt}/{self._config.child_restart_retries})"
+            )
+            if await self._recover_dead_child(child_id):
+                await self._comm.send_message_to_child(
+                    child_id, Ready(sender=self.node_id), retries=self._config.send_retries
                 )
-                if self._config.restart_children_on_failure:
-                    self._scheduler.transition(child_id, ChildState.RECOVERING)
-                    max_retries = 3
-                    success = False
-                    for i in range(max_retries):
-                        success = await self._recover_dead_child(child_id)
-                        if success:
-                            self.logger.info(
-                                f"Child recovered successfully after {i}/{max_retries} retries."
-                            )
-                            # Signal the recovered child that the master is ready.
-                            await self._comm.send_message_to_child(
-                                child_id,
-                                Ready(sender=self.node_id),
-                                retries=self._config.send_retries,
-                            )
-                            self.logger.info(
-                                f"{self.node_id}: Sent Ready to recovered child {child_id}"
-                            )
-                            # _init_child started a fresh monitor for the new process.
-                            return
-                    if not success:
-                        self._give_up_on_child(child_id)
-                        break
-                else:
-                    self._give_up_on_child(child_id)
-                    break
-            except Exception as e:
-                self.logger.warning(f"liveness monitor failed with Exception {e}")
-                await asyncio.sleep(10.0)
+                self.logger.info(f"{self.node_id}: Sent Ready to recovered child {child_id}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.logger.error(f"{self.node_id}: liveness monitor for {child_id} failed: {e}")
 
     def _give_up_on_child(self, child_id: str) -> None:
         """Mark a child FAILED for good -- whether it died running or never got running (a
@@ -1818,54 +1813,151 @@ class AsyncMaster(Node):
         )
         self._scheduler.transition(child_id, ChildState.FAILED, requeue=True)
 
+    # ------------------------------------------------------------------------
+    #                          Head-node health check
+    # ------------------------------------------------------------------------
+
+    def _own_head_node(self) -> Optional[str]:
+        nodes = self.init_nodes
+        return nodes.nodes[0] if nodes is not None and nodes.nodes else None
+
+    async def _bad_head_nodes(self, heads) -> set:
+        """Which of ``heads`` are bad: already known bad, or failing the health check now.
+        Newly found bad nodes are excluded from the cluster. This master's own head node is
+        never checked (we run on it)."""
+        heads = set(heads)
+        known = set(self._scheduler.excluded_nodes)
+        own = self._own_head_node()
+        to_check = [h for h in heads if h not in known and h != own]
+        cfg = self._config
+        found = await probe_nodes(
+            to_check,
+            address=self._comm.hb_address,
+            timeout=cfg.node_check_timeout,
+            cmd_template=cfg.node_check_cmd,
+            max_concurrent=cfg.node_check_max_concurrent,
+            slow_import=cfg.node_check_slow_import,
+            min_mem_frac=cfg.node_check_min_mem_frac,
+            logger=self.logger.getChild("health"),
+        ) if to_check else {}
+        if found:
+            self._scheduler.exclude_nodes(found)
+        return (heads & known) | set(found)
+
+    async def _check_child_heads(self) -> None:
+        """Before launch: move every laid-out child off a bad head node. A child on a bad
+        head drops that node (its next node becomes the head, checked in the next round); a
+        child with no node left is dropped. Children are not launched yet, so nothing is
+        torn down."""
+        if not self._config.node_health_check:
+            return
+        checked = set()
+        while True:
+            heads = {
+                cid: c.job_resource.nodes[0]
+                for cid, c in self._scheduler.state.children.items()
+                if c.job_resource is not None and c.job_resource.nodes
+            }
+            new = set(heads.values()) - checked
+            if not new:
+                return
+            bad = await self._bad_head_nodes(new)
+            checked |= new
+            if not bad:
+                return
+            for cid, head in heads.items():
+                if head not in bad:
+                    continue
+                removed = self._scheduler.remove_child(cid)
+                jr = removed.job_resource
+                if len(jr.nodes) <= 1:
+                    self._scheduler.abandon_child(removed)
+                    self.logger.warning(
+                        f"{self.node_id}: dropped {cid}: its head node {head} is bad and "
+                        f"no node is left"
+                    )
+                    continue
+                # Drop the head: the next node becomes it (checked in the next round).
+                removed.job_resource = JobResource(resources=jr.resources[1:], nodes=jr.nodes[1:])
+                if self._scheduler.reinstate_child(removed):
+                    self.logger.warning(
+                        f"{self.node_id}: {cid} moved off bad head node {head}"
+                    )
+
     async def _recover_dead_child(self, child_id: str) -> bool:
-        """Tear down a dead child and relaunch on the same resources."""
+        """Tear down a dead child and relaunch it. Returns True once the new process is
+        RUNNING. On False the child is either given up on (FAILED, or gone with its tasks
+        requeued), or relaunched and dead again -- which the HB process reports to the new
+        process's liveness monitor.
+
+        With the health check on, its head node is checked first: if it is bad, the node is
+        excluded and the child relaunched on its other nodes (same id, wid and tasks); a
+        child with no other node is given up on at once.
+        """
+        child = self._scheduler.state.children.get(child_id)
+        if child is None:
+            self.logger.error(f"{child_id} is not a child of {self.node_id}")
+            return False
+        bad_head = None
+        if self._config.node_health_check and child.job_resource.nodes:
+            head = child.job_resource.nodes[0]
+            if head in await self._bad_head_nodes([head]):
+                bad_head = head
+                if len(child.job_resource.nodes) <= 1:
+                    self.logger.warning(
+                        f"{self.node_id}: {child_id}'s only node {head} is bad"
+                    )
+                    self._give_up_on_child(child_id)
+                    return False
+                self.logger.warning(
+                    f"{self.node_id}: relaunching {child_id} without bad head node {head}"
+                )
+
+        self.logger.info(f"{self.node_id}: Recovering dead child {child_id}")
+        # Cancels the child's futures and tasks and removes it from the scheduler and comm;
+        # the removed record keeps its resources and unfinished tasks.
+        removed = await self._teardown_child(child_id)
+        if removed is None:
+            self.logger.error(f"{child_id} is not a child of {self.node_id}")
+            return False
         try:
-            self.logger.info(f"{self.node_id}: Recovering dead child {child_id}")
-
-            # Cancels the child's futures and tasks and removes it from the scheduler and
-            # comm; the removed record keeps its resources and unfinished tasks.
-            child = await self._teardown_child(child_id)
-            if child is None:
-                raise RuntimeError(f"{child_id} is not a child of {self.node_id}")
-
-            # Back on the same resources with the same tasks, READY so _launch_child can
-            # move it to RUNNING.
-            if not self._scheduler.reinstate_child(child):
+            if bad_head is not None:
+                # Drop the bad head: its next node becomes the head. It has other nodes
+                # (checked above), so something is left.
+                jr = removed.job_resource
+                removed.job_resource = JobResource(resources=jr.resources[1:], nodes=jr.nodes[1:])
+            # Back on its resources with the same tasks, READY.
+            if not self._scheduler.reinstate_child(removed):
+                # reinstate_child put its tasks back in the pool and placed them on the others.
                 self.logger.error(
-                    "Can't allocate the identical child resources while recovering"
-                )
-                # The child can't come back; reinstate_child put its tasks back in the pool
-                # and placed them on the others.
-                raise RuntimeError(
-                    "Can't allocate the identical child resources while recovering"
-                )
-            self.logger.info(f"Reallocated resources for {child_id}: {child.job_resource}")
-
-            # Instantiate a fresh child object — never reuse the old one since it
-            # carries stale asyncio.Event / comm state from the previous run, which
-            # causes pickling failures or immediate early-exit in the subprocess.
-            fresh_children = self._instantiate_children({child_id})
-            fresh_child_obj = fresh_children[child_id]
-
-            await self._init_child(child_id, fresh_child_obj)
-
-            self.logger.info(f"Completed init child {child_id}")
-
-            results = await self._launch_and_sync_children([child_id])
-            result = results[0]
-            if result is not None:
-                self.logger.error(
-                    f"{self.node_id}: Failed to recover child {child_id}: {result}"
+                    f"{self.node_id}: can't re-allocate {child_id}'s resources; its tasks "
+                    f"go to the other children"
                 )
                 return False
-            else:
-                self.logger.info(f"Completed launching and sync with child {child_id}")
-
-            return True
+            self.logger.info(f"Reallocated resources for {child_id}: {removed.job_resource}")
+            # A fresh child object: the old one carries stale asyncio.Event / comm state.
+            fresh_child_obj = self._instantiate_children({child_id})[child_id]
         except Exception as e:
             self.logger.error(f"{self.node_id}: Recovery failed for {child_id}: {e}")
+            if child_id not in self._scheduler.state.children:
+                self._scheduler.abandon_child(removed)
+            else:
+                self._give_up_on_child(child_id)
             return False
+
+        # From here the new process has its own liveness monitor: any failure to come up
+        # is reported by the HB process (startup deadline) and handled there.
+        await self._init_child(child_id, fresh_child_obj)
+        try:
+            result = (await self._launch_and_sync_children([child_id]))[0]
+        except Exception as e:
+            self.logger.error(f"{self.node_id}: Relaunch of {child_id} failed: {e}")
+            return False
+        if result is not None:
+            self.logger.error(f"{self.node_id}: Failed to recover child {child_id}: {result}")
+            return False
+        self.logger.info(f"Completed launching and sync with child {child_id}")
+        return True
 
     async def _parent_task_update_monitor(self) -> None:
         """Non-root master only: receive TaskUpdates from parent and route tasks to children."""

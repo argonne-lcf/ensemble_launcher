@@ -59,6 +59,8 @@ class Child:
     child_class: Optional[str] = None
     # --- runtime only: not checkpointed ---
     status: Optional["Status"] = None  # last Status message from the child
+    # Relaunches since it last reached RUNNING; the master gives up past its retry limit.
+    restarts: int = 0
     allocated: bool = False  # holds its cluster resources
     ready: asyncio.Event = field(default_factory=asyncio.Event)  # set once RUNNING
     done: asyncio.Event = field(default_factory=asyncio.Event)  # set once terminal

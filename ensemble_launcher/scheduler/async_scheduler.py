@@ -77,7 +77,8 @@ class AsyncChildrenScheduler(AsyncScheduler):
     _ALLOWED = {
         ChildState.READY: frozenset({ChildState.NOTREADY}),
         ChildState.RUNNING: frozenset({ChildState.READY, ChildState.RECOVERING}),
-        ChildState.RECOVERING: frozenset({ChildState.RUNNING}),
+        # READY too: a child can die before it ever reaches RUNNING (a failed launch).
+        ChildState.RECOVERING: frozenset({ChildState.READY, ChildState.RUNNING}),
         ChildState.FAILED: frozenset({ChildState.READY, ChildState.RUNNING, ChildState.RECOVERING}),
         ChildState.SUCCESS: frozenset({ChildState.RUNNING, ChildState.RECOVERING}),
     }
@@ -443,6 +444,7 @@ class AsyncChildrenScheduler(AsyncScheduler):
         if to is ChildState.RUNNING:
             child.done.clear()
             child.ready.set()
+            child.restarts = 0  # it came up: the retry limit counts consecutive failures
         elif child.terminal:
             self._free(child)
             child.done.set()
@@ -467,6 +469,29 @@ class AsyncChildrenScheduler(AsyncScheduler):
         self._free(child)
         return child
 
+    def begin_recovery(self, child_id: str) -> int:
+        """A dead child is about to be relaunched: move it to RECOVERING and count the
+        attempt. Returns how many relaunches it has had since it last reached RUNNING."""
+        self.transition(child_id, ChildState.RECOVERING)
+        child = self.state.children[child_id]
+        child.restarts += 1
+        return child.restarts
+
+    def abandon_child(self, child: Child) -> None:
+        """A removed child will not come back: place its unfinished tasks on the others."""
+        self.requeue(self.tasks.reassign(child.wid, UNASSIGNED))
+
+    def exclude_nodes(self, names) -> List[str]:
+        """Take bad nodes out of the cluster for the rest of this process: nothing is placed
+        on them again and children policies no longer see them. Not checkpointed: a
+        restarted master checks its nodes again. Returns the names newly excluded."""
+        return self.cluster.exclude_nodes(names)
+
+    @property
+    def excluded_nodes(self) -> frozenset:
+        """Nodes taken out of service by `exclude_nodes`."""
+        return self.cluster.excluded
+
     def reinstate_child(self, child: Child) -> bool:
         """Put a removed child back on its own resources (READY); its fresh outbox holds all
         its unfinished tasks, to be sent once the new process is ready. If its resources can't
@@ -475,7 +500,7 @@ class AsyncChildrenScheduler(AsyncScheduler):
         assert child.id not in self.state.children, "Remove the child before reinstating"
         allocated, resource = self.cluster.allocate(child.job_resource)
         if not allocated:
-            self.requeue(self.tasks.reassign(child.wid, UNASSIGNED))
+            self.abandon_child(child)
             return False
         child.job_resource = resource
         child.allocated = True

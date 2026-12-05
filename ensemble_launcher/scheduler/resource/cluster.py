@@ -257,6 +257,8 @@ class ClusterResource(ABC):
 
     def __init__(self, logger: Logger, nodes: JobResource):
         self.logger = logger
+        # Names of nodes found bad (`exclude_nodes`): never placed on, never handed back.
+        self._excluded: set = set()
         self.update_nodes(nodes)
 
     def update_nodes(self, nodes: JobResource):
@@ -277,6 +279,32 @@ class ClusterResource(ABC):
         self._row = {node.name: node for node in self._nodes}
         self._free_cpus = sum(node.ncpu_free for node in self._nodes)
         self._free_gpu_units = sum(sum(node.gpu_free) for node in self._nodes)
+        excluded, self._excluded = self._excluded, set()
+        self.exclude_nodes(excluded)
+
+    @property
+    def excluded(self) -> frozenset:
+        """Names of the nodes taken out of service by `exclude_nodes`."""
+        return frozenset(self._excluded)
+
+    def exclude_nodes(self, names) -> List[str]:
+        """Take nodes out of service for good (a bad node). Whatever is free on them is
+        taken now, and whatever is allocated on them is dropped when it is deallocated, so
+        nothing on them is ever placed again; `nodes` leaves them out. Unknown or already
+        excluded names are ignored. Returns the names newly excluded."""
+        newly = []
+        for name in names:
+            node = self._row.get(name)
+            if name in self._excluded or node is None:
+                continue
+            self._excluded.add(name)
+            _, ncpus, gpu_units = node.take(node.resource())
+            self._free_cpus -= ncpus
+            self._free_gpu_units -= gpu_units
+            newly.append(name)
+        if newly:
+            self.logger.warning(f"Excluded node(s) {newly} from the cluster")
+        return newly
 
     @property
     def free_cpus(self) -> int:
@@ -288,9 +316,10 @@ class ClusterResource(ABC):
 
     @property
     def nodes(self) -> Optional[JobResource]:
+        nodes = [node for node in self._nodes if node.name not in self._excluded]
         return JobResource(
-            resources=[node.resource() for node in self._nodes],
-            nodes=[node.name for node in self._nodes],
+            resources=[node.resource() for node in nodes],
+            nodes=[node.name for node in nodes],
         )
 
     @abstractmethod
@@ -312,6 +341,8 @@ class ClusterResource(ABC):
                 node = self._row.get(name)
                 if node is None:
                     self.logger.error(f"Node {name} not found in cluster")
+                    return None
+                if name in self._excluded:
                     return None
                 if not node.fits(req):
                     return None
@@ -338,7 +369,7 @@ class ClusterResource(ABC):
                 ncpus = req.cpu_count  # skip full nodes before resolving ids
                 fits = lambda node: node.ncpu_free >= ncpus and node.fits(req)
             for k in range(start, len(nodes)):
-                if fits(nodes[k]):
+                if fits(nodes[k]) and nodes[k].name not in self._excluded:
                     out.append((nodes[k], req))
                     start = k + 1
                     break
@@ -383,8 +414,9 @@ class ClusterResource(ABC):
         """
         key = self._heap_key(req)
         nodes = self._nodes
-        if key is None:  # asks for nothing: the first k nodes
-            return nodes[:k] if len(nodes) >= k else None
+        if key is None:  # asks for nothing: the first k nodes in service
+            usable = [node for node in nodes if node.name not in self._excluded][:k]
+            return usable if len(usable) == k else None
         ncpus, (whole, rem) = req.ncpus, _gpu_split(_request_units(req.ngpus))
         heap, in_heap = self._heap(key)
         found, set_aside = [], []
@@ -462,6 +494,8 @@ class LocalClusterResource(ClusterResource):
             for name, res in zip(job_resource.nodes, job_resource.resources)
         ]
         for node, cpus, gpus in freed:
+            if node.name in self._excluded:
+                continue  # a bad node: what was allocated on it is not handed out again
             node.give(cpus, gpus)
             self._free_cpus += cpus.bit_count()
             self._free_gpu_units += sum(gpus.values())
