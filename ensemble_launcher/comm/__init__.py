@@ -10,7 +10,6 @@ from .messages import (
     ResultBatch,
     Status,
     Stop,
-    StopType,
     TaskRequest,
     TaskUpdate,
 )
@@ -49,7 +48,6 @@ __all__ = [
     "IResultBatch",
     "Status",
     "Stop",
-    "StopType",
     "TaskRequest",
     "TaskUpdate",
     "NodeInfo",

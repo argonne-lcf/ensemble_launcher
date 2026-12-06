@@ -287,7 +287,7 @@ class AsyncMPIPoolExecutor:
                 sock.close()
         self._ctx.term()
 
-    async def ashutdown(self, wait: bool = True):
+    async def ashutdown(self, wait: bool = True, **kwargs):
         self.logger.info("ashutdown: starting")
 
         async def _send_shutdown():

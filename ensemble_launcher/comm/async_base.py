@@ -200,8 +200,10 @@ class AsyncComm:
         send_retries: int = 3,
         send_timeout: float = 5.0,
         io_process: bool = False,
+        child_startup_timeout: Optional[float] = None,
     ):
         self.logger = logger
+        self._child_startup_timeout = child_startup_timeout
         # Data connections (parent / children / clients) run their socket, ACKs and sends in a
         # process of their own (req_res only); heartbeats stay in process.
         self._io_process = io_process
@@ -251,6 +253,10 @@ class AsyncComm:
 
         self.parent_dead_event: Optional[asyncio.Event] = asyncio.Event()
         self._child_dead_events: Dict[str, asyncio.Event] = {}
+        # Bumped each time a child is (re-)added; HB reports carry it, so a report about a
+        # child's previous process can't touch the events of its relaunch.
+        self._child_generation: Dict[str, int] = {}
+        self._generation_counter: int = 0
 
         # Heartbeat state
         self._hb_process: Optional[multiprocessing.Process] = None
@@ -351,6 +357,8 @@ class AsyncComm:
         ## Add children
         for child_id in node_info.children_ids:
             if child_id not in self._hb_child_ready:
+                self._generation_counter += 1
+                self._child_generation[child_id] = self._generation_counter
                 self._hb_child_ready[child_id] = asyncio.Event()
                 self._child_dead_events[child_id] = asyncio.Event()
                 self._cache[child_id] = AsyncMessageRoutingQueue(
@@ -358,7 +366,9 @@ class AsyncComm:
                 )
                 if self._hb_control_queue is not None:
                     child_secret = node_info.children_secret_ids[child_id]
-                    self._hb_control_queue.put(("add_child", child_id, child_secret))
+                    self._hb_control_queue.put(
+                        ("add_child", child_id, child_secret, self._child_generation[child_id])
+                    )
                 elif self._hb_process_started:
                     self._hb_child_ready[child_id].set()
 
@@ -368,6 +378,7 @@ class AsyncComm:
             if child_id not in node_info.children_ids:
                 self._hb_child_ready.pop(child_id, None)
                 self._child_dead_events.pop(child_id, None)
+                self._child_generation.pop(child_id, None)
                 self._cache.pop(child_id, None)
                 if self._hb_control_queue is not None:
                     self._hb_control_queue.put(("remove_child", child_id))
@@ -498,6 +509,12 @@ class AsyncComm:
                 control_queue=self._hb_control_queue,
                 notify_queue=self._hb_notify_queue,
                 initial_children=initial_children if initial_children else None,
+                child_startup_timeout=self._child_startup_timeout,
+                initial_generations={
+                    c: self._child_generation[c]
+                    for c in initial_children
+                    if c in self._child_generation
+                },
             )
             self._hb_process = multiprocessing.Process(
                 target=hb_proc,
@@ -560,6 +577,12 @@ class AsyncComm:
                 f"{self._node_info.node_id}: HB watcher received {msg}, "
                 f"process alive={self._hb_process.is_alive() if self._hb_process else 'N/A'}"
             )
+            if kind in ("ready_child", "dead_child") and len(msg) > 2:
+                if msg[2] != self._child_generation.get(msg[1]):
+                    self.logger.info(
+                        f"{self._node_info.node_id}: dropping stale {kind} for {msg[1]}"
+                    )
+                    continue
             if kind == "ready_child":
                 child_id = msg[1]
                 ev = self._hb_child_ready.get(child_id)
@@ -612,14 +635,32 @@ class AsyncComm:
     async def sync_heartbeat_with_child(
         self, child_id: str, timeout: Optional[float] = None
     ) -> bool:
+        """Wait until the child's first heartbeat (True), or until the HB process declares
+        it dead -- e.g. it missed its startup deadline -- or ``timeout`` passes (False)."""
         ev = self._hb_child_ready.get(child_id)
         if ev is None:
             return True
+        dead = self._child_dead_events.get(child_id)
+        waits = [asyncio.ensure_future(ev.wait())]
+        if dead is not None:
+            waits.append(asyncio.ensure_future(dead.wait()))
         try:
-            await asyncio.wait_for(ev.wait(), timeout=timeout)
-            return True
-        except asyncio.TimeoutError:
-            return False
+            await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for w in waits:
+                w.cancel()
+        return ev.is_set() and not (dead is not None and dead.is_set())
+
+    def child_dead_event(self, child_id: str) -> Optional[asyncio.Event]:
+        """The event the HB process sets when it declares ``child_id`` dead (None if the
+        child is unknown). A child removed and added again gets a new event."""
+        return self._child_dead_events.get(child_id)
+
+    @property
+    def hb_address(self) -> Optional[str]:
+        """``host:port`` children send their heartbeats to (None before it is bound)."""
+        conns = self._hb_transport.get_server_connections()
+        return conns[0].address if conns else None
 
     # ------------------------------------------------------------------ #
     # Deserialization + dispatch                                          #

@@ -226,6 +226,32 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    `_wait_for_child_done` ends on `Done` *or* the child turning terminal, so the stop path
    never waits on a failed child.
 
+   **Child failure: one trigger, one handler.** Only the HB process declares a child dead:
+   it stopped pinging (`heartbeat_dead_threshold`), or never pinged within
+   `child_startup_timeout` of being registered (a failed launch). Its reports carry the
+   child's registration generation, so a report about a previous process is dropped and
+   can't touch the relaunch's events. The master never sets the dead events itself
+   (`comm.child_dead_event(id)` is read only). `_child_liveness_monitor` is the only code
+   that recovers a child, startup included (there is no retry loop in `_lazy_init`).
+   `_sync_with_child` only waits: for the first heartbeat or death. One monitor watches
+   one process: it makes one attempt (`scheduler.begin_recovery`, which counts
+   `Child.restarts`, reset on RUNNING) and ends, and the relaunched process gets a fresh
+   monitor from `_init_child`. Past `child_restart_retries` the child is given up on.
+   **Head-node health check** (`node_health_check`, off by default): a master checks only
+   its children's head nodes (each child checks its own children), with one command per
+   node, ssh by default (`orchestrator/node_health.py`, never mpiexec). The command runs
+   `orchestrator/node_check.py` (stdlib only, sent inline): imports, a TCP connect to
+   the master's HB address, free memory, all within `node_check_timeout`. It runs only
+   when a child dies (nothing is checked before the first launch: a bad head shows up as
+   a failed launch): `_recover_dead_child` checks the head first, and a bad one is
+   excluded and the child relaunched on its
+   other nodes (same id, wid and tasks: `_recover_dead_child` drops the head from the
+   removed record's `job_resource` before `reinstate_child`), or given up on if none is
+   left. Excluded nodes (`scheduler.exclude_nodes` ->
+   `ClusterResource.exclude_nodes`) are never placed again for the life of the process.
+   They are not checkpointed: a restarted master starts with none, so a node that failed
+   once gets a fresh chance.
+
    **Result routing is event driven on masters.** Every result batch -- streamed from a child,
    or made by `_fail_tasks` (`store.build_failed_results(idx, ...)`, which also returns the
    rows' handles) -- goes through `scheduler.queue_result(batch, idx=None)`: it looks the uids
@@ -256,10 +282,22 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    task-update monitor. A sub-master whose children policy has `layout_needs_tasks` (bin
    packing) takes its parent's first `TaskUpdate` before laying out children. No node decides
    by itself that it is finished: every node stops on its parent's `Stop`, its stop signal
-   (SIGTERM or `request_stop()`), or its parent dying. A master's `_wait_for_finish` is the
-   whole stop path, in order: stop condition -> propagate `Stop` -> every child's `Done` ->
-   drain the forwarders -> `_fail_unfinished` (everything still in the store, from
-   `scheduler.unfinished()`, via `_fail_tasks`) -> `_flush_results` -> final status + `Done`.
+   (SIGTERM or `request_stop()`), or its parent dying. **The rule: any stop closes
+   everything; results and `Done` go up only when the parent asked (`Stop`).** The root has
+   no parent, so its stop signal is the graceful one. `_wait_for_stop_condition` returns
+   `graceful`. Graceful, a master's `_wait_for_finish` goes: `Stop` to the children -> every
+   child's `Done` -> drain the forwarders -> `_fail_unfinished` (everything still in the
+   store, from `scheduler.unfinished()`, via `_fail_tasks`) -> `_flush_results` -> final
+   status + `Done` -> `stop()`. Otherwise (SIGTERM on a non-root node, parent dead) it sends
+   nothing, `stop()`s and exits 1; the parent resends its unfinished tasks to the relaunch.
+   Executor shutdown is one path too: SIGTERM, wait (`timeout`; a master passes
+   `child_stop_timeout`), then SIGKILL what is left -- so a child node closes itself and
+   removes its own scratch files. There is no `StopType`. A master shuts its executor down
+   **before** `_teardown_child`: cancelling an MPI child's future closes its process
+   transport, which kills it mid-stop (the old `.mpi_tmp` leak). `loop.run` restores the
+   SIGTERM/SIGINT handlers when the loop ends -- uvloop leaves its own installed, so a pool
+   process that ran a node would ignore SIGTERM. `tests/test_cluster_stop.py` checks that
+   `el.stop()` leaves no process (HB, IO, pool included) and no scratch dir.
    Batch mode lives only in
    `ensemble_launcher.py`: `run_batch(node)` awaits `node.wait_drained()` then calls
    `request_stop()`. Tests that run a node directly use `run_batch` too.

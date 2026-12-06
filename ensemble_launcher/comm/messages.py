@@ -1,4 +1,3 @@
-import enum
 import json
 import pickle
 import struct
@@ -22,11 +21,6 @@ from ensemble_launcher.ensemble.ensemble import (
     meta_row_values,
 )
 from ensemble_launcher.scheduler.resource import JobResource
-
-
-class StopType(enum.Enum):
-    TERMINATE = "terminate"
-    KILL = "kill"
 
 
 _MSG_REGISTRY: Dict[int, Type["Message"]] = {}
@@ -492,9 +486,10 @@ class Ready(Message):
 
 @dataclass
 class Stop(Message):
-    MSG_TYPE_ID: int = field(default=9, init=False, repr=False)
+    """The parent asks a child to stop: finish, send every result, then Done. (Any other
+    stop -- SIGTERM on a non-root node, the parent dying -- just closes the node.)"""
 
-    type: Optional[StopType] = None
+    MSG_TYPE_ID: int = field(default=9, init=False, repr=False)
 
 
 @dataclass

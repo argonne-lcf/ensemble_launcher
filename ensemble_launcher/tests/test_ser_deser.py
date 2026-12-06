@@ -65,7 +65,6 @@ from ensemble_launcher.comm.messages import (
     ResultBatch,
     Status,
     Stop,
-    StopType,
     TaskRequest,
     TaskUpdate,
     _MSG_REGISTRY,
@@ -338,19 +337,12 @@ class TestMetadataOnlyMessages:
         assert s2.tag == "gpu-pool"
 
     def test_stop_roundtrip(self):
-        s = Stop(type=StopType.TERMINATE)
+        s = Stop(sender="main")
         wire = s.to_bytes()
         s2 = Message.from_bytes(wire)
         assert isinstance(s2, Stop)
         s2.unpack()
-        assert s2.type == StopType.TERMINATE
-
-    def test_stop_kill(self):
-        s = Stop(type=StopType.KILL)
-        wire = s.to_bytes()
-        s2 = Message.from_bytes(wire)
-        s2.unpack()
-        assert s2.type == StopType.KILL
+        assert s2.sender == "main"
 
     def test_ready_roundtrip(self):
         r = Ready(sender="w0", receiver="main")
@@ -397,7 +389,7 @@ class TestFromBytesDispatch:
             (IResultBatch.from_results([_make_result()]), IResultBatch),
             (_make_task_update(), TaskUpdate),
             (Ready(sender="a"), Ready),
-            (Stop(type=StopType.KILL), Stop),
+            (Stop(sender="a"), Stop),
             (TaskRequest(ntasks=3), TaskRequest),
             (NodeRequest(), NodeRequest),
         ]

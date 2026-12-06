@@ -148,6 +148,25 @@ class LauncherConfig(BaseModel):
     overload_orchestrator_core: bool = True  # Setting this to false reserves the first core of the head compute node for EL orchestrator
 
     restart_children_on_failure: bool = True
+    child_restart_retries: int = 3  # Relaunches of a dead child (in a row, before it reaches RUNNING again) before giving up on it
+
+    child_startup_timeout: float = 120.0  # Seconds a launched child has to send its first heartbeat before it is declared dead
+    child_stop_timeout: float = 30.0  # Seconds a stopping master gives its child processes to exit after SIGTERM before killing them
+
+    # Head-node health check (opt in). When a child dies, its master checks the child's
+    # head node with one command (ssh by default):
+    # imports, a TCP connect back to this master, and free memory. A node that fails or
+    # does not answer within node_check_timeout is taken out of service for good.
+    # Off by default because the default command needs passwordless ssh between compute
+    # nodes, which not every site allows. Where ssh fails, every node looks bad (each dead
+    # child loses its head node, then is given up on), so turn this on only if it works,
+    # or set node_check_cmd.
+    node_health_check: bool = False
+    node_check_timeout: float = 15.0  # Seconds per node for the whole check (connect included)
+    node_check_cmd: Optional[List[str]] = None  # Template with {host}, {timeout}, {python}, {script}; None: ssh
+    node_check_max_concurrent: int = 32  # Nodes checked at once
+    node_check_slow_import: float = 10.0  # Imports slower than this mark the node slow (bad)
+    node_check_min_mem_frac: float = 0.1  # Fail the node if less than this fraction of memory is available
 
     result_buffer_size: int = (
         1000000  # Workers only: flush a destination's results early once this many are buffered

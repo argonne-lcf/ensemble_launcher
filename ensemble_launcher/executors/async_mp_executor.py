@@ -143,17 +143,35 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
 
         return asyncio.wrap_future(future)
 
-    def shutdown(self, wait=True, kill_workers=False, **kwargs):
-        """``kill_workers=True`` kills the pool's processes first, so a running task does not
-        hold up the shutdown (the worker passes it: it has already failed its running tasks).
-        Without it, running tasks are waited for -- the master's child executor runs each child
-        node as a task here, and killing it mid-stop would orphan that child's own pool."""
+    def shutdown(self, wait=True, kill_workers=False, timeout: float = 5.0, **kwargs):
+        """SIGTERM the pool's processes, wait up to ``timeout`` seconds for the running tasks
+        to finish, then kill the processes. A child node running here takes SIGTERM as its
+        close path and cleans up (its own pool included); once its task is done its process
+        is only an idle pool process, safe to kill. (Waiting for the process itself is not
+        enough: a SIGTERM that lands while the node is still stopping is taken by the node,
+        and the pool process outlives it.) ``kill_workers=True`` skips the wait: the worker
+        passes it, having already failed its running tasks."""
+        import time
+
         processes = dict(self._processes) if self._processes else {}
         kwargs.setdefault("cancel_futures", True)
-        if kill_workers:
-            for p in processes.values():
-                if p.is_alive():
-                    p.kill()
+        live = [p for p in processes.values() if p.is_alive()]
+        for p in live:
+            p.terminate()
+        deadline = time.monotonic() + (0.0 if kill_workers else timeout)
+        while time.monotonic() < deadline and any(p.is_alive() for p in live):
+            if not any(not w.future.done() for w in list(self._pending_work_items.values())):
+                break  # every task finished: what is left is idle
+            time.sleep(0.05)
+        stuck = [p for p in live if p.is_alive()]
+        if stuck and not kill_workers and time.monotonic() >= deadline:
+            self.logger.warning(
+                f"{len(stuck)} process(es) still running {timeout}s after SIGTERM; killing"
+            )
+        for p in stuck:
+            p.kill()
+        for p in stuck:
+            p.join(timeout=5.0)
         super().shutdown(wait=wait, **kwargs)
         for p in processes.values():
             if p.is_alive():
@@ -331,7 +349,7 @@ class AsyncLokyExecutor:
 
         return asyncio.wrap_future(future)
 
-    def shutdown(self, wait: bool = True, kill_workers: bool = False):
+    def shutdown(self, wait: bool = True, kill_workers: bool = False, **kwargs):
         self._executor.shutdown(wait=wait, kill_workers=kill_workers)
 
 
@@ -517,6 +535,6 @@ class AsyncPinnedExecutor:
 
         return asyncio.wrap_future(future)
 
-    def shutdown(self, wait: bool = True, kill_workers: bool = False):
+    def shutdown(self, wait: bool = True, kill_workers: bool = False, **kwargs):
         for pool in self._pools:
             pool.shutdown(wait=wait, kill_workers=kill_workers)
