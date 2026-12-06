@@ -1,5 +1,5 @@
 """Head-node health check: excluding bad nodes from the cluster, the check itself, the HB
-startup deadline, and how a master uses them at startup and when a child dies."""
+startup deadline, and how a master uses them when a child dies."""
 
 import asyncio
 import json
@@ -226,7 +226,7 @@ def test_no_startup_deadline_waits_forever():
 
 
 # ---------------------------------------------------------------------------
-# The master: startup and recovery
+# The master: recovery
 # ---------------------------------------------------------------------------
 
 
@@ -366,30 +366,3 @@ async def test_health_check_off_by_default(probes):
     await _die(m, "test.w0")
     assert probes.calls == [] and m.relaunched == [("test.w0", ["n0", "n1"])]
     await sched.stop()
-
-
-@pytest.mark.asyncio
-async def test_startup_moves_children_off_bad_heads(probes):
-    config, sched = _scheduler(nchildren=2, node_health_check=True)
-    m = AsyncMaster("test", config)
-    m.logger = logging.getLogger("test_node_health")
-    m._comm = _Comm()
-    m._scheduler = sched
-    sched.create_children(level=0, node_id="test")
-    probes.bad = {"n0", "n1"}
-    await m._check_child_heads()
-    # w0 lost n0, then n1 (its next head): dropped. w1 (n2, n3) kept.
-    assert list(sched.state.children) == ["test.w1"]
-    assert sched.state.children["test.w1"].job_resource.nodes == ["n2", "n3"]
-    assert sched.excluded_nodes == {"n0", "n1"}
-    assert probes.calls == [["n0", "n2"], ["n1"]]
-
-
-@pytest.mark.asyncio
-async def test_startup_check_is_skipped_when_off(probes):
-    config, sched = _scheduler(nchildren=2)
-    m = AsyncMaster("test", config)
-    m._scheduler = sched
-    sched.create_children(level=0, node_id="test")
-    await m._check_child_heads()
-    assert probes.calls == [] and len(sched.state.children) == 2

@@ -28,7 +28,6 @@ from ensemble_launcher.comm.messages import (
     ResultBatch,
     Status,
     Stop,
-    StopType,
     TaskUpdate,
 )
 from ensemble_launcher.config import LauncherConfig
@@ -355,19 +354,13 @@ class AsyncMaster(Node):
         nodes: restrict the layout to these nodes (e.g. recovered nodes on retry).
         """
         existing_ids = set(self._scheduler.state.children) if partial else set()
-        self._layout_children(partial=partial, nodes=nodes)
-        target_ids = set(self._scheduler.state.children) - existing_ids
-        return self._instantiate_children(target_ids)
-
-    def _layout_children(
-        self, partial: bool = False, nodes: Optional[JobResource] = None
-    ) -> None:
-        """Lay out children via the scheduler (no Node objects yet); see _create_children."""
         self._scheduler.create_children(
             self.level, self.node_id, reset=not partial, nodes=nodes
         )
         if not partial and not self._config.overload_orchestrator_core:
             self._apply_resource_headroom()
+        target_ids = set(self._scheduler.state.children) - existing_ids
+        return self._instantiate_children(target_ids)
 
     async def _init_child(self, child_id: str, child: Node) -> None:
         """Register a single child and start its per-child monitoring tasks.
@@ -723,9 +716,7 @@ class AsyncMaster(Node):
 
         # Store event loop for thread-safe event signaling from callbacks
         self._event_loop = asyncio.get_event_loop()
-        self._event_loop.add_signal_handler(
-            signal.SIGTERM, self._stop_signal_received.set
-        )
+        self._event_loop.add_signal_handler(signal.SIGTERM, self.request_stop)
 
         # create logger
         tick = time.perf_counter()
@@ -812,22 +803,17 @@ class AsyncMaster(Node):
         )
         self.logger.info(f"Created {self._config.child_executor_name} executor")
 
-        # Lay out children: use restored assignment topology if available, else run policy.
+        # Create children: use restored assignment topology if available, else run policy.
         if ckpt_restored:
+            children = self._instantiate_children(set(self._scheduler.state.children))
             self.logger.info(
-                f"{self.node_id}: Recreating {len(self._scheduler.state.children)} children "
-                f"from checkpoint"
+                f"{self.node_id}: Recreated {len(children)} children from checkpoint: {list(children.keys())}"
             )
         else:
-            self._layout_children()
-        # Keep children off bad head nodes before any of them is launched.
-        await self._check_child_heads()
-        children = self._instantiate_children(set(self._scheduler.state.children))
-        self.logger.info(
-            f"{self.node_id}: Created {len(children)} children: {list(children.keys())}"
-        )
-        if not children:
-            raise RuntimeError(f"{self.node_id}: no child could be laid out on healthy nodes")
+            children = self._create_children()
+            self.logger.info(
+                f"{self.node_id}: Created {len(children)} children: {list(children.keys())}"
+            )
         for child_id, child in children.items():
             await self._init_child(child_id, child)
 
@@ -1197,7 +1183,8 @@ class AsyncMaster(Node):
         return _wait()
 
     def request_stop(self) -> None:
-        """Stop this master the same way SIGTERM does."""
+        """Stop this master, as SIGTERM does. The root stops gracefully (it has no parent:
+        this is how its user asks); any other master just closes (see `_wait_for_finish`)."""
         self._stop_signal_received.set()
 
     # --------------------------------------------------------------------------
@@ -1258,32 +1245,28 @@ class AsyncMaster(Node):
     #                           Stop path (_wait_for_finish)
     # -------------------------------------------------------------------------
 
-    async def _wait_for_children_done(self, killed: bool) -> None:
+    async def _wait_for_children_done(self) -> None:
         """Wait for every child's Done -- including children a recovery in progress adds --
-        then stop the status reporter. After a KILL, children send nothing: cancel instead."""
-        if killed:
-            tasks = list(self._child_done_task.values())
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-        else:
-            seen: set = set()
-            while True:
-                new = set(self._child_done_task.values()) - seen
-                if new:
-                    seen.update(new)
-                    await asyncio.gather(*new, return_exceptions=True)
-                    continue  # recovery may have added more while we waited
-                # all_done is not set while any child is RECOVERING.
-                if self._all_children_done_event.is_set() and all(
-                    t.done() for t in self._child_done_task.values()
-                ):
-                    break
-                await asyncio.sleep(0.05)
+        then stop the status reporter."""
+        seen: set = set()
+        while True:
+            new = set(self._child_done_task.values()) - seen
+            if new:
+                seen.update(new)
+                await asyncio.gather(*new, return_exceptions=True)
+                continue  # recovery may have added more while we waited
+            # all_done is not set while any child is RECOVERING.
+            if self._all_children_done_event.is_set() and all(
+                t.done() for t in self._child_done_task.values()
+            ):
+                break
+            await asyncio.sleep(0.05)
         self.logger.info(f"{self.node_id}: All children are done")
+        await self._stop_reporter()
 
+    async def _stop_reporter(self) -> None:
         self._stop_reporting_event.set()
-        if self._reporting_task is not None:
+        if self._reporting_task is not None and not self._reporting_task.done():
             self._reporting_task.cancel()
             try:
                 await self._reporting_task
@@ -1844,46 +1827,6 @@ class AsyncMaster(Node):
             self._scheduler.exclude_nodes(found)
         return (heads & known) | set(found)
 
-    async def _check_child_heads(self) -> None:
-        """Before launch: move every laid-out child off a bad head node. A child on a bad
-        head drops that node (its next node becomes the head, checked in the next round); a
-        child with no node left is dropped. Children are not launched yet, so nothing is
-        torn down."""
-        if not self._config.node_health_check:
-            return
-        checked = set()
-        while True:
-            heads = {
-                cid: c.job_resource.nodes[0]
-                for cid, c in self._scheduler.state.children.items()
-                if c.job_resource is not None and c.job_resource.nodes
-            }
-            new = set(heads.values()) - checked
-            if not new:
-                return
-            bad = await self._bad_head_nodes(new)
-            checked |= new
-            if not bad:
-                return
-            for cid, head in heads.items():
-                if head not in bad:
-                    continue
-                removed = self._scheduler.remove_child(cid)
-                jr = removed.job_resource
-                if len(jr.nodes) <= 1:
-                    self._scheduler.abandon_child(removed)
-                    self.logger.warning(
-                        f"{self.node_id}: dropped {cid}: its head node {head} is bad and "
-                        f"no node is left"
-                    )
-                    continue
-                # Drop the head: the next node becomes it (checked in the next round).
-                removed.job_resource = JobResource(resources=jr.resources[1:], nodes=jr.nodes[1:])
-                if self._scheduler.reinstate_child(removed):
-                    self.logger.warning(
-                        f"{self.node_id}: {cid} moved off bad head node {head}"
-                    )
-
     async def _recover_dead_child(self, child_id: str) -> bool:
         """Tear down a dead child and relaunch it. Returns True once the new process is
         RUNNING. On False the child is either given up on (FAILED, or gone with its tasks
@@ -2032,13 +1975,9 @@ class AsyncMaster(Node):
 
         1. Stop global monitor tasks: status reporter, cluster client monitor
            (if cluster mode), and parent task-update monitor (if non-root).
-        2. Tear down each child — cancels the child's future, waits for the
-           scheduler to mark it done, and cancels its per-child result/status
-           monitor tasks.
-        3. Wait (up to 30 s) for ``_all_children_done_event`` to confirm every
-           child process has exited.
-        4. Close the comm layer and shut down the executor.
-        5. Export Perfetto profiling traces if profiling was enabled.
+        2. Tear down each child's bookkeeping.
+        3. Close the comm layer and shut down the executor: SIGTERM the child
+           processes (each closes itself), ``child_stop_timeout`` to exit, then kill.
         """
 
         if (
@@ -2118,32 +2057,29 @@ class AsyncMaster(Node):
         if self._policy_endpoint is not None:
             await self._policy_endpoint.stop()
 
-        # Tear down children and wait for them to be done
+        await self._stop_reporter()
+
+        # Shut the executor down first: SIGTERM the child processes (each closes itself and
+        # cleans up), then kill any still running after child_stop_timeout. Only then tear
+        # the children down -- cancelling a child's future closes its process transport,
+        # which kills the process in the middle of its own stop.
+        self.logger.info("Shutting down executor")
+        timeout = self._config.child_stop_timeout
+        if hasattr(self._executor, "ashutdown"):
+            await self._executor.ashutdown(timeout=timeout)
+        else:
+            await asyncio.to_thread(self._executor.shutdown, timeout=timeout)
+        self.logger.info("Done Shutting down executor")
+
         for child_name in list(self._scheduler.state.children):
             await self._teardown_child(child_name)
-
-        # Wait for all children to complete with timeout
-        try:
-            await asyncio.wait_for(self._all_children_done_event.wait(), timeout=30.0)
-            self.logger.info(f"{self.node_id}: All children have completed execution")
-        except asyncio.TimeoutError:
-            self.logger.warning(
-                f"{self.node_id}: Timeout waiting for children to complete"
-            )
 
         # write a final checkpoint
         if self._checkpointer is not None:
             await self._write_checkpoint()
             self.logger.info(f"{self.node_id}: Final checkpoint written")
 
-        # stop comm and executor
         await self._comm.close()
-        self.logger.info("Shutting down executor")
-        if hasattr(self._executor, "ashutdown"):
-            await self._executor.ashutdown()
-        else:
-            self._executor.shutdown()
-        self.logger.info("Done Shutting down executor")
 
         # Drop held task bytes and delete any offloaded segment files.
         if self._scheduler is not None:
@@ -2159,35 +2095,35 @@ class AsyncMaster(Node):
     # -------------------------------------------------------------------------
 
     async def _wait_for_finish(self) -> None:
-        """The master's one stop path, top to bottom.
+        """The master's one stop path. Any stop closes everything; results and Done go up
+        only when the parent asks for them.
 
         A master never decides by itself that it is finished. It stops on the first of: its
         parent's Stop, its stop signal (SIGTERM, or ``request_stop()`` -- EnsembleLauncher ends a
-        batch run this way once ``wait_drained()`` resolves), or its parent dying. Then it stops
-        its children, takes in what they sent, fails whatever is left, delivers every result,
-        and reports Done.
+        batch run this way once ``wait_drained()`` resolves), or its parent dying. The parent's
+        Stop -- or, on the root, its stop signal -- is graceful: stop the children, take in
+        what they sent, fail whatever is left, deliver every result, report Done. Anything else
+        sends nothing: `stop()` closes the node (SIGTERM to its children, which do the same)
+        and it exits; the parent resends its unfinished tasks to whatever replaces it.
         """
         import sys
 
-        received = await self._wait_for_stop_condition()
-        stop_type = await self._propagate_stop(received)
-        if received == StopType.KILL:
-            # Our parent wants us gone now: no result exchange, keep what we have on disk.
-            await self._wait_for_children_done(killed=True)
-            self._save_unsent_results()
+        graceful = await self._wait_for_stop_condition()
+        if not graceful:
+            self.logger.warning(f"{self.node_id}: Stopped without the parent's Stop; closing")
             await self.stop()
             sys.exit(1)
-        await self._wait_for_children_done(killed=stop_type == StopType.KILL)
+        await self._propagate_stop()
+        await self._wait_for_children_done()
         await self._drain_forwarders()
         self._fail_unfinished()
         await self._flush_results()
         await self._send_final_status_and_done()
 
-    async def _wait_for_stop_condition(self) -> Optional[StopType]:
-        """Wait for the first stop condition. Returns the Stop type the parent sent, if that
-        is what happened."""
+    async def _wait_for_stop_condition(self) -> bool:
+        """Wait for the first stop condition. Returns whether the stop is graceful: the
+        parent's Stop, or the root's stop signal."""
         stop_tasks: Dict[str, asyncio.Task] = {}
-        received_stop_type: List[Optional[StopType]] = [None]
 
         if self._comm.parent_dead_event is not None:
             stop_tasks["parent_dead"] = asyncio.create_task(
@@ -2196,17 +2132,12 @@ class AsyncMaster(Node):
         stop_tasks["stop_signal"] = asyncio.create_task(
             self._stop_signal_received.wait()
         )
-
         if self.parent is not None:
+            stop_tasks["parent_stop"] = asyncio.create_task(
+                self._comm.recv_message_from_parent(Stop, block=True)
+            )
 
-            async def _recv_stop_from_parent():
-                msg = await self._comm.recv_message_from_parent(Stop, block=True)
-                if msg is not None:
-                    received_stop_type[0] = msg.type
-
-            stop_tasks["parent_stop"] = asyncio.create_task(_recv_stop_from_parent())
-
-        _, pending = await asyncio.wait(
+        done, pending = await asyncio.wait(
             set(stop_tasks.values()), return_when=asyncio.FIRST_COMPLETED
         )
         for t in pending:
@@ -2215,30 +2146,30 @@ class AsyncMaster(Node):
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
-        return received_stop_type[0]
+        if self.parent is None:
+            return True
+        parent_stop = stop_tasks["parent_stop"]
+        return (
+            parent_stop in done
+            and not parent_stop.cancelled()
+            and parent_stop.exception() is None
+            and parent_stop.result() is not None
+        )
 
-    async def _propagate_stop(self, received: Optional[StopType]) -> Optional[StopType]:
-        """Stop the children: KILL if our parent died, the type our parent sent, else
-        TERMINATE. Returns what was sent (None if every child had already finished)."""
+    async def _propagate_stop(self) -> None:
+        """Ask every child to stop (they send their results, then Done)."""
         if self._all_children_done_event.is_set():
-            return None
-        if self._comm.parent_dead_event is not None and self._comm.parent_dead_event.is_set():
-            stop_type = StopType.KILL
-        elif received is not None:
-            stop_type = received
-        else:
-            stop_type = StopType.TERMINATE
-        self.logger.info(f"{self.node_id}: Propagating {stop_type.value} to children")
+            return
+        self.logger.info(f"{self.node_id}: Sending Stop to children")
         for child_id in list(self.children.keys()):
             try:
                 await self._comm.send_message_to_child(
                     child_id,
-                    Stop(sender=self.node_id, type=stop_type),
+                    Stop(sender=self.node_id),
                     retries=self._config.send_retries,
                 )
             except Exception:
                 pass
-        return stop_type
 
     async def run(self) -> ResultBatch:
         """Main entry point: initialise, wait for the stop path to finish, stop, return results.

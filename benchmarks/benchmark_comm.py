@@ -305,7 +305,7 @@ async def main(
                     await asyncio.wait_for(task, timeout=10.0)
                 except (asyncio.TimeoutError, Exception) as e:
                     logger.warning(f"MPI child {child_id} cleanup: {e}")
-            await executor.ashutdown(wait=True)
+            await executor.ashutdown()
         else:
             for child_id, p in processes.items():
                 p.join(timeout=10.0)

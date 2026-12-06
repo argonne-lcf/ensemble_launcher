@@ -599,11 +599,24 @@ class AsyncMPIExecutor(Executor):
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
             self._owns_tmp_dir = False
 
-    async def ashutdown(self, wait: bool = False) -> None:
-        """Async shutdown: kill process groups and await all asyncio tasks."""
-        force = not wait
+    async def ashutdown(self, timeout: float = 5.0) -> None:
+        """SIGTERM every process group, give the processes ``timeout`` seconds to exit, then
+        SIGKILL what is left. A child node takes SIGTERM as its close path and removes its
+        own scratch files, which a SIGKILL would leave behind."""
+        processes = [p for p in self._processes.values() if p.returncode is None]
+        for process in processes:
+            self._kill_process_group(process, force=False)
+        if processes and timeout > 0:
+            waits = [asyncio.ensure_future(p.wait()) for p in processes]
+            _, pending = await asyncio.wait(waits, timeout=timeout)
+            for w in pending:
+                w.cancel()
+            if pending:
+                self.logger.warning(
+                    f"{len(pending)} process(es) still running {timeout}s after SIGTERM; killing"
+                )
         for process in list(self._processes.values()):
-            self._kill_process_group(process, force)
+            self._kill_process_group(process, force=True)
             if process._transport is not None:
                 process._transport.close()
         if self._tasks:

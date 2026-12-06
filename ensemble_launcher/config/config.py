@@ -151,14 +151,16 @@ class LauncherConfig(BaseModel):
     child_restart_retries: int = 3  # Relaunches of a dead child (in a row, before it reaches RUNNING again) before giving up on it
 
     child_startup_timeout: float = 120.0  # Seconds a launched child has to send its first heartbeat before it is declared dead
+    child_stop_timeout: float = 30.0  # Seconds a stopping master gives its child processes to exit after SIGTERM before killing them
 
-    # Head-node health check (opt in). Before launching children, and when a child dies, a
-    # master checks each child's head node with one command per node (ssh by default):
+    # Head-node health check (opt in). When a child dies, its master checks the child's
+    # head node with one command (ssh by default):
     # imports, a TCP connect back to this master, and free memory. A node that fails or
     # does not answer within node_check_timeout is taken out of service for good.
     # Off by default because the default command needs passwordless ssh between compute
-    # nodes, which not every site allows. Where ssh fails, every node looks bad (all
-    # children dropped), so turn this on only if it works, or set node_check_cmd.
+    # nodes, which not every site allows. Where ssh fails, every node looks bad (each dead
+    # child loses its head node, then is given up on), so turn this on only if it works,
+    # or set node_check_cmd.
     node_health_check: bool = False
     node_check_timeout: float = 15.0  # Seconds per node for the whole check (connect included)
     node_check_cmd: Optional[List[str]] = None  # Template with {host}, {timeout}, {python}, {script}; None: ssh

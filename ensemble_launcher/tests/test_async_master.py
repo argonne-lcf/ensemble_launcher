@@ -624,7 +624,7 @@ async def _survivor_finishes_and_stop_path_returns(m, sched, cid):
     """The surviving child finishes and sends Done; the stop path's wait must return."""
     sched.finish_tasks(sched.tasks.assigned_to(sched.state.children[cid].wid))
     m._comm.done_sent.setdefault(cid, asyncio.Event()).set()
-    await asyncio.wait_for(m._wait_for_children_done(killed=False), timeout=5)
+    await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
 
 @pytest.mark.asyncio
@@ -713,7 +713,7 @@ async def test_done_while_holding_tasks_fails_them_and_stop_does_not_wait():
     assert held
     for cid in sched.state.children:
         m._comm.done_sent.setdefault(cid, asyncio.Event()).set()
-    await asyncio.wait_for(m._wait_for_children_done(killed=False), timeout=5)
+    await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
     assert all(
         c.state is ChildState.SUCCESS and not sched.tasks.count(c.wid)

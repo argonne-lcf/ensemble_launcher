@@ -25,7 +25,6 @@ from ensemble_launcher.comm.messages import (
     ResultBatch,
     Status,
     Stop,
-    StopType,
     TaskUpdate,
 )
 from ensemble_launcher.config import LauncherConfig
@@ -265,9 +264,7 @@ class AsyncWorker(Node):
         """
 
         self._event_loop = asyncio.get_running_loop()
-        self._event_loop.add_signal_handler(
-            signal.SIGTERM, self._stop_signal_received.set
-        )
+        self._event_loop.add_signal_handler(signal.SIGTERM, self.request_stop)
         # lazy logger creation
         tick = time.perf_counter()
         self._setup_logger()
@@ -1024,17 +1021,15 @@ class AsyncWorker(Node):
                 self.logger.info(f"Checkpoint loop failed with error {e}")
                 await asyncio.sleep(0.1)
 
-    async def _wait_for_stop_condition(self) -> None:
-        """Wait for the condition that ends this worker's execution loop.
+    async def _wait_for_stop_condition(self) -> bool:
+        """Wait for the condition that ends this worker's execution loop. Returns whether the
+        stop is graceful: results and Done go to the parent only when it asked (Stop).
 
-        A worker never decides by itself that it is finished. It stops on the first of:
-        1. Its stop signal — SIGTERM, or ``request_stop()`` (EnsembleLauncher ends a batch
-           run of a root worker this way once ``wait_drained()`` resolves).
-        2. Parent dead locally — consecutive send failures exceeded threshold.
-        3. Stop(TERMINATE/KILL) received from parent (non-root only).
+        A worker never decides by itself that it is finished. It stops on the first of: its
+        parent's Stop, its stop signal (SIGTERM, or ``request_stop()`` -- EnsembleLauncher ends
+        a batch run of a root worker this way once ``wait_drained()`` resolves), or its parent
+        dying. On the root the stop signal is graceful; on a child, only the parent's Stop is.
         """
-        import sys
-
         stop_tasks: Dict[str, asyncio.Task] = {}
 
         stop_tasks["stop_signal"] = asyncio.create_task(
@@ -1044,18 +1039,10 @@ class AsyncWorker(Node):
             stop_tasks["parent_dead"] = asyncio.create_task(
                 self._comm.parent_dead_event.wait()
             )
-
         if self.parent is not None:
-
-            async def _recv_stop_from_parent():
-                msg = await self._comm.recv_message_from_parent(Stop, block=True)
-                if msg.type == StopType.KILL:
-                    await self.stop()
-                    sys.exit(1)
-                elif msg.type == StopType.TERMINATE:
-                    return
-
-            stop_tasks["parent_stop"] = asyncio.create_task(_recv_stop_from_parent())
+            stop_tasks["parent_stop"] = asyncio.create_task(
+                self._comm.recv_message_from_parent(Stop, block=True)
+            )
 
         done, pending = await asyncio.wait(
             set(stop_tasks.values()), return_when=asyncio.FIRST_COMPLETED
@@ -1066,13 +1053,15 @@ class AsyncWorker(Node):
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
-
-        if (
-            self._comm.parent_dead_event is not None
-            and self._comm.parent_dead_event.is_set()
-        ):
-            await self.stop()
-            sys.exit(1)
+        if self.parent is None:
+            return True
+        parent_stop = stop_tasks["parent_stop"]
+        return (
+            parent_stop in done
+            and not parent_stop.cancelled()
+            and parent_stop.exception() is None
+            and parent_stop.result() is not None
+        )
 
     async def wait_drained(self) -> None:
         """Wait until every task this worker holds has finished. Reports; it never stops the
@@ -1083,7 +1072,8 @@ class AsyncWorker(Node):
         await self._scheduler.wait_for_completion()
 
     def request_stop(self) -> None:
-        """Stop this worker the same way SIGTERM does."""
+        """Stop this worker, as SIGTERM does. A root worker stops gracefully; a child just
+        closes (results go up only on its parent's Stop)."""
         self._stop_signal_received.set()
 
     # -------------------------------------------------------------------------
@@ -1281,20 +1271,25 @@ class AsyncWorker(Node):
     async def run(self) -> ResultBatch:
         """Main entry point: initialise, execute tasks, collect results, stop."""
         all_results = ResultBatch(sender=self.node_id)
+        graceful = True
         try:
             ##lazy init
             await self._lazy_init()
 
             self.logger.info("Started waiting for stop condition")
-            await self._wait_for_stop_condition()
-
-            if (
-                self._comm.parent_dead_event is None
-                or not self._comm.parent_dead_event.is_set()
-            ):
+            graceful = await self._wait_for_stop_condition()
+            if graceful:
                 all_results = await self._send_final_results_and_status()
+            else:
+                self.logger.warning(
+                    f"{self.node_id}: Stopped without the parent's Stop; closing"
+                )
         finally:
             await self.stop()
+        if not graceful:
+            import sys
+
+            sys.exit(1)
 
         self.logger.info(f"{self.node_id} stopped")
         return all_results
