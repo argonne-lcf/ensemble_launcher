@@ -83,6 +83,8 @@ async def test_closing_master_sends_nothing_and_exits():
     m._flush_results = must_not_run
     m._send_final_status_and_done = must_not_run
     m.request_stop()
+    # Awaited in this task, not through wait_for: before 3.12 wait_for runs it in a task of
+    # its own, and a SystemExit raised in a task escapes the event loop instead.
     with pytest.raises(SystemExit):
-        await asyncio.wait_for(m._wait_for_finish(), 5)
+        await m._wait_for_finish()
     assert calls == ["stop"]
