@@ -10,15 +10,17 @@ import socket
 import stat
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from ensemble_launcher.comm.hb import HeartBeatProcess
-from ensemble_launcher.comm.messages import Done, Ready, TaskUpdate
+from ensemble_launcher.comm.messages import Done, TaskUpdate
 from ensemble_launcher.config import LauncherConfig, PolicyConfig, SystemConfig
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.orchestrator import AsyncMaster, node_check
 from ensemble_launcher.orchestrator import async_master as async_master_mod
+from ensemble_launcher.orchestrator.child_manager import ChildEvent
 from ensemble_launcher.orchestrator.node_health import probe_nodes
 from ensemble_launcher.scheduler import AsyncChildrenScheduler, ChildState, SchedulerState
 from ensemble_launcher.scheduler.resource import JobResource, NodeResourceList
@@ -275,8 +277,8 @@ def probes(monkeypatch):
 
 async def _master(health=True, ntasks=6, **cfg):
     """A master with a real scheduler, two RUNNING children of two nodes each (n0,n1 and
-    n2,n3) holding the tasks, and no processes. Relaunching is faked: `relaunched` lists
-    the children relaunched, which come up RUNNING."""
+    n2,n3) holding the tasks, and no processes. The child manager is only its two queues:
+    `_die` reports a death and brings up what the master relaunched (`relaunched`)."""
     config, sched = _scheduler(node_health_check=health, **cfg)
     m = AsyncMaster("test", config)
     m.logger = logging.getLogger("test_node_health")
@@ -287,6 +289,7 @@ async def _master(health=True, ntasks=6, **cfg):
     sched.start()
     await sched._input.join()
     m._scheduler = sched
+    m._childmanager = SimpleNamespace(launch_q=asyncio.Queue(), events=asyncio.Queue())
     for cid in sched.state.children:
         sched.transition(cid, ChildState.RUNNING)
         m.children[cid] = _ChildInfo()
@@ -294,23 +297,31 @@ async def _master(health=True, ntasks=6, **cfg):
 
     async def init_child(cid, obj):
         m.children[cid] = _ChildInfo()
-        m._comm.events.pop(cid, None)  # a new process gets a new event
-
-    async def launch_and_sync(names):
-        for cid in names:
-            m.relaunched.append((cid, list(sched.state.children[cid].job_resource.nodes)))
-            sched.transition(cid, ChildState.RUNNING)
-        return [None] * len(names)
 
     m._init_child = init_child
-    m._launch_and_sync_children = launch_and_sync
     m._instantiate_children = lambda ids: {cid: object() for cid in ids}
     return m, sched
 
 
 async def _die(m, cid):
-    m._comm.child_dead_event(cid).set()
-    await asyncio.wait_for(m._child_liveness_monitor(cid), timeout=5)
+    """The manager reports ``cid`` dead; whatever the master relaunches comes up."""
+    consumer = asyncio.create_task(m._child_event_monitor())
+    try:
+        m._childmanager.events.put_nowait(ChildEvent(cid, False))
+        while cid not in m._recovery_tasks:
+            await asyncio.sleep(0)
+        await asyncio.wait_for(m._recovery_tasks.pop(cid), timeout=5)
+        q = m._childmanager.launch_q
+        while not q.empty():
+            for c in q.get_nowait():
+                m.relaunched.append((c, list(m._scheduler.state.children[c].job_resource.nodes)))
+                m._childmanager.events.put_nowait(ChildEvent(c, True))
+        while not m._childmanager.events.empty():
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -320,7 +331,6 @@ async def test_dead_child_on_healthy_head_comes_back_on_the_same_nodes(probes):
     await _die(m, cid)
     assert probes.calls == [["n0"]]
     assert m.relaunched == [(cid, ["n0", "n1"])]
-    assert (cid, Ready) in [(c, type(msg)) for c, msg in m._comm.sent]
     assert not sched.excluded_nodes
     await sched.stop()
 

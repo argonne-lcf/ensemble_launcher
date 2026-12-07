@@ -19,7 +19,6 @@ from ensemble_launcher.comm.messages import (
     Done,
     IResultBatch,
     NodeUpdate,
-    Ready,
     Result,
     ResultBatch,
     Status,
@@ -140,10 +139,6 @@ class AsyncWorker(Node):
         # delivered goes to ``{node}_results.bin``; anything undelivered for the parent
         # means no Done.
         self._result_senders: Dict[str, Sender] = {}
-
-        # Parent-ready handshake: set when parent sends a Ready message
-        self._parent_ready_event = asyncio.Event()
-        self._parent_ready_monitor_task: Optional[asyncio.Task] = None
 
         # Periodic checkpointing, on its own cadence rather than the status loop's. The
         # in-flight handle keeps a slow write from overlapping the next one.
@@ -568,10 +563,6 @@ class AsyncWorker(Node):
         if self.parent is None:
             return
 
-        # Start the task to detect parent ready, which is set when the parent init is done and is ready to accept results
-        self._parent_ready_monitor_task = asyncio.create_task(
-            self._parent_ready_monitor()
-        )
         # sync heart beat with parent
         if not await self._comm.sync_heartbeat_with_parent(timeout=1000.0):
             raise TimeoutError(f"{self.node_id}: Can't connect to parent")
@@ -745,18 +736,6 @@ class AsyncWorker(Node):
             client_id, msg = item
             if isinstance(msg, TaskUpdate):
                 self._update_tasks(msg, client_id=client_id)
-
-    async def _parent_ready_monitor(self) -> None:
-        """Wait for a Ready message from parent and set the parent-ready event."""
-        try:
-            msg = await self._comm.recv_message_from_parent(Ready, block=True)
-            if msg is not None:
-                self.logger.info(f"{self.node_id}: Received Ready from parent")
-                self._parent_ready_event.set()
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            self.logger.error(f"{self.node_id}: Parent ready monitor error: {e}")
 
     async def _node_update_monitor(self) -> None:
         """Receive NodeUpdate messages from parent and update resource allocation."""
@@ -1028,7 +1007,6 @@ class AsyncWorker(Node):
             self._node_update_task,
             self._client_handler_task,
             self._checkpoint_task,
-            self._parent_ready_monitor_task,
         ]:
             if task is not None and not task.done():
                 task.cancel()
@@ -1114,8 +1092,6 @@ class AsyncWorker(Node):
             done = False
             parent_sender = self._result_senders.get(self.parent.node_id)
             if parent_sender is None or parent_sender.all_sent():
-                self.logger.info(f"{self.node_id}: Waiting for Ready signal from parent")
-                await self._parent_ready_event.wait()
                 done = await self._comm.send_message_to_parent(
                     Done(sender=self.node_id), retries=self._config.send_retries
                 )

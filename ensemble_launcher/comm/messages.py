@@ -480,11 +480,6 @@ class NodeUpdate(Message):
 
 
 @dataclass
-class Ready(Message):
-    MSG_TYPE_ID: int = field(default=8, init=False, repr=False)
-
-
-@dataclass
 class Stop(Message):
     """The parent asks a child to stop: finish, send every result, then Done. (Any other
     stop -- SIGTERM on a non-root node, the parent dying -- just closes the node.)"""
@@ -520,7 +515,6 @@ all_messages = [
     ResultBatch,
     TaskUpdate,
     NodeUpdate,
-    Ready,
     Stop,
     TaskRequest,
     NodeRequest,

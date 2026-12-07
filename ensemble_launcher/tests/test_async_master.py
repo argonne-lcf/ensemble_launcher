@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 import logging
 import socket
 import time
@@ -10,7 +11,7 @@ import pytest
 from utils import echo, echo_stdout
 
 from ensemble_launcher.ensemble_launcher import run_batch
-from ensemble_launcher.comm.messages import Done, IResultBatch, Ready, Result, TaskUpdate
+from ensemble_launcher.comm.messages import Done, IResultBatch, Result, TaskUpdate
 from ensemble_launcher.helper_functions import get_nodes
 from ensemble_launcher.config import (
     LauncherConfig,
@@ -557,10 +558,9 @@ class _ChildInfo:
 
 
 class _RecoveryComm:
-    """Just enough comm for the liveness monitor, teardown and the Done wait."""
+    """Just enough comm for recovery, teardown and the Done wait."""
 
     def __init__(self):
-        self._child_dead_events = {}
         self.done_sent = {}  # child_id -> Event: set to make that child's Done arrive
         self.sent = []
 
@@ -568,9 +568,6 @@ class _RecoveryComm:
 
     def update_node_info(self, info):
         pass
-
-    def child_dead_event(self, child_id):
-        return self._child_dead_events.get(child_id)
 
     async def send_message_to_child(self, child_id, msg, retries=1):
         self.sent.append((child_id, msg))
@@ -606,10 +603,11 @@ async def _recovery_master(restart: bool, **config_kwargs):
     sched.start()
     await sched._input.join()
     m._scheduler = sched
+    # The child manager is only its two queues here: nothing is launched.
+    m._childmanager = SimpleNamespace(launch_q=asyncio.Queue(), events=asyncio.Queue())
     for cid in sched.state.children:
         sched.transition(cid, ChildState.RUNNING)
         m.children[cid] = _ChildInfo()  # what _init_child registers
-        m._comm._child_dead_events[cid] = asyncio.Event()
         m._child_done_task[cid] = asyncio.create_task(m._wait_for_child_done(cid))
     return m, sched
 
@@ -623,36 +621,31 @@ async def _survivor_finishes_and_stop_path_returns(m, sched, cid):
 
 @pytest.mark.asyncio
 async def test_child_reinstated_but_never_relaunched_is_failed_and_tasks_requeued():
-    """Recovery reinstates the child (READY) but its launch fails every time. Each new
-    process is declared dead in turn (the HB startup deadline) and handled by its own
-    monitor; past the retries it is FAILED, its tasks are on the other child, and the stop
-    path doesn't wait on it."""
+    """Recovery reinstates the child (READY) and relaunches it, but every new process is
+    reported dead (it never came up: the HB startup deadline). Past the retries it is FAILED,
+    its tasks are on the other child, and the stop path doesn't wait on it."""
     m, sched = await _recovery_master(restart=True)
     (cid_a, a), (cid_b, b) = sched.state.children.items()
     held = set(sched.tasks.uids(sched.tasks.assigned_to(a.wid)))
-    attempts = []
 
-    async def reinstated_but_launch_failed(child_id):
-        child = await m._teardown_child(child_id)
-        assert sched.reinstate_child(child)  # back READY on its resources
+    async def init_child(child_id, obj):  # registration and the Done wait only
         m.children[child_id] = _ChildInfo()
-        m._comm._child_dead_events[child_id] = asyncio.Event()  # the new process's event
         m._child_done_task[child_id] = asyncio.create_task(m._wait_for_child_done(child_id))
-        attempts.append(child_id)
-        return False
 
-    m._recover_dead_child = reinstated_but_launch_failed
+    m._init_child = init_child
+    m._instantiate_children = lambda ids: {cid: object() for cid in ids}
+    relaunches = []
     for _ in range(m._config.child_restart_retries + 1):
-        m._comm._child_dead_events[cid_a].set()  # this process is declared dead
-        await asyncio.wait_for(m._child_liveness_monitor(cid_a), timeout=5)
+        await asyncio.wait_for(m._recover_child(cid_a, "never came up"), timeout=5)
+        while not m._childmanager.launch_q.empty():
+            relaunches += list(m._childmanager.launch_q.get_nowait())
     await sched._input.join()
 
     a = sched.state.children[cid_a]  # the reinstated record
-    assert attempts == [cid_a] * m._config.child_restart_retries
+    assert relaunches == [cid_a] * m._config.child_restart_retries
     assert a.state is ChildState.FAILED and not sched.tasks.count(a.wid) and not a.allocated
     assert held <= set(sched.tasks.uids(sched.tasks.assigned_to(b.wid)))
     assert not sched.tasks.count(UNASSIGNED) and sched.unplaced.empty()
-    assert not any(isinstance(msg, Ready) for _, msg in m._comm.sent)
     await _survivor_finishes_and_stop_path_returns(m, sched, cid_b)
     await sched.stop()
 
@@ -662,8 +655,7 @@ async def test_dead_child_without_restarts_is_failed_and_stop_does_not_wait_for_
     m, sched = await _recovery_master(restart=False)
     (cid_a, a), (cid_b, b) = sched.state.children.items()
     held = set(sched.tasks.uids(sched.tasks.assigned_to(a.wid)))
-    m._comm._child_dead_events[cid_a].set()
-    await asyncio.wait_for(m._child_liveness_monitor(cid_a), timeout=5)
+    await asyncio.wait_for(m._recover_child(cid_a, None), timeout=5)
     await sched._input.join()
 
     assert a.state is ChildState.FAILED and not sched.tasks.count(a.wid)

@@ -3,7 +3,7 @@
 The interesting failure modes are all on the wire. A ``LauncherConfig`` is serialised with
 ``model_dump_json``, embedded in a dict that is passed through ``json.dumps(..., default=str)``,
 written to a temp file, and rebuilt in a freshly-spawned child process with
-``model_validate_json`` (``AsyncMaster.asdict`` / ``_launch_child`` / ``AsyncMaster.fromdict``).
+``model_validate_json`` (``AsyncMaster.asdict`` / ``ChildManager._launch_children`` / ``AsyncMaster.fromdict``).
 Anything that survives an in-process round trip but not that one shows up as a wrong executor
 argument inside a worker, far from the config that caused it -- so every test here goes through
 :func:`_through_the_wire`.

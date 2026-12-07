@@ -90,23 +90,3 @@ class AsyncWorkStealingMaster(AsyncMaster):
             f"{self.node_id}: Work-stealing mode — {self._scheduler.tasks.count(UNASSIGNED)} "
             f"tasks in the pool"
         )
-
-    async def _relaunch_children(self) -> None:
-        """Create, launch, and sync a fresh set of children."""
-        try:
-            children = self._create_children()
-            self.logger.info(
-                f"{self.node_id}: Created {len(children)} new children for relaunching"
-            )
-            for child_id, child in children.items():
-                await self._init_child(child_id, child)
-            child_names = list(children.keys())
-            results = await self._launch_and_sync_children(child_names)
-            for child_id, result in zip(child_names, results):
-                if result is not None:
-                    self.logger.error(
-                        f"{self.node_id}: Failed to sync with relaunched child {child_id}: {result.exception}"
-                    )
-                    await self._teardown_child(child_id)
-        except Exception as e:
-            self.logger.error(f"{self.node_id}: Error during relaunch: {e}")

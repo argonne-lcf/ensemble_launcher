@@ -60,7 +60,6 @@ from ensemble_launcher.comm.messages import (
     Message,
     NodeRequest,
     NodeUpdate,
-    Ready,
     Result,
     ResultBatch,
     Status,
@@ -344,14 +343,6 @@ class TestMetadataOnlyMessages:
         s2.unpack()
         assert s2.sender == "main"
 
-    def test_ready_roundtrip(self):
-        r = Ready(sender="w0", receiver="main")
-        wire = r.to_bytes()
-        r2 = Message.from_bytes(wire)
-        assert isinstance(r2, Ready)
-        r2.unpack()
-        assert r2.sender == "w0"
-
     def test_task_request_roundtrip(self):
         tr = TaskRequest(sender="w0", receiver="main", ntasks=5)
         wire = tr.to_bytes()
@@ -388,7 +379,6 @@ class TestFromBytesDispatch:
             (_make_result_batch(1), ResultBatch),
             (IResultBatch.from_results([_make_result()]), IResultBatch),
             (_make_task_update(), TaskUpdate),
-            (Ready(sender="a"), Ready),
             (Stop(sender="a"), Stop),
             (TaskRequest(ntasks=3), TaskRequest),
             (NodeRequest(), NodeRequest),

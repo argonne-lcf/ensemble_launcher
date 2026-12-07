@@ -557,7 +557,6 @@ def _finishing_worker(behavior, **config):
     """A worker ready for `_send_final_results_and_status`: a parent, no tasks left."""
     w = _make_flush_worker(behavior, **config)
     w._scheduler = _StubTaskScheduler()
-    w._parent_ready_event.set()
     return w
 
 

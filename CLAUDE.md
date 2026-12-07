@@ -104,7 +104,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    is cancelled before the socket closes, so our own close is never reported. `AsyncComm` does
    not use it yet; `ClusterClient` does.
    Messages are typed dataclasses in `comm/messages.py`: `Message`, `Status`, `Result`,
-   `ResultBatch`, `IResultBatch`, `TaskUpdate`, `NodeUpdate`, `Ready`, `Stop`, `Done`, `TaskRequest`,
+   `ResultBatch`, `IResultBatch`, `TaskUpdate`, `NodeUpdate`, `Stop`, `Done`, `TaskRequest`,
    `NodeRequest`. (Heartbeats are not a message type — they live in `comm/hb.py` as
    `HeartBeatProcess`.)
 
@@ -233,21 +233,33 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    `child_startup_timeout` of being registered (a failed launch). Its reports carry the
    child's registration generation, so a report about a previous process is dropped and
    can't touch the relaunch's events. The master never sets the dead events itself
-   (`comm.child_dead_event(id)` is read only). `_child_liveness_monitor` is the only code
-   that recovers a child, startup included (there is no retry loop in `_lazy_init`).
-   `_sync_with_child` only waits: for the first heartbeat or death. One monitor watches
-   one process: it makes one attempt (`scheduler.begin_recovery`, which counts
-   `Child.restarts`, reset on RUNNING) and ends, and the relaunched process gets a fresh
-   monitor from `_init_child`. Past `child_restart_retries` the child is given up on.
+   (`comm.child_dead_event(id)` is read only).
+   **Child processes are the `ChildManager`'s** (`orchestrator/child_manager.py`): it owns
+   the child executor and talks to the master only through two queues. The master puts
+   child `Node` objects on `launch_q` (a batch; a relaunch is a batch of one, with a fresh
+   object); the manager launches them (`_launch_children`: one submit each, or with
+   `async_mpi` one mpiexec per group, one rank per child, all reading one
+   `{host: [child dict, ...]}` file) and runs one `_up` task per process: wait for the first
+   heartbeat, deliver the `NodeUpdate`, report `ChildEvent(id, alive=True)`, then wait for
+   the dead event and report `alive=False` (both sync steps also end on the dead event, so a
+   child that never comes up is reported dead at its startup deadline; a launch error is
+   only logged). It never touches the scheduler or the master's `children`: the master
+   registers a child with the comm (`_init_child`, before the launch) and unregisters it
+   (`_teardown_child`). The master's one consumer, `_child_event_monitor`, moves an up child
+   to RUNNING and starts `_recover_child` (a task each) for a dead one -- the only code that
+   recovers a child, startup included. One call makes one attempt
+   (`scheduler.begin_recovery`, which counts `Child.restarts`, reset on RUNNING); the new
+   process is reported like any other. Past `child_restart_retries` the child is given up on.
+   `_lazy_init` does not wait for children to come up.
    **Head-node health check** (`node_health_check`, off by default): a master checks only
    its children's head nodes (each child checks its own children), with one command per
    node, ssh by default (`orchestrator/node_health.py`, never mpiexec). The command runs
    `orchestrator/node_check.py` (stdlib only, sent inline): imports, a TCP connect to
    the master's HB address, free memory, all within `node_check_timeout`. It runs only
    when a child dies (nothing is checked before the first launch: a bad head shows up as
-   a failed launch): `_recover_dead_child` checks the head first, and a bad one is
+   a failed launch): `_recover_child` checks the head first, and a bad one is
    excluded and the child relaunched on its
-   other nodes (same id, wid and tasks: `_recover_dead_child` drops the head from the
+   other nodes (same id, wid and tasks: `_recover_child` drops the head from the
    removed record's `job_resource` before `reinstate_child`), or given up on if none is
    left. Excluded nodes (`scheduler.exclude_nodes` ->
    `ClusterResource.exclude_nodes`) are never placed again for the life of the process.
@@ -284,7 +296,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    task's done-callback. Items are marked done only on delivery (or drop), so
    `outbox.join()` / `flush(timeout)` mean "delivered" (a flush does not linger). `close()` stops it for good (a resend
    still on its timer does nothing); `unsent()` gives what was never delivered, for
-   `{node}_results.bin`. One-off sends (`NodeUpdate`, final `Status`, `Done`, `Ready`) don't
+   `{node}_results.bin`. One-off sends (`NodeUpdate`, final `Status`, `Done`) don't
    use it.
 
    **`Done`, not a final `ResultBatch`.** A node streams every result, and when it finishes it
@@ -312,9 +324,11 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    nothing, `stop()`s and exits 1; the parent resends its unfinished tasks to the relaunch.
    Executor shutdown is one path too: SIGTERM, wait (`timeout`; a master passes
    `child_stop_timeout`), then SIGKILL what is left -- so a child node closes itself and
-   removes its own scratch files. There is no `StopType`. A master shuts its executor down
-   **before** `_teardown_child`: cancelling an MPI child's future closes its process
-   transport, which kills it mid-stop (the old `.mpi_tmp` leak). `loop.run` restores the
+   removes its own scratch files. There is no `StopType`. A master stops recovering first (its
+   event consumer and recovery tasks), then `ChildManager.close()` shuts the executor down
+   and only then cancels futures, all **before** `_teardown_child`: cancelling an MPI
+   child's future closes its process transport, which kills it mid-stop (the old `.mpi_tmp`
+   leak). `loop.run` restores the
    SIGTERM/SIGINT handlers when the loop ends -- uvloop leaves its own installed, so a pool
    process that ran a node would ignore SIGTERM. `tests/test_cluster_stop.py` checks that
    `el.stop()` leaves no process (HB, IO, pool included) and no scratch dir.
@@ -365,6 +379,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
 
 4. **Orchestrator** (`ensemble_launcher/orchestrator/`) — the master/worker tree:
    - `AsyncMaster` — manages a layer of children (sub-masters or workers); the root is always named `"main"`.
+   - `ChildManager` — the master's child processes: child executor, launch, up/dead reports (see "Child failure").
    - `AsyncWorker` — leaf node that executes tasks using a task executor.
    - `AsyncWorkStealingMaster` / `AsyncWorkStealingWorker` — work-stealing variant (enabled via `LauncherConfig.enable_workstealing`).
    - `ClusterClient` — connects to a running cluster via checkpoint directory to submit tasks and retrieve `concurrent.futures.Future`s.

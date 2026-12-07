@@ -138,7 +138,7 @@ class LauncherConfig(BaseModel):
     )
 
     req_res: bool = True  # Enable ACK-based guaranteed delivery
-    send_retries: int = 10  # Retries on ACK timeout for one-shot control messages (Ready, Stop, NodeUpdate, Done); req_res=True only
+    send_retries: int = 10  # Retries on ACK timeout for one-shot control messages (Stop, NodeUpdate, Done); req_res=True only
     max_inflight_flushes: int = 1  # Max result sends in flight per destination (masters and workers)
     max_inflight_task_sends: int = 1  # Max TaskUpdates in flight per child; a failed send is resent in its slot
     assign_chunk_size: int = 4096  # Masters place tasks this many at a time, yielding to the event loop between chunks
