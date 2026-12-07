@@ -1099,6 +1099,12 @@ class AsyncMaster(Node):
                 self.logger.warning(
                     f"{self.node_id}: NodeUpdate to {child_id} not delivered yet; retrying"
                 )
+                # Wait an ACK timeout before retrying (an unreachable peer fails at once, so
+                # no wait spins); stop waiting early if the child dies meanwhile.
+                try:
+                    await asyncio.wait_for(dead.wait(), timeout=self._config.send_timeout)
+                except asyncio.TimeoutError:
+                    pass
             self.logger.info(
                 f"{self.node_id}: Sent node update to {child_id} containing {len(node_update.nodes.nodes)} nodes"
             )
@@ -1541,11 +1547,10 @@ class AsyncMaster(Node):
             f"Failed to send IResultBatch of size {msg.nresults} to {dest}"
             f"{f' ({exc})' if exc else ''}, resending"
         )
-        # Same slot, so nothing newer overtakes it. A send that raised failed at once, so
-        # wait an ACK timeout first rather than spin.
-        delay = self._config.send_timeout if exc is not None else 0.0
+        # Same slot, so nothing newer overtakes it. Always wait an ACK timeout before
+        # resending: an unreachable peer fails at once, so resending without a wait spins.
         asyncio.get_running_loop().call_later(
-            delay, self._schedule_result_flush, dest, msg, nitems, window
+            self._config.send_timeout, self._schedule_result_flush, dest, msg, nitems, window
         )
 
     async def _flush_results(self) -> None:
@@ -1655,11 +1660,10 @@ class AsyncMaster(Node):
                 f"Send to {child_id} failed (state={state}){f' ({exc})' if exc else ''}, "
                 f"resending {msg.ntasks} tasks"
             )
-            # Same slot, so nothing newer overtakes it. A send that raised failed at once,
-            # so wait an ACK timeout first rather than spin.
-            delay = self._config.send_timeout if exc is not None else 0.0
+            # Same slot, so nothing newer overtakes it. Always wait an ACK timeout before
+            # resending: an unreachable peer fails at once, so resending without a wait spins.
             asyncio.get_running_loop().call_later(
-                delay, self._schedule_task_flush, child_id, msg, idx, window
+                self._config.send_timeout, self._schedule_task_flush, child_id, msg, idx, window
             )
             return
         window.release()
