@@ -20,6 +20,7 @@ from ensemble_launcher.config import (
 )
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.orchestrator import AsyncMaster
+from ensemble_launcher.orchestrator.sender import Outgoing
 from ensemble_launcher.scheduler.child_state import ChildState
 from ensemble_launcher.scheduler.state import Child, SchedulerState
 from ensemble_launcher.taskstore import UNASSIGNED, SegmentTaskStore
@@ -275,12 +276,11 @@ def _make_flush_master(behavior, **config):
 
 
 def _start_sender(m, child_id, ready=True):
-    """What _init_child does for a child's sending: a window and a sender task."""
+    """What _init_child does for a child's sending: start its task sender."""
     child = m._scheduler.state.children.get(child_id)
-    m._task_window[child_id] = asyncio.Semaphore(m._config.max_inflight_task_sends)
     if ready:
         child.ready.set()
-    m._child_sender_task[child_id] = asyncio.create_task(m._child_sender(child_id))
+    m._start_task_sender(child_id)
     return child
 
 
@@ -297,12 +297,8 @@ def _queue_tasks(m, child_id, *task_ids):
 
 
 async def _stop_senders(m):
-    for t in list(m._child_sender_task.values()):
-        t.cancel()
-    for inflight in m._task_flush_inflight.values():
-        for t in inflight:
-            t.cancel()
-    await asyncio.sleep(0)
+    for sender in m._task_senders.values():
+        await sender.close()
 
 
 def _names(m, uids):
@@ -333,9 +329,9 @@ async def test_task_flush_slow_child_does_not_delay_fast_child():
 
     start = time.monotonic()
     await _wait_until(lambda: [d for d, _ in m._comm.sent].count("B") == 1
-                      and not m._task_flush_inflight.get("B"))  # fmt: skip
+                      and not m._task_senders["B"].inflight)  # fmt: skip
     assert time.monotonic() - start < 1.0
-    assert m._task_flush_inflight["A"]  # A's send is still out
+    assert m._task_senders["A"].inflight  # A's send is still out
     await _stop_senders(m)
 
 
@@ -363,7 +359,7 @@ async def test_task_flush_default_window_is_one():
     _queue_tasks(m, "A", "t1")
     await _wait_until(lambda: m._comm.active == 1)
     gate.set()
-    await _wait_until(lambda: len(m._comm.sent) == 2 and not m._task_flush_inflight["A"])
+    await _wait_until(lambda: len(m._comm.sent) == 2 and not m._task_senders["A"].inflight)
     assert m._comm.max_active == 1
     assert [_names(m, msg.uids()) for _, msg in m._comm.sent] == [["t0"], ["t1"]]
     await _stop_senders(m)
@@ -379,10 +375,10 @@ async def test_task_flush_window_cap():
 
     await _wait_until(lambda: m._comm.active == 2)
     await asyncio.sleep(0.05)
-    assert len(m._task_flush_inflight["A"]) == 2
+    assert m._task_senders["A"].inflight == 2
 
     gate.set()
-    await _wait_until(lambda: len(m._comm.sent) == 5 and not m._task_flush_inflight["A"])
+    await _wait_until(lambda: len(m._comm.sent) == 5 and not m._task_senders["A"].inflight)
     assert m._comm.max_active == 2
     assert [msg.ntasks for _, msg in m._comm.sent] == [1, 1, 1, 1, 1]  # items sent as is
     assert sorted(m._scheduler.delivered_idx) == m._scheduler.tasks.assigned_to(child.wid).tolist()
@@ -397,7 +393,7 @@ async def test_failed_task_update_resent_as_same_object(first):
     _queue_tasks(m, "A", "t0", "t1")
     _queue_tasks(m, "A", "t2")  # newer work queued behind the failing message
 
-    await _wait_until(lambda: len(m._comm.sent) == 3 and not m._task_flush_inflight["A"])
+    await _wait_until(lambda: len(m._comm.sent) == 3 and not m._task_senders["A"].inflight)
 
     (_, first_msg), (_, resent), (_, newer) = m._comm.sent
     assert resent is first_msg  # resent from the done-callback, before anything newer
@@ -415,7 +411,7 @@ async def test_failed_task_update_to_recovering_child_is_dropped():
     m = _make_flush_master({"A": nack})
     _start_sender(m, "A")
     _queue_tasks(m, "A", "t0")
-    await _wait_until(lambda: m._comm.sent and not m._task_flush_inflight["A"])
+    await _wait_until(lambda: m._comm.sent and not m._task_senders["A"].inflight)
     await asyncio.sleep(0.05)
     assert len(m._comm.sent) == 1  # not resent: recovery resends through the new outbox
     _queue_tasks(m, "A", "t1")  # the slot was freed, so the next item still goes out
@@ -468,12 +464,8 @@ def _start_result_sender(m, dest):
 
 
 async def _stop_result_senders(m):
-    for t in list(m._result_sender_task.values()):
-        t.cancel()
-    for inflight in m._result_flush_inflight.values():
-        for t in inflight:
-            t.cancel()
-    await asyncio.sleep(0)
+    for sender in m._result_senders.values():
+        await sender.close()
 
 
 @pytest.mark.asyncio
@@ -531,7 +523,8 @@ async def test_flush_results_waits_for_delivery_and_is_bounded():
     asyncio.get_running_loop().call_later(0.1, gate.set)
     start = time.monotonic()
     await m._flush_results()  # x is delivered; y never is, so the wait gives up
-    assert m._results_all_sent("client-x") and not m._results_all_sent("client-y")
+    assert m._result_senders["client-x"].all_sent()
+    assert not m._result_senders["client-y"].all_sent()
     assert 0.25 <= time.monotonic() - start < 2.0
     await _stop_result_senders(m)
 
@@ -542,13 +535,14 @@ async def test_task_resend_dropped_after_child_torn_down():
     _start_sender(m, "A")
     _queue_tasks(m, "A", "t0")
     await _wait_until(lambda: len(m._comm.sent) == 1)
-    # The child is torn down and reinstated before the resend timer fires: a new window.
-    m._child_sender_task.pop("A").cancel()
-    new_window = asyncio.Semaphore(1)
-    m._task_window["A"] = new_window
+    # The child is torn down and reinstated before the resend timer fires: the old sender
+    # is closed and the new process gets a new one.
+    old = m._task_senders.pop("A")
+    await old.close()
+    m._start_task_sender("A")
     await asyncio.sleep(0.4)
     assert len(m._comm.sent) == 1  # the old message never reaches the new process
-    assert new_window._value == 1  # and the new window is untouched
+    assert m._task_senders["A"].inflight == 0  # and the new sender sent nothing
     await _stop_senders(m)
 
 
@@ -691,12 +685,7 @@ async def test_failed_send_to_failed_child_does_not_fail_requeued_tasks():
     failed = []
     sched.transition(cid_a, ChildState.FAILED, requeue=True)
 
-    async def nack():
-        return False
-
-    t = asyncio.create_task(nack())
-    await t
-    m._task_flush_done(cid_a, msg, idx, asyncio.Semaphore(0), t)
+    assert m._task_send_failed(cid_a, Outgoing(msg, idx), None) is False  # dropped
     assert failed == []
     for task in m._child_done_task.values():
         task.cancel()

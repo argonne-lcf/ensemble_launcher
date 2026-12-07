@@ -8,7 +8,7 @@ import socket
 import time
 import uuid
 from concurrent.futures import Future as ConcurrentFuture
-from typing import Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Callable, Dict, List, Optional, Union
 
 import numpy as np
 
@@ -46,6 +46,7 @@ from ensemble_launcher.scheduler.resource import (
 from .async_worker import AsyncWorker
 from .node import Node
 from .node_health import probe_nodes
+from .sender import Outgoing, Sender
 from ensemble_launcher.taskstore import TaskStore
 
 from .utils import (
@@ -143,27 +144,18 @@ class AsyncMaster(Node):
         # Per-child task request monitor tasks
         self._child_task_request_task: Dict[str, asyncio.Task] = {}
 
-        # Per-child task sender (consumes the child's outbox) and its send window.
-        self._child_sender_task: Dict[str, asyncio.Task] = {}
-        self._task_window: Dict[str, asyncio.Semaphore] = {}
+        # Per-child task sender: sends the child's outbox once it is running.
+        self._task_senders: Dict[str, Sender] = {}
         # Fails tasks no child could take (scheduler.unplaced).
         self._unplaced_task: Optional[asyncio.Task] = None
         # Set once the initial tasks (if any) are queued; wait_drained() waits for it.
         self._initial_queued = asyncio.Event()
 
-        # Result senders, one per destination ("parent" or a client id): each consumes a
-        # scheduler result outbox, with its own send window and in-flight sends.
-        self._result_sender_task: Dict[str, asyncio.Task] = {}
-        self._result_window: Dict[str, asyncio.Semaphore] = {}
-        self._result_outbox: Dict[str, asyncio.Queue] = {}  # dest -> the outbox it sends
-        self._result_flush_inflight: Dict[str, Set[asyncio.Task]] = {}
-        # Messages a sender took and that are not delivered yet, with the number of outbox
-        # items each holds (they are marked done on delivery, so outbox.join() means "sent").
-        self._result_unacked: Dict[str, List[Tuple[IResultBatch, int]]] = {}
+        # Result senders, one per destination ("parent" or a client id), each on a scheduler
+        # result outbox (its items are marked done on delivery: outbox.join() means "sent").
+        self._result_senders: Dict[str, Sender] = {}
         # Starts a result sender for each client the scheduler announces.
         self._new_client_task: Optional[asyncio.Task] = None
-        # TaskUpdate sends in flight per child (capped by its _task_window).
-        self._task_flush_inflight: Dict[str, Set[asyncio.Task]] = {}
         # Periodic checkpointing, on its own cadence rather than the status loop's. The
         # in-flight handle keeps a slow write from overlapping the next one.
         self._checkpoint_task: Optional[asyncio.Task] = None
@@ -395,13 +387,7 @@ class AsyncMaster(Node):
         self._child_forwarder_task[child_id] = asyncio.create_task(
             self._child_result_monitor(child_id)
         )
-        # Per-child task sender: sends the child's outbox once it is running.
-        self._task_window[child_id] = asyncio.Semaphore(
-            max(1, self._config.max_inflight_task_sends)
-        )
-        self._child_sender_task[child_id] = asyncio.create_task(
-            self._child_sender(child_id)
-        )
+        self._start_task_sender(child_id)
 
     def _create_monitor_tasks(self) -> None:
         """Start long-running asyncio monitor tasks (status reporter, cluster monitors).
@@ -1317,7 +1303,7 @@ class AsyncMaster(Node):
         if self._parent_alive():
             if not await self._comm.send_message_to_parent(status):
                 self.logger.warning(f"{self.node_id}: Failed to send final status to parent")
-            if self._results_all_sent("parent"):
+            if self._result_senders["parent"].all_sent():
                 delivered = await self._comm.send_message_to_parent(
                     Done(sender=self.node_id), retries=self._config.send_retries
                 )
@@ -1327,18 +1313,14 @@ class AsyncMaster(Node):
             self.logger.warning(f"{self.node_id}: Could not finish with parent; saving results")
             self._save_unsent_results()
 
-    def _results_all_sent(self, dest: str) -> bool:
-        """Nothing queued for ``dest`` and every message taken for it was delivered."""
-        outbox = self._result_outbox.get(dest)
-        return (outbox is None or outbox.empty()) and not self._result_unacked.get(dest)
-
     def _save_unsent_results(self) -> None:
         """Write the results not delivered to the parent -- taken by its sender but not
         ACKed, or still queued -- to ``{node}_results.bin``."""
-        outbox = self._scheduler.parent_outbox
-        pieces = [msg for msg, _ in self._result_unacked.pop("parent", [])]
-        while not outbox.empty():
-            pieces.append(outbox.get_nowait())
+        sender = self._result_senders.get("parent")
+        if sender is None:
+            return
+        outs, pieces = sender.unsent()
+        pieces = [o.msg for o in outs] + pieces
         if not pieces:
             return
         batch = ResultBatch.concat(pieces, sender=self.node_id)
@@ -1474,84 +1456,35 @@ class AsyncMaster(Node):
         return self._comm.send_message_to_parent(msg, retries=retries)
 
     def _start_result_sender(self, dest: str, outbox: asyncio.Queue) -> None:
-        """Start the sender for ``dest`` ("parent" or a client id) on its result outbox."""
-        self._result_outbox[dest] = outbox
-        self._result_window[dest] = asyncio.Semaphore(max(1, self._config.max_inflight_flushes))
-        self._result_sender_task[dest] = asyncio.create_task(self._result_sender(dest))
+        """Start the sender for ``dest`` ("parent" or a client id) on its result outbox: a
+        window slot, then an item and everything else already queued, as one IResultBatch."""
+        sender = Sender(
+            dest,
+            send=functools.partial(self._send_result_batch, dest),
+            build=self._merge_results,
+            outbox=outbox,
+            merge=True,
+            window=self._config.max_inflight_flushes,
+            retry_delay=self._config.send_timeout,
+            on_delivered=self._results_streamed if dest.startswith("client-") else None,
+            logger=self.logger,
+        )
+        sender.start()
+        self._result_senders[dest] = sender
+
+    def _merge_results(self, pieces: List[IResultBatch]) -> Outgoing:
+        if len(pieces) == 1:
+            return Outgoing(pieces[0])
+        return Outgoing(IResultBatch.concat(pieces, sender=self.node_id))
+
+    def _results_streamed(self, out: Outgoing) -> None:
+        self._total_streamed += out.msg.nresults
 
     async def _new_client_monitor(self) -> None:
         """Start a result sender for each client the scheduler announces."""
         while True:
             client = await self._scheduler.new_clients.get()
             self._start_result_sender(client, self._scheduler.client_outboxes[client])
-
-    async def _result_sender(self, dest: str) -> None:
-        """Send ``dest``'s result outbox as it fills.
-
-        Takes a window slot first, then an item, then everything else already queued, and
-        sends them as one IResultBatch: whatever arrives during a send leaves together in
-        the next one. The slot is released by `_result_flush_done`.
-        """
-        outbox, window = self._result_outbox[dest], self._result_window[dest]
-        while True:
-            await window.acquire()
-            pieces = [await outbox.get()]
-            while not outbox.empty():
-                pieces.append(outbox.get_nowait())
-            msg = IResultBatch.concat(pieces, sender=self.node_id)
-            self._result_unacked.setdefault(dest, []).append((msg, len(pieces)))
-            self._schedule_result_flush(dest, msg, len(pieces), window)
-
-    def _schedule_result_flush(
-        self, dest: str, msg: IResultBatch, nitems: int, window: asyncio.Semaphore
-    ) -> None:
-        """Start one IResultBatch send to ``dest``, in a window slot the caller holds."""
-        if self._result_window.get(dest) is not window:
-            return  # the sender is gone (stopping)
-        t = asyncio.create_task(self._send_result_batch(dest, msg))
-        self._result_flush_inflight.setdefault(dest, set()).add(t)
-        t.add_done_callback(
-            functools.partial(self._result_flush_done, dest, msg, nitems, window)
-        )
-
-    def _result_flush_done(
-        self, dest: str, msg: IResultBatch, nitems: int, window: asyncio.Semaphore,
-        task: asyncio.Task,
-    ) -> None:
-        """A result send finished: free its slot, or resend the same message in it.
-
-        The window is the one the send was started in, never looked up again, so a late
-        callback cannot release another sender's slot. The resend is the same object, so it
-        keeps its message_id and the receiver drops the copy if only the ACK was lost.
-        """
-        inflight = self._result_flush_inflight.get(dest)
-        if inflight is not None:
-            inflight.discard(task)
-        if task.cancelled():
-            window.release()
-            return
-        exc = task.exception()
-        if exc is None and task.result():
-            if dest.startswith("client-"):
-                self._total_streamed += msg.nresults
-            unacked = self._result_unacked.get(dest)
-            if unacked is not None:
-                unacked[:] = [(m, n) for m, n in unacked if m is not msg]
-            outbox = self._result_outbox.get(dest)
-            if outbox is not None:
-                for _ in range(nitems):
-                    outbox.task_done()
-            window.release()
-            return
-        self.logger.warning(
-            f"Failed to send IResultBatch of size {msg.nresults} to {dest}"
-            f"{f' ({exc})' if exc else ''}, resending"
-        )
-        # Same slot, so nothing newer overtakes it. Always wait an ACK timeout before
-        # resending: an unreachable peer fails at once, so resending without a wait spins.
-        asyncio.get_running_loop().call_later(
-            self._config.send_timeout, self._schedule_result_flush, dest, msg, nitems, window
-        )
 
     async def _flush_results(self) -> None:
         """Wait until every result sender has delivered everything queued for it.
@@ -1562,86 +1495,57 @@ class AsyncMaster(Node):
         """
         timeout = max(1, self._config.send_retries) * self._config.send_timeout
         dests = [
-            d for d in self._result_outbox if d != "parent" or self._parent_alive()
+            d for d in self._result_senders if d != "parent" or self._parent_alive()
         ]
 
         async def _one(dest: str) -> None:
-            try:
-                await asyncio.wait_for(self._result_outbox[dest].join(), timeout)
-            except asyncio.TimeoutError:
+            if not await self._result_senders[dest].flush(timeout):
                 self.logger.error(f"{self.node_id}: Results for {dest} not delivered in {timeout}s")
 
         await asyncio.gather(*(_one(d) for d in dests))
 
-    async def _child_sender(self, child_id: str) -> None:
-        """Send this child's outbox, one item per TaskUpdate, once the child is running.
-
-        Takes a window slot *before* waiting for an item, so while sends are in flight new
-        items simply wait in the outbox. The slot is released by `_task_flush_done`. The
-        update is built on the loop, like every other store access.
-        """
+    def _start_task_sender(self, child_id: str) -> None:
+        """Start ``child_id``'s task sender: it sends the child's outbox, one TaskUpdate per
+        item, once the child is running (its NodeUpdate was delivered). A reinstated child
+        gets a new one, so a resend of the old process's message never reaches the new one."""
         child = self._scheduler.state.children[child_id]
-        window = self._task_window[child_id]
+        sender = Sender(
+            child_id,
+            send=functools.partial(self._comm.send_message_to_child, child_id),
+            build=functools.partial(self._build_task_update, child),
+            outbox=child.outbox,
+            ready=child.ready,
+            window=self._config.max_inflight_task_sends,
+            retry_delay=self._config.send_timeout,
+            on_delivered=functools.partial(self._task_update_delivered, child_id),
+            on_failed=functools.partial(self._task_send_failed, child_id),
+            logger=self.logger,
+        )
+        sender.start()
+        self._task_senders[child_id] = sender
+
+    def _build_task_update(self, child: Child, items: List[np.ndarray]) -> Optional[Outgoing]:
+        """The task sender's build: one outbox item (a handle array) -> one TaskUpdate, with
+        its handles as the Outgoing's data. Handles no longer on this child (finished or
+        moved) are dropped; None if none are left."""
         store = self._scheduler.tasks
-        await child.ready.wait()  # set once its NodeUpdate was delivered
-        while True:
-            await window.acquire()
-            idx = await child.outbox.get()
-            idx = idx[store.assigned(idx) == child.wid]  # drop finished / moved ones
-            if not len(idx):
-                window.release()
-                continue
-            self._schedule_task_flush(child_id, store.build_update(idx, sender=self.node_id), idx)
+        idx = items[0]
+        idx = idx[store.assigned(idx) == child.wid]
+        if not len(idx):
+            return None
+        return Outgoing(store.build_update(idx, sender=self.node_id), idx)
 
-    def _schedule_task_flush(
-        self,
-        child_id: str,
-        msg: TaskUpdate,
-        idx: np.ndarray,
-        window: Optional[asyncio.Semaphore] = None,
-    ) -> None:
-        """Start one TaskUpdate send to child_id, in a window slot the caller holds. ``idx``
-        are the message's tasks (store handles), row for row.
+    def _task_update_delivered(self, child_id: str, out: Outgoing) -> None:
+        self.logger.info(f"Sent TaskUpdate of size {out.msg.ntasks} to {child_id}")
+        self._scheduler.delivered(out.data)
 
-        A resend passes the window its first send held. If the child was torn down since (its
-        window dropped, or replaced by a reinstated child's), the resend is dropped: recovery
-        refilled the new child's outbox, and the new process could not dedupe the old message.
-        """
-        current = self._task_window.get(child_id)
-        if window is None:
-            window = current
-        if window is None or window is not current:
-            return
-        t = asyncio.create_task(self._comm.send_message_to_child(child_id, msg))
-        self._task_flush_inflight.setdefault(child_id, set()).add(t)
-        t.add_done_callback(functools.partial(self._task_flush_done, child_id, msg, idx, window))
-
-    def _task_flush_done(
-        self,
-        child_id: str,
-        msg: TaskUpdate,
-        idx: np.ndarray,
-        window: asyncio.Semaphore,
-        task: asyncio.Task,
-    ) -> None:
-        """A TaskUpdate send finished: free its slot, or resend the same message in it.
-
-        Synchronous, so the child-state check and the resend are atomic with respect to the
-        event loop. The resend is the same object, so it keeps its message_id and the child
-        drops the copy if only the ACK was lost.
-        """
-        inflight = self._task_flush_inflight.get(child_id)
-        if inflight is not None:
-            inflight.discard(task)
-        if task.cancelled():
-            window.release()
-            return
-        exc = task.exception()
-        if exc is None and task.result():
-            self.logger.info(f"Sent TaskUpdate of size {msg.ntasks} to {child_id}")
-            self._scheduler.delivered(idx)
-            window.release()
-            return
+    def _task_send_failed(
+        self, child_id: str, out: Outgoing, exc: Optional[BaseException]
+    ) -> bool:
+        """A TaskUpdate send to ``child_id`` failed: resend it (True) or drop it (False), by
+        the child's state. Runs in the send's done-callback, so the check is atomic with
+        respect to the loop."""
+        msg, idx = out.msg, out.data
         state = self._child_state(child_id)
         if state in (ChildState.SUCCESS, ChildState.FAILED):
             self.logger.error(
@@ -1652,21 +1556,16 @@ class AsyncMaster(Node):
             if child is not None:
                 held = idx[self._scheduler.tasks.assigned(idx) == child.wid]
                 self._fail_tasks(held, f"Send to {child_id} failed at {self.node_id}")
-        elif state in (None, ChildState.RECOVERING):
+            return False
+        if state in (None, ChildState.RECOVERING):
             # Recovery owns these tasks: the reinstated child's outbox holds them again.
             self.logger.info(f"Send to {child_id} failed while it recovers; dropping it")
-        else:
-            self.logger.info(
-                f"Send to {child_id} failed (state={state}){f' ({exc})' if exc else ''}, "
-                f"resending {msg.ntasks} tasks"
-            )
-            # Same slot, so nothing newer overtakes it. Always wait an ACK timeout before
-            # resending: an unreachable peer fails at once, so resending without a wait spins.
-            asyncio.get_running_loop().call_later(
-                self._config.send_timeout, self._schedule_task_flush, child_id, msg, idx, window
-            )
-            return
-        window.release()
+            return False
+        self.logger.info(
+            f"Send to {child_id} failed (state={state}){f' ({exc})' if exc else ''}, "
+            f"resending {msg.ntasks} tasks"
+        )
+        return True
 
     async def _child_result_monitor(self, child_id: str) -> None:
         """Receive IResultBatch messages from child and forward to client or parent."""
@@ -1951,7 +1850,6 @@ class AsyncMaster(Node):
             self._child_status_task,
             self._child_forwarder_task,
             self._child_task_request_task,
-            self._child_sender_task,
         ]
         if self._child_state(child_id) != ChildState.RECOVERING:
             task_dicts.append(self._child_liveness_task)
@@ -1960,9 +1858,9 @@ class AsyncMaster(Node):
             if t is not None:
                 t.cancel()
                 tasks_to_cancel.append(t)
-        for t in self._task_flush_inflight.pop(child_id, set()):
-            t.cancel()
-            tasks_to_cancel.append(t)
+        sender = self._task_senders.pop(child_id, None)
+        if sender is not None:
+            await sender.close()
         if tasks_to_cancel:
             await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
 
@@ -1970,7 +1868,6 @@ class AsyncMaster(Node):
         self.remove_child(child_id)
         self._child_objs.pop(child_id, None)
         self._children_futures.pop(child_id, None)
-        self._task_window.pop(child_id, None)
         self._comm.update_node_info(self.info())
         return removed
 
@@ -1997,34 +1894,17 @@ class AsyncMaster(Node):
         if self._scheduler is not None:
             await self._scheduler.stop()  # the assigner
 
-        for loop_task in (
-            self._new_client_task,
-            self._unplaced_task,
-            *self._result_sender_task.values(),
-            *self._child_sender_task.values(),
-        ):
+        for loop_task in (self._new_client_task, self._unplaced_task):
             if loop_task and not loop_task.done():
                 loop_task.cancel()
                 try:
                     await loop_task
                 except asyncio.CancelledError:
                     pass
-        # Senders are gone: a resend still on a timer finds no window and is dropped.
-        self._result_window.clear()
-        self._task_window.clear()
-
-        inflight_flushes = [
-            t
-            for inflight in (
-                *self._result_flush_inflight.values(),
-                *self._task_flush_inflight.values(),
-            )
-            for t in inflight
-        ]
-        for t in inflight_flushes:
-            t.cancel()
-        if inflight_flushes:
-            await asyncio.gather(*inflight_flushes, return_exceptions=True)
+        # A closed sender never sends again: a resend still on a timer is dropped.
+        await asyncio.gather(
+            *(s.close() for s in (*self._task_senders.values(), *self._result_senders.values()))
+        )
 
         if self._checkpoint_task and not self._checkpoint_task.done():
             self._checkpoint_task.cancel()

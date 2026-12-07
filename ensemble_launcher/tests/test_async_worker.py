@@ -6,7 +6,6 @@ import shutil
 import socket
 import time
 import uuid
-from collections import deque
 
 import pytest
 
@@ -433,9 +432,12 @@ class _StubComm:
 
 
 def _make_flush_worker(behavior, **config):
+    from types import SimpleNamespace
+
     w = AsyncWorker("test", LauncherConfig(**config))
     w.logger = logging.getLogger("test_flush")
     w._comm = _StubComm(behavior)
+    w.parent = SimpleNamespace(node_id="main")  # results without a client go to "main"
     return w
 
 
@@ -445,9 +447,10 @@ def _uid(tid: str) -> bytes:
 
 
 def _queue_results(w, dest_id, *task_ids):
-    q = w._iresult_q.setdefault(dest_id, deque())
+    """Finish results for ``dest_id`` ("main": the parent) the way a task callback does."""
+    client = dest_id if dest_id.startswith("client-") else None
     for tid in task_ids:
-        q.append(Result(sender="test", uid=_uid(tid), task_id=tid, success=True))
+        w._forward_result(Result(sender="test", uid=_uid(tid), task_id=tid, success=True), client)
 
 
 async def _wait_until(cond, timeout=5.0):
@@ -456,6 +459,11 @@ async def _wait_until(cond, timeout=5.0):
             await asyncio.sleep(0.01)
 
     await asyncio.wait_for(poll(), timeout)
+
+
+async def _close_senders(w):
+    for sender in w._result_senders.values():
+        await sender.close()
 
 
 @pytest.mark.asyncio
@@ -467,20 +475,15 @@ async def test_result_flush_slow_dest_does_not_delay_fast_dest():
     async def fast(msg):
         return True
 
-    w = _make_flush_worker({"client-a": slow, "parent": fast})
+    w = _make_flush_worker({"client-a": slow, "parent": fast}, result_flush_interval=0.05)
+    start = time.monotonic()
     _queue_results(w, "client-a", "a0")
     _queue_results(w, "main", "m0")  # any non-client destination goes to the parent
 
-    start = time.monotonic()
-    w._schedule_result_flush("client-a")
-    w._schedule_result_flush("main")
-    await _wait_until(lambda: not w._result_flush_inflight["main"])
+    await _wait_until(lambda: w._comm.sent and w._result_senders["main"].all_sent())
     assert time.monotonic() - start < 1.0
-    assert w._result_flush_inflight["client-a"]
-
-    for t in w._result_flush_inflight["client-a"]:
-        t.cancel()
-    await asyncio.sleep(0)
+    assert w._result_senders["client-a"].inflight
+    await _close_senders(w)
 
 
 @pytest.mark.asyncio
@@ -493,59 +496,37 @@ async def test_failed_result_batch_resent_as_same_object():
             raise RuntimeError("boom")
         return True
 
-    w = _make_flush_worker({"parent": fail_then_ok})
-    _queue_results(w, "main", "t0", "t1")
-
-    w._schedule_result_flush("main")
-    await _wait_until(lambda: not w._result_flush_inflight["main"])
-    assert len(w._result_retry_q["main"]) == 1
-
-    w._schedule_result_flush("main")
-    await _wait_until(lambda: not w._result_flush_inflight["main"])
+    w = _make_flush_worker({"parent": fail_then_ok}, send_timeout=0.05, result_flush_interval=0.01)
+    _queue_results(w, "main", "t0", "t1")  # resent by its sender, nothing else to do
+    await _wait_until(lambda: len(w._comm.sent) == 2 and w._result_senders["main"].all_sent())
 
     (_, first_msg), (_, second_msg) = w._comm.sent
     assert second_msg is first_msg
     assert second_msg.message_id == first_msg.message_id is not None
-    assert not w._result_retry_q["main"]
+    await _close_senders(w)
 
 
 @pytest.mark.asyncio
-async def test_drain_results_waits_for_inflight_flush():
-    gate = asyncio.Event()
-
-    async def gated(msg):
-        await gate.wait()
-        return True
-
-    w = _make_flush_worker({"parent": gated})
+async def test_results_leave_together_after_the_flush_interval():
+    w = _make_flush_worker({"parent": _ok()}, result_flush_interval=0.2)
+    start = time.monotonic()
     _queue_results(w, "main", "t0")
-    w._schedule_result_flush("main")
-    _queue_results(w, "main", "t1")  # arrives while the first batch is in flight
-
-    drain = asyncio.create_task(w._drain_results("main"))
-    await asyncio.sleep(0.1)
-    assert not drain.done()  # Done must not go out ahead of the stream
-
-    gate.set()
-    await asyncio.wait_for(drain, 5.0)
-    assert [[r.task_id for r in msg.data] for _, msg in w._comm.sent] == [["t0"], ["t1"]]
-    assert not w._result_flush_inflight["main"]
-    assert not w._undelivered
+    await asyncio.sleep(0.05)
+    _queue_results(w, "main", "t1", "t2")
+    await _wait_until(lambda: w._comm.sent)
+    assert 0.15 <= time.monotonic() - start < 1.0
+    ((_, msg),) = w._comm.sent
+    assert [r.task_id for r in msg.data] == ["t0", "t1", "t2"]
+    await _close_senders(w)
 
 
 @pytest.mark.asyncio
-async def test_drain_failure_keeps_results_as_undelivered():
-    async def nack(msg):
-        return False
-
-    w = _make_flush_worker({"parent": nack})
-    _queue_results(w, "main", "t0", "t1")
-
-    await w._drain_results("main")
-    # Not delivered: kept for the results file, and Done is not reported to the parent.
-    ((dest, msg),) = w._undelivered
-    assert dest == "main" and [r.task_id for r in msg.data] == ["t0", "t1"]
-
+async def test_final_drain_does_not_wait_for_the_flush_interval():
+    start = time.monotonic()
+    w = await _finish_worker({"parent": _ok()}, result_flush_interval=60.0)
+    assert time.monotonic() - start < 2.0
+    kinds = [type(msg).__name__ for _, msg in w._comm.sent]
+    assert kinds == ["IResultBatch", "Status", "Done"]
 
 
 class _StubTaskScheduler:
@@ -572,13 +553,16 @@ def _ok():
     return send
 
 
-async def _finish_worker(behavior):
-    from types import SimpleNamespace
-
-    w = _make_flush_worker(behavior)
-    w.parent = SimpleNamespace(node_id="main")
+def _finishing_worker(behavior, **config):
+    """A worker ready for `_send_final_results_and_status`: a parent, no tasks left."""
+    w = _make_flush_worker(behavior, **config)
     w._scheduler = _StubTaskScheduler()
     w._parent_ready_event.set()
+    return w
+
+
+async def _finish_worker(behavior, **config):
+    w = _finishing_worker(behavior, **config)
     _queue_results(w, "main", "t0", "t1")
     await w._send_final_results_and_status()
     return w
@@ -598,10 +582,42 @@ async def test_worker_withholds_done_when_results_were_not_delivered(tmp_path, m
         return type(msg).__name__ != "IResultBatch"  # results fail; status would succeed
 
     monkeypatch.chdir(tmp_path)
-    w = await _finish_worker({"parent": nack})
+    # The final drain is bounded by send_retries * send_timeout.
+    w = await _finish_worker({"parent": nack}, send_retries=2, send_timeout=0.1)
     kinds = [type(msg).__name__ for _, msg in w._comm.sent]
     assert "Done" not in kinds
+    assert kinds.count("IResultBatch") >= 2  # resent while the drain waited
     assert (tmp_path / "test_results.bin").exists()  # the undelivered results are kept
+    (out,), queued = w._result_senders["main"].unsent()
+    assert [r.task_id for r in out.msg.data] == ["t0", "t1"] and queued == []
+
+
+@pytest.mark.asyncio
+async def test_final_drain_waits_for_inflight_flush():
+    gate = asyncio.Event()
+
+    async def gated(msg):
+        if type(msg).__name__ == "IResultBatch":
+            await gate.wait()
+        return True
+
+    w = _finishing_worker({"parent": gated}, result_flush_interval=0.05)
+    _queue_results(w, "main", "t0")
+    await _wait_until(lambda: w._comm.sent)  # t0's send has started (after the linger)
+    _queue_results(w, "main", "t1")  # arrives while the first batch is in flight
+
+    finish = asyncio.create_task(w._send_final_results_and_status())
+    await asyncio.sleep(0.1)
+    assert not finish.done()  # Done must not go out ahead of the stream
+
+    gate.set()
+    await asyncio.wait_for(finish, 5.0)
+    sent = [msg for _, msg in w._comm.sent]
+    assert [[r.task_id for r in m.data] for m in sent if type(m).__name__ == "IResultBatch"] == [
+        ["t0"], ["t1"]
+    ]
+    assert type(sent[-1]).__name__ == "Done"
+    assert w._result_senders["main"].all_sent()
 
 
 async def async_sleep(task_id: str, seconds: float) -> str:

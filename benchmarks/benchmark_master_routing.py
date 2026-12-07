@@ -164,8 +164,7 @@ def make_master(nchildren: int, cpus_per_node: int) -> AsyncMaster:
     m._scheduler.create_children(m.level, m.node_id)  # registers children as READY
     for child_id in m._scheduler.state.children:
         # What _init_child and a successful sync do for each child.
-        m._task_window[child_id] = asyncio.Semaphore(max(1, config.max_inflight_task_sends))
-        m._child_sender_task[child_id] = asyncio.create_task(m._child_sender(child_id))
+        m._start_task_sender(child_id)
         m._scheduler.transition(child_id, ChildState.RUNNING)
     m._scheduler.start()
     m._start_result_sender("parent", m._scheduler.parent_outbox)  # as _create_monitor_tasks
@@ -197,24 +196,9 @@ def result_frames(m: AsyncMaster, uids) -> list:
     return out
 
 
-async def drain(inflight: dict) -> None:
-    """Wait for every flush send the master started."""
-    while True:
-        pending = [t for ts in inflight.values() for t in ts]
-        if not pending:
-            return
-        await asyncio.gather(*pending, return_exceptions=True)
-        await asyncio.sleep(0)  # let the done-callbacks remove them
-
-
 async def drain_tasks(m: AsyncMaster) -> None:
     """Wait until every child's sender has sent its outbox."""
-    while True:
-        await asyncio.sleep(0)
-        busy = any(not c.outbox.empty() for c in m._scheduler.state.children.values())
-        if not busy and not any(m._task_flush_inflight.values()):
-            return
-        await drain(m._task_flush_inflight)
+    await asyncio.gather(*(c.outbox.join() for c in m._scheduler.state.children.values()))
 
 
 class LoopLag:

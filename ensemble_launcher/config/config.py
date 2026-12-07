@@ -169,10 +169,10 @@ class LauncherConfig(BaseModel):
     node_check_min_mem_frac: float = 0.1  # Fail the node if less than this fraction of memory is available
 
     result_buffer_size: int = (
-        1000000  # Workers only: flush a destination's results early once this many are buffered
+        1000000  # No longer read: workers batch results by result_flush_interval only
     )
 
-    result_flush_interval: float = 5.0  # Workers only: flush buffered results this often. Masters forward results as they arrive
+    result_flush_interval: float = 5.0  # Workers only: a result sender waits this long after taking a result, then sends everything queued. Masters forward results as they arrive
 
     task_buffer_size: int = 1000000  # no longer read by masters (one TaskUpdate per child per incoming update); kept so configs load
 

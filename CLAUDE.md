@@ -205,11 +205,13 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    placed. Pull mode (work stealing) only pools, and `request(child_id, n)` places on demand.
    The assignment column is the source of truth: queues may hold stale handles, dropped where
    they are consumed (assigner: not `UNASSIGNED`; sender: not tagged with the child's wid). On
-   the master, `_child_sender` per child takes a window slot (`max_inflight_task_sends`,
-   default 1) *then* an outbox item and hands it straight to `_schedule_task_flush(child_id,
-   msg, idx)`; `_task_flush_done` frees the slot (and `delivered(idx)`), or resends the same
-   message object in the same slot (so the child can drop a duplicate). No task-flush timer:
-   `task_flush_interval` and `task_buffer_size` no longer affect masters. Recovery:
+   the master, each child has a task `Sender` (`_start_task_sender`, see "Senders" below) on
+   its outbox, started with `ready=child.ready` (tasks never go out before the child's
+   `NodeUpdate`), window `max_inflight_task_sends` (default 1), one `TaskUpdate` per item
+   (`_build_task_update`, `Outgoing(update, idx)`); delivery calls `delivered(idx)`, and a
+   failure is resent or dropped by the child's state (`_task_send_failed`). Teardown closes
+   it and a reinstated child gets a new one, so an old resend never reaches the new process.
+   No task-flush timer: `task_flush_interval` and `task_buffer_size` no longer affect masters. Recovery:
    `remove_child` frees the resources but **leaves its tasks tagged with its wid**;
    `reinstate_child` re-adds the child and refills its outbox with `assigned_to(wid)`, or, if
    the resources can't be re-allocated, `reassign(wid, UNASSIGNED)` + `requeue` places them on
@@ -259,17 +261,35 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    = `release`) and puts the batch, split by row per destination, on the
    submitting client's outbox (`client_outboxes`, made on first use and announced on the
    `new_clients` queue) or on the one `parent_outbox` (a node has one parent). Never call
-   `finish_tasks` from the orchestrator. Per destination, `_result_sender` takes a window slot
-   (`max_inflight_flushes`, default 1), then an item **and everything else already queued**,
-   and sends them as one `IResultBatch`; `_result_flush_done` marks the items done on delivery
-   (so `outbox.join()` means "delivered") or resends the same message in the same slot. The
+   `finish_tasks` from the orchestrator. Per destination, a result `Sender`
+   (`_start_result_sender`, `merge=True`, window `max_inflight_flushes`, default 1) takes an
+   item **and everything else already queued** and sends them as one `IResultBatch`. The
    root has no parent sender: its `parent_outbox` is the run's results, returned by `run()`.
-   **Workers keep the timer** (`result_flush_interval`, `result_buffer_size`): results finish
-   one at a time there, and without it each would be its own message, landing on the masters.
-   Masters no longer read either setting.
+   **Workers batch by lingering** (`result_flush_interval`): results finish one at a time
+   there, and without batching each would be its own message, landing on the masters.
+   `_forward_result` puts each result on its destination's `Sender` (made on first use,
+   `linger=result_flush_interval`): after taking a result it waits that long, then sends
+   everything queued as one message. No flush timer, no per-destination buffer.
+   `result_buffer_size` is no longer read. Masters don't read the interval either.
+
+   **Senders.** Every queue-fed reliable send -- master -> child tasks, results from masters
+   and workers -- is one class, `Sender` (`orchestrator/sender.py`). It owns an outbox and a
+   loop: take a window slot, *then* an item (or, with `merge`, everything queued; with
+   `linger`, first wait that long so more can join), call
+   `build(items)`, which returns `Outgoing(msg, data)` (`data` is anything the owner needs
+   back, e.g. a TaskUpdate's handles; never sent) or None (nothing to send). A failed send is
+   resent as the **same message object** (same `message_id`, so the receiver drops a
+   duplicate) in the **same slot** (nothing newer overtakes it), always after `retry_delay`
+   (`send_timeout`); `on_failed` can drop it instead. Callbacks run synchronously in the send
+   task's done-callback. Items are marked done only on delivery (or drop), so
+   `outbox.join()` / `flush(timeout)` mean "delivered" (a flush does not linger). `close()` stops it for good (a resend
+   still on its timer does nothing); `unsent()` gives what was never delivered, for
+   `{node}_results.bin`. One-off sends (`NodeUpdate`, final `Status`, `Done`, `Ready`) don't
+   use it.
 
    **`Done`, not a final `ResultBatch`.** A node streams every result, and when it finishes it
-   delivers everything still queued (`_flush_results` / the worker's `_drain_results`), sends
+   delivers everything still queued (`_flush_results` / the worker's final `flush` of its
+   senders, bounded by `send_retries * send_timeout`), sends
    its final `Status`, then `Done`. Results are buffered by type on the receiver, so when the
    parent reads `Done` every result from that child is there; the parent then marks the child
    SUCCESS (failing anything it still held). `ResultBatch` is only what `run()` returns and what the `{node}_results.bin`

@@ -6,8 +6,7 @@ import random
 import secrets
 import signal
 import time
-from collections import deque
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from ensemble_launcher.checkpointing import Checkpointer
 from ensemble_launcher.comm import (
@@ -46,6 +45,7 @@ from ensemble_launcher.scheduler.resource import (
 )
 
 from .node import Node
+from .sender import Outgoing, Sender
 from .utils import as_task_update
 
 AsyncFuture = asyncio.Future
@@ -132,24 +132,19 @@ class AsyncWorker(Node):
         # Cluster mode / workstealing mode
         self._stop_signal_received = asyncio.Event()
 
-        # Intermediate result batch queue
-        self._iresult_q: Dict[str, deque] = {}
         # A root worker has nowhere to send results without a client: run() returns them.
         self._kept_results: List[Result] = []
-        # (dest, message) the final drain could not deliver; written to ``{node}_results.bin``.
-        # One for the parent means the worker does not report Done.
-        self._undelivered: List[Tuple[str, IResultBatch]] = []
-        # Flush sends in flight per destination (capped at max_inflight_flushes), and the
-        # messages whose send failed. A failed message is resent as the same object so it
-        # keeps its message_id and the receiver can drop the copy if only the ACK was lost.
-        self._result_flush_inflight: Dict[str, Set[asyncio.Task]] = {}
-        self._result_retry_q: Dict[str, deque] = {}
+        # One result sender per destination (a client id, or the parent's node id), made on
+        # first use. Results are put on it as they finish; it batches them (lingering
+        # result_flush_interval after the first), sends and resends. What it never
+        # delivered goes to ``{node}_results.bin``; anything undelivered for the parent
+        # means no Done.
+        self._result_senders: Dict[str, Sender] = {}
 
         # Parent-ready handshake: set when parent sends a Ready message
         self._parent_ready_event = asyncio.Event()
         self._parent_ready_monitor_task: Optional[asyncio.Task] = None
 
-        self._flush_task: Optional[asyncio.Task] = None
         # Periodic checkpointing, on its own cadence rather than the status loop's. The
         # in-flight handle keeps a slow write from overlapping the next one.
         self._checkpoint_task: Optional[asyncio.Task] = None
@@ -248,9 +243,6 @@ class AsyncWorker(Node):
             self._client_handler_task = asyncio.create_task(
                 self._client_request_handler()
             )
-        if self.parent or self._config.cluster:
-            self._flush_task = asyncio.create_task(self._periodic_flush_loop())
-
         if self._checkpointer is not None:
             self._checkpoint_task = asyncio.create_task(
                 self._periodic_checkpoint_loop()
@@ -616,84 +608,9 @@ class AsyncWorker(Node):
             return self._comm.send_message_to_child(dest_id, msg, retries=retries)
         return self._comm.send_message_to_parent(msg, retries=retries)
 
-    def _schedule_result_flush(self, dest_id: str) -> None:
-        """Start sends for dest_id's buffered results, up to max_inflight_flushes at once.
-
-        Never awaits. Each send is its own task, so a slow destination or a dropped ACK
-        holds up only its own window, never other destinations or the caller.
-        Messages are popped here, synchronously, so concurrent batches never overlap.
-        """
-        inflight = self._result_flush_inflight.setdefault(dest_id, set())
-        retry_q, result_q = self._result_retry_q.get(dest_id), self._iresult_q.get(dest_id)
-        while len(inflight) < self._config.max_inflight_flushes:
-            if retry_q:
-                msg = retry_q.popleft()
-            elif result_q:
-                msg = IResultBatch.from_results(list(result_q), sender=self.node_id)
-                result_q.clear()
-            else:
-                break
-            t = asyncio.create_task(self._send_result_batch(dest_id, msg))
-            inflight.add(t)
-            t.add_done_callback(functools.partial(self._result_flush_done, dest_id, msg))
-
-    def _result_flush_done(
-        self, dest_id: str, msg: IResultBatch, task: asyncio.Task
-    ) -> None:
-        """Free the window slot; on failure, queue the same message for the next flush."""
-        inflight = self._result_flush_inflight.get(dest_id)
-        if inflight is not None:
-            inflight.discard(task)
-        if task.cancelled():
-            return
-        exc = task.exception()
-        if exc is None and task.result():
-            return
-        self.logger.warning(
-            f"Failed to send IResultBatch of size {msg.nresults} to {dest_id}"
-            f"{f' ({exc})' if exc else ''}, re-queuing"
-        )
-        # Same object, same message_id: if only the ACK was lost, the receiver drops the copy.
-        self._result_retry_q.setdefault(dest_id, deque()).appendleft(msg)
-
-    async def _drain_results(self, dest_id: str) -> None:
-        """Wait out in-flight result sends for dest_id, then send everything left.
-
-        Runs at teardown, where no later flush tick will come, so this is the one result
-        path that opts into comm-level retries. Results that still cannot be sent are kept
-        in `_undelivered`: the worker then writes them to disk and does not report Done.
-        """
-        inflight = self._result_flush_inflight.get(dest_id)
-        if inflight:
-            await asyncio.gather(*list(inflight), return_exceptions=True)
-        retry_q = self._result_retry_q.pop(dest_id, None) or deque()
-        result_q = self._iresult_q.get(dest_id)
-        if result_q:
-            retry_q.append(IResultBatch.from_results(list(result_q), sender=self.node_id))
-            result_q.clear()
-        for msg in retry_q:
-            success = await self._send_result_batch(
-                dest_id, msg, retries=self._config.send_retries
-            )
-            if not success:
-                self.logger.error(
-                    f"Failed to drain IResultBatch of size {msg.nresults} to {dest_id}"
-                )
-                self._undelivered.append((dest_id, msg))
-
-    async def _periodic_flush_loop(self) -> None:
-        """Background task: flush all buffered intermediate result queues on a fixed interval.
-
-        Sleep duration is jittered ±5% to avoid thundering herd across workers. Only
-        schedules sends, so one slow destination cannot delay the others or the next tick.
-        Destinations with a pending resend are included so a failed batch is retried even
-        when nothing new has arrived.
-        """
-        while True:
-            jitter = random.uniform(-0.05, 0.05) * self._config.result_flush_interval
-            await asyncio.sleep(self._config.result_flush_interval + jitter)
-            for dest_id in set(self._iresult_q) | set(self._result_retry_q):
-                self._schedule_result_flush(dest_id)
+    def _build_results(self, results: List[Result]) -> Outgoing:
+        """A result sender's build: the results taken in one go, as one IResultBatch."""
+        return Outgoing(IResultBatch.from_results(results, sender=self.node_id))
 
     def _task_callback(self, h: int, task: Task, future: AsyncFuture) -> None:
         """Process a completed task future (store handle ``h``): record status, free
@@ -745,10 +662,23 @@ class AsyncWorker(Node):
             self._kept_results.append(result)
             return
 
-        result_q = self._iresult_q.setdefault(dest_id, deque())
-        result_q.append(result)
-        if len(result_q) >= self._config.result_buffer_size:
-            self._schedule_result_flush(dest_id)
+        sender = self._result_senders.get(dest_id)
+        if sender is None:
+            # Results finish one at a time here: linger so they leave in batches, not one
+            # message each (which would land on the masters).
+            sender = Sender(
+                dest_id,
+                send=functools.partial(self._send_result_batch, dest_id),
+                build=self._build_results,
+                merge=True,
+                linger=self._config.result_flush_interval,
+                window=self._config.max_inflight_flushes,
+                retry_delay=self._config.send_timeout,
+                logger=self.logger,
+            )
+            sender.start()
+            self._result_senders[dest_id] = sender
+        sender.outbox.put_nowait(result)
 
     # -------------------------------------------------------------------------
     #                               Monitors
@@ -1097,7 +1027,6 @@ class AsyncWorker(Node):
             self._task_update_task,
             self._node_update_task,
             self._client_handler_task,
-            self._flush_task,
             self._checkpoint_task,
             self._parent_ready_monitor_task,
         ]:
@@ -1109,14 +1038,8 @@ class AsyncWorker(Node):
                     pass
 
         # Results were drained in `_send_final_results_and_status`; anything still in
-        # flight here (e.g. the parent died) is abandoned.
-        inflight_flushes = [
-            t for inflight in self._result_flush_inflight.values() for t in inflight
-        ]
-        for t in inflight_flushes:
-            t.cancel()
-        if inflight_flushes:
-            await asyncio.gather(*inflight_flushes, return_exceptions=True)
+        # flight here (e.g. the parent died) is abandoned (and stays in `unsent()`).
+        await asyncio.gather(*(s.close() for s in self._result_senders.values()))
 
         # Let any write already running finish, so it cannot race the final checkpoint in
         # `stop()` to replace the same files.
@@ -1166,11 +1089,18 @@ class AsyncWorker(Node):
         await self._scheduler.stop_monitoring()
         self._fail_unfinished_tasks()
 
-        # Deliver everything still buffered or in flight.
-        for dest_id in set(self._iresult_q) | set(self._result_retry_q) | set(
-            self._result_flush_inflight
-        ):
-            await self._drain_results(dest_id)
+        # Deliver everything still queued or in flight (a flush does not linger). The senders
+        # keep resending, so the wait is bounded: ``send_retries`` ACK timeouts.
+        timeout = max(1, self._config.send_retries) * self._config.send_timeout
+        delivered = await asyncio.gather(
+            *(s.flush(timeout) for s in self._result_senders.values())
+        )
+        for dest_id, ok in zip(list(self._result_senders), delivered):
+            if not ok:
+                self.logger.error(f"{self.node_id}: Results for {dest_id} not delivered in {timeout}s")
+        # Nothing new comes after this (unfinished tasks were failed above). Close the senders
+        # so nothing they still hold is resent behind our back while it is saved to disk.
+        await asyncio.gather(*(s.close() for s in self._result_senders.values()))
 
         if self.parent:
             final_status = self.get_status()
@@ -1182,7 +1112,8 @@ class AsyncWorker(Node):
                 final_status.to_file(os.path.join(os.getcwd(), f"{self.node_id}_status.json"))
 
             done = False
-            if not any(dest == self.parent.node_id for dest, _ in self._undelivered):
+            parent_sender = self._result_senders.get(self.parent.node_id)
+            if parent_sender is None or parent_sender.all_sent():
                 self.logger.info(f"{self.node_id}: Waiting for Ready signal from parent")
                 await self._parent_ready_event.wait()
                 done = await self._comm.send_message_to_parent(
@@ -1197,10 +1128,14 @@ class AsyncWorker(Node):
         return ResultBatch.from_results(self._kept_results, sender=self.node_id)
 
     def _save_undelivered(self) -> None:
-        """Write results that never reached the parent to ``{node}_results.bin``."""
-        if not self._undelivered:
+        """Write results that were never delivered to ``{node}_results.bin``."""
+        pieces = []
+        for sender in self._result_senders.values():
+            outs, queued = sender.unsent()
+            pieces += [o.msg for o in outs] + queued
+        if not pieces:
             return
-        batch = ResultBatch.concat([m for _, m in self._undelivered], sender=self.node_id)
+        batch = ResultBatch.concat(pieces, sender=self.node_id)
         fname = os.path.join(os.getcwd(), f"{self.node_id}_results.bin")
         with open(fname, "wb") as f:
             f.write(batch.to_bytes())
