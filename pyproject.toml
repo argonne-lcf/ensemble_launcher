@@ -64,6 +64,7 @@ include = ["ensemble_launcher*"]
 line-length = 100
 
 [tool.ruff.lint]
+extend-select = ["I", "RUF022"]  # sorted imports and __all__
 # Allow typing.Dict / List / Tuple / Set / Optional / Union.
 ignore = [
     "UP006",  # use `dict` instead of `Dict`

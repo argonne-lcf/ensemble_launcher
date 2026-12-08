@@ -6,16 +6,16 @@ from .async_mp_executor import (
 )
 from .async_mpi_executor import AsyncMPIExecutor
 from .async_mpi_pool_executor import AsyncMPIPoolExecutor
-from .utils import executor_registry
 from .base import Executor
+from .utils import executor_registry
 
 __all__ = [
     "AsyncLokyExecutor",
+    "AsyncMPIExecutor",
+    "AsyncMPIPoolExecutor",
     "AsyncPinnedExecutor",
     "AsyncProcessPoolExecutor",
     "AsyncThreadPoolExecutor",
-    "AsyncMPIExecutor",
-    "AsyncMPIPoolExecutor",
-    "executor_registry",
     "Executor",
+    "executor_registry",
 ]

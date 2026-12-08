@@ -15,7 +15,6 @@ from ensemble_launcher.comm import (
     NodeInfo,
     transport_registry,
 )
-from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm.messages import (
     Done,
     IResultBatch,
@@ -27,6 +26,7 @@ from ensemble_launcher.comm.messages import (
     Stop,
     TaskUpdate,
 )
+from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.config import LauncherConfig
 from ensemble_launcher.ensemble import Task, TaskStatus
 from ensemble_launcher.executors import (

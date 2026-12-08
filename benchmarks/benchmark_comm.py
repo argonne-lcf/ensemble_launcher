@@ -1,13 +1,12 @@
 import argparse
 import asyncio
-from asyncio import run as asyncio_run
 import logging
 import multiprocessing as mp
 import os
 import statistics
 import time
+from asyncio import run as asyncio_run
 
-from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm import (
     AsyncComm,
     IResultBatch,
@@ -16,6 +15,7 @@ from ensemble_launcher.comm import (
     Result,
     Stop,
 )
+from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.loop import run as uv_run
 
 """

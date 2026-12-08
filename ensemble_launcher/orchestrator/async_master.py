@@ -1,5 +1,4 @@
 import asyncio
-from collections import defaultdict
 import functools
 import json
 import os
@@ -7,6 +6,7 @@ import random
 import signal
 import socket
 import time
+from collections import defaultdict
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -18,7 +18,6 @@ from ensemble_launcher.comm import (
     NodeInfo,
     transport_registry,
 )
-from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm.messages import (
     Done,
     IResultBatch,
@@ -30,6 +29,7 @@ from ensemble_launcher.comm.messages import (
     TaskRequest,
     TaskUpdate,
 )
+from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.config import LauncherConfig
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.logging import setup_logger

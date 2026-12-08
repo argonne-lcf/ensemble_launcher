@@ -1,10 +1,10 @@
-from abc import ABC, abstractmethod
+import asyncio
 import heapq
+from abc import ABC, abstractmethod
 from logging import Logger
 from typing import List, Optional, Tuple
-import asyncio
 
-from .node import NodeResource, JobResource, NodeResourceCount, NodeResourceList
+from .node import JobResource, NodeResource, NodeResourceCount, NodeResourceList
 
 # GPU amounts are integers counted in quarters of a GPU: a GPU is 1.0 (4 quarters)
 # and the smallest share is 0.25 (1 quarter).

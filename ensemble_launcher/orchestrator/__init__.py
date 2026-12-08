@@ -69,17 +69,17 @@ load_external_policies()
 
 __all__ = [
     "AsyncMaster",
-    "AsyncWorker",
     "AsyncWorkStealingMaster",
     "AsyncWorkStealingWorker",
+    "AsyncWorker",
     "ClusterClient",
-    "NodeConnectionLost",
-    "PolicyEndpointInfo",
-    "discover_policy_nodes",
-    "read_policy_endpoint",
     "Node",
+    "NodeConnectionLost",
     "PolicyClient",
+    "PolicyEndpoint",
+    "PolicyEndpointInfo",
     "PolicyGroupClient",
     "PolicyStateError",
-    "PolicyEndpoint",
+    "discover_policy_nodes",
+    "read_policy_endpoint",
 ]

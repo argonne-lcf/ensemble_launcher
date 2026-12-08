@@ -4,8 +4,8 @@ import json
 import logging
 import multiprocessing
 import os
-from typing import Dict, List, Optional, Union
 import time
+from typing import Dict, List, Optional, Union
 
 from ensemble_launcher.orchestrator import (
     AsyncMaster,

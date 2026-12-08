@@ -11,7 +11,6 @@ from ..async_connection import (
 )
 from .io_process import ZMQDealerIOProcess, ZMQRouterIOProcess
 
-
 # ---------------------------------------------------------------------------
 #  ZMQ ROUTER (Server)
 # ---------------------------------------------------------------------------
@@ -171,8 +170,8 @@ class AsyncZMQDealerConnection(ClientConnection):
 
 
 __all__ = [
-    "AsyncZMQRouterConnection",
-    "AsyncZMQRouterConnectionState",
     "AsyncZMQDealerConnection",
     "AsyncZMQDealerConnectionState",
+    "AsyncZMQRouterConnection",
+    "AsyncZMQRouterConnectionState",
 ]

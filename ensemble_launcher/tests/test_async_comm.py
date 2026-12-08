@@ -7,8 +7,8 @@ import pytest
 
 from ensemble_launcher.comm.async_base import AsyncComm
 from ensemble_launcher.comm.messages import Done, IResultBatch, Message, Result
-from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm.nodeinfo import NodeInfo
+from ensemble_launcher.comm.pipe import decode_identity
 
 pytestmark = pytest.mark.core
 

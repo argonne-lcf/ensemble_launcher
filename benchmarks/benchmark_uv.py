@@ -1,5 +1,6 @@
-import time
 import asyncio
+import time
+
 import uvloop
 
 N = 1_000_000_0

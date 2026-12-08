@@ -1,10 +1,10 @@
-import socket
-import os
-import psutil
 import argparse
+import os
+import socket
 from time import sleep
 
 import mpi4py.rc
+import psutil
 
 mpi4py.rc.initialize = False
 mpi4py.rc.finalize = False

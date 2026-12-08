@@ -1,17 +1,15 @@
 import asyncio
-from types import SimpleNamespace
 import logging
 import socket
 import time
 import uuid
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from utils import echo, echo_stdout
 
-from ensemble_launcher.ensemble_launcher import run_batch
 from ensemble_launcher.comm.messages import Done, IResultBatch, Result, TaskRequest, TaskUpdate
-from ensemble_launcher.helper_functions import get_nodes
 from ensemble_launcher.config import (
     LauncherConfig,
     MPIConfig,
@@ -19,15 +17,17 @@ from ensemble_launcher.config import (
     SystemConfig,
 )
 from ensemble_launcher.ensemble import Task
+from ensemble_launcher.ensemble_launcher import run_batch
+from ensemble_launcher.helper_functions import get_nodes
 from ensemble_launcher.orchestrator import AsyncMaster
 from ensemble_launcher.orchestrator.sender import Outgoing
 from ensemble_launcher.scheduler.child_state import ChildState
-from ensemble_launcher.scheduler.state import Child, SchedulerState
-from ensemble_launcher.taskstore import UNASSIGNED, SegmentTaskStore
 from ensemble_launcher.scheduler.resource import (
     JobResource,
     NodeResourceList,
 )
+from ensemble_launcher.scheduler.state import Child, SchedulerState
+from ensemble_launcher.taskstore import UNASSIGNED, SegmentTaskStore
 
 pytestmark = pytest.mark.core
 

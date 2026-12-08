@@ -439,11 +439,11 @@ class ClientConnection(AsyncConnection):
 __all__ = [
     "AsyncConnection",
     "AsyncConnectionState",
-    "ServerConnection",
-    "ServerConnectionState",
     "ClientConnection",
     "ClientConnectionState",
     "IdentityVerificationError",
     "SenderRule",
+    "ServerConnection",
+    "ServerConnectionState",
     "decode_identity",
 ]

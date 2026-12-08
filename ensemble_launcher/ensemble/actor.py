@@ -2,8 +2,8 @@ import asyncio
 import collections
 import inspect
 import os
-import shutil
 import secrets
+import shutil
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -23,8 +23,7 @@ from ensemble_launcher.comm.pipe import (
     decode_identity,
     transport_registry,
 )
-from ensemble_launcher.ensemble import Task
-from ensemble_launcher.ensemble.ensemble import TaskKwargs
+from ensemble_launcher.ensemble.ensemble import Task, TaskKwargs
 from ensemble_launcher.logging import setup_logger
 
 _READY_SENTINEL = b"__ACTOR_READY__"

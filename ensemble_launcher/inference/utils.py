@@ -9,9 +9,9 @@ import tempfile
 import uuid
 from logging import Logger
 from pathlib import Path
+from time import perf_counter
 from types import ModuleType
 from typing import Any, Dict, Iterable, List, Optional, Type
-from time import perf_counter
 
 from ensemble_launcher.comm.pipe import find_free_port
 

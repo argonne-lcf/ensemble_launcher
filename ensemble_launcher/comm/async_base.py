@@ -8,7 +8,6 @@ from typing import Callable, Dict, Optional, Tuple, Type, TypeVar
 
 from pydantic import BaseModel, SerializeAsAny
 
-
 from .hb import HeartBeatProcess
 from .messages import Message
 from .nodeinfo import NodeInfo

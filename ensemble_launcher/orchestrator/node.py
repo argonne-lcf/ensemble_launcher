@@ -1,8 +1,8 @@
-from typing import Dict, Optional
-import secrets
 import logging
-from ensemble_launcher.comm import NodeInfo
+import secrets
+from typing import Dict, Optional
 
+from ensemble_launcher.comm import NodeInfo
 
 logger = logging.getLogger(__name__)
 

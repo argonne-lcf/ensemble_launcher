@@ -54,6 +54,7 @@ def _make_callable_task(**overrides):
 # ================================================================== #
 
 from ensemble_launcher.comm.messages import (  # noqa: E402
+    _MSG_REGISTRY,
     Done,
     IResultBatch,
     Message,
@@ -65,7 +66,6 @@ from ensemble_launcher.comm.messages import (  # noqa: E402
     Stop,
     TaskRequest,
     TaskUpdate,
-    _MSG_REGISTRY,
 )
 
 

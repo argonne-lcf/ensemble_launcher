@@ -1,8 +1,9 @@
+import json
 import os
 import socket
+from subprocess import DEVNULL, check_output
+
 from ensemble_launcher.comm import Result
-import json
-from subprocess import check_output, DEVNULL
 
 
 def get_nodes():

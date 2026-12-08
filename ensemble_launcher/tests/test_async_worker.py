@@ -9,7 +9,6 @@ import uuid
 
 import pytest
 
-from ensemble_launcher.ensemble_launcher import run_batch
 from ensemble_launcher.comm.messages import Result
 from ensemble_launcher.config import (
     LauncherConfig,
@@ -18,6 +17,7 @@ from ensemble_launcher.config import (
     SystemConfig,
 )
 from ensemble_launcher.ensemble import AsyncTask, Task
+from ensemble_launcher.ensemble_launcher import run_batch
 from ensemble_launcher.orchestrator import AsyncWorker
 from ensemble_launcher.scheduler import TaskSchedulerState
 from ensemble_launcher.scheduler.resource import (

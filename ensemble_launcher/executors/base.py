@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Callable, Tuple, Union
+from typing import Any, Callable, Dict, Tuple, Union
+
 from ensemble_launcher.scheduler.resource import JobResource
 
 

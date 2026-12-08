@@ -3,7 +3,7 @@ import time
 import cloudpickle
 import numpy as np
 
-from ensemble_launcher.comm import Message, Result, ResultBatch, IResultBatch, TaskUpdate
+from ensemble_launcher.comm import IResultBatch, Message, Result, ResultBatch, TaskUpdate
 from ensemble_launcher.ensemble import Task
 
 NITER = 5

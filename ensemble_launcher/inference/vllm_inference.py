@@ -1,4 +1,5 @@
 import asyncio
+import multiprocessing as mp
 import os
 import random
 import socket
@@ -9,14 +10,12 @@ from glob import glob
 from typing import Any, Dict, List, Optional, Union
 
 import cloudpickle
-import multiprocessing as mp
 
-from ensemble_launcher.comm.pipe import ClientConnection, get_hsn_ip_cli, find_free_port
+from ensemble_launcher.comm.pipe import ClientConnection, find_free_port, get_hsn_ip_cli
 from ensemble_launcher.ensemble.actor import PrivateActor, PublicActor, action
 from ensemble_launcher.logging import get_log_dir, setup_logger
 
 from .utils import _build_model_cache, _setup_vllm_file_logging
-
 
 # ---------------------------------------------------------------------------
 # Mixin 1: Offline (in-process) vLLM inference
@@ -395,8 +394,8 @@ class _VLLMOnlineMixin:
                     **uvicorn_kwargs,
                 )
 
-        from vllm.tool_parsers import ToolParserManager
         from vllm.reasoning import ReasoningParserManager
+        from vllm.tool_parsers import ToolParserManager
 
         if (
             getattr(self._args, "tool_parser_plugin", None)
@@ -1024,9 +1023,9 @@ class SPMDEngineCoreProc:
         self._engine_core._original_handle_client_request(*args)
 
     def run_busy_loop(self):
+        import cloudpickle
         import torch
         from vllm.distributed.parallel_state import get_world_group
-        import cloudpickle
 
         cpu_group = get_world_group().cpu_group
 
@@ -1082,7 +1081,8 @@ class SPMDEngineCoreProc:
 def _spmd_run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
 
     import signal
-    from vllm.config import VllmConfig, ParallelConfig
+
+    from vllm.config import ParallelConfig, VllmConfig
     from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
     from vllm.utils.system_utils import decorate_logs, set_process_title
     from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
@@ -1395,8 +1395,8 @@ class _MultiNodeOnlineVLLMMixin:
                             **uvicorn_kwargs,
                         )
 
-                from vllm.tool_parsers import ToolParserManager
                 from vllm.reasoning import ReasoningParserManager
+                from vllm.tool_parsers import ToolParserManager
 
                 if (
                     getattr(self._args, "tool_parser_plugin", None)

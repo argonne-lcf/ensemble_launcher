@@ -5,8 +5,8 @@ __all__ = [
     "NO_CLIENT",
     "RELEASED",
     "UNASSIGNED",
-    "TaskStore",
     "SegmentTaskStore",
+    "TaskStore",
     "create_task_store",
     "register_task_store",
 ]

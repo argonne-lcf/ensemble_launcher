@@ -4,12 +4,12 @@ import os
 import subprocess
 import time
 
-from ensemble_launcher.config import LauncherConfig, SystemConfig
-from ensemble_launcher.ensemble import Task
-from ensemble_launcher.orchestrator import ClusterClient
 from utils import noop
 
 from ensemble_launcher import EnsembleLauncher
+from ensemble_launcher.config import LauncherConfig, SystemConfig
+from ensemble_launcher.ensemble import Task
+from ensemble_launcher.orchestrator import ClusterClient
 
 
 def benchmark_roundtrip_latency(

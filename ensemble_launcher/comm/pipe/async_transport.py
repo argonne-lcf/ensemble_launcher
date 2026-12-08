@@ -5,7 +5,6 @@ from typing import Dict, List, Optional, Tuple, Type, TypeVar
 
 from pydantic import BaseModel
 
-
 from .async_connection import (
     ClientConnection,
     ClientConnectionState,

@@ -178,15 +178,15 @@ def coerce_executor_config(name: str, value: Any) -> ExecutorConfig:
 
 
 __all__ = [
-    "ExecutorConfig",
-    "PoolExecutorConfig",
-    "AsyncProcessPoolConfig",
-    "AsyncThreadPoolConfig",
     "AsyncLokyConfig",
-    "AsyncPinnedConfig",
     "AsyncMPIConfig",
     "AsyncMPIPoolConfig",
-    "register_executor_config",
-    "get_executor_config_class",
+    "AsyncPinnedConfig",
+    "AsyncProcessPoolConfig",
+    "AsyncThreadPoolConfig",
+    "ExecutorConfig",
+    "PoolExecutorConfig",
     "coerce_executor_config",
+    "get_executor_config_class",
+    "register_executor_config",
 ]

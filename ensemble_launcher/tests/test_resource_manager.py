@@ -6,10 +6,10 @@ from pydantic import ValidationError
 from ensemble_launcher.config import SystemConfig
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.scheduler.resource import (
-    NodeResourceList,
+    JobResource,
     LocalClusterResource,
     NodeResourceCount,
-    JobResource,
+    NodeResourceList,
 )
 from ensemble_launcher.scheduler.resource.node import NodeResource
 

@@ -1,7 +1,8 @@
-from time import sleep
 import argparse
-import socket
 import os
+import socket
+from time import sleep
+
 import psutil
 
 

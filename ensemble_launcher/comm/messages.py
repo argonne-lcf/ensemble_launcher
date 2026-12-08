@@ -11,10 +11,10 @@ import numpy as np
 from ensemble_launcher.comm import blob
 from ensemble_launcher.ensemble import Task, TaskMeta
 from ensemble_launcher.ensemble.ensemble import (
+    META_DTYPE,
     META_FIELDS,
     build_task,
     decode_deep,
-    META_DTYPE,
     decode_meta_array,
     encode_deep,
     encode_meta_array,

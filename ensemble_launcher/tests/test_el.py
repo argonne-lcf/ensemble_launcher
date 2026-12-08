@@ -2,6 +2,7 @@ import logging
 import socket
 
 import pytest
+
 from ensemble_launcher import EnsembleLauncher
 
 pytestmark = pytest.mark.core

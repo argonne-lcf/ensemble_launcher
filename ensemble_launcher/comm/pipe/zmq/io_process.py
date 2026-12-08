@@ -257,4 +257,4 @@ class ZMQDealerIOProcess(IOProcess):
         return await self._socket.recv_multipart()
 
 
-__all__ = ["ZMQRouterIOProcess", "ZMQDealerIOProcess"]
+__all__ = ["ZMQDealerIOProcess", "ZMQRouterIOProcess"]
