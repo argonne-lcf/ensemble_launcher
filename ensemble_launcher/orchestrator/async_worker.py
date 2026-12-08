@@ -77,7 +77,7 @@ class AsyncWorker(Node):
         # Initial tasks as one TaskUpdate (Tasks passed in are encoded once here). Only a root
         # worker is built with tasks; a worker under a master has them pushed by its parent
         # and reads them in _parent_message_monitor.
-        self._init_tasks: Optional[TaskUpdate] = as_task_update(tasks, sender=id)
+        self._init_tasks: Optional[TaskUpdate] = as_task_update(tasks)
         # Every finished task's Result, by uid (it outlives the task in the store): feeds the
         # final ResultBatch (minus what was streamed).
         self._results: Dict[bytes, Result] = {}
@@ -607,7 +607,7 @@ class AsyncWorker(Node):
 
     def _build_results(self, results: List[Result]) -> Outgoing:
         """A result sender's build: the results taken in one go, as one IResultBatch."""
-        return Outgoing(IResultBatch.from_results(results, sender=self.node_id))
+        return Outgoing(IResultBatch.from_results(results))
 
     def _task_callback(self, h: int, task: Task, future: AsyncFuture) -> None:
         """Process a completed task future (store handle ``h``): record status, free
@@ -633,7 +633,6 @@ class AsyncWorker(Node):
 
             # Buffer Result in per-destination queue; flush as IResultBatch (both modes)
             task_result = Result(
-                sender=self.node_id,
                 uid=task.uid,
                 task_id=task.task_id,
                 data=task.result if exception is None else None,
@@ -713,7 +712,6 @@ class AsyncWorker(Node):
         for uid, name in rejected:
             add_status[uid] = False
             result = Result(
-                sender=self.node_id,
                 uid=uid,
                 task_id=name,
                 success=False,
@@ -1048,7 +1046,7 @@ class AsyncWorker(Node):
         reason = f"{self.node_id} stopped before the task finished"
         for uid, name, client in rows:
             result = Result(
-                sender=self.node_id, uid=uid, task_id=name, success=False, exception=reason
+                uid=uid, task_id=name, success=False, exception=reason
             )
             self._results[uid] = result
             self._forward_result(result, client)
@@ -1092,7 +1090,7 @@ class AsyncWorker(Node):
             parent_sender = self._result_senders.get(self.parent.node_id)
             if parent_sender is None or parent_sender.all_sent():
                 done = await self._comm.send_message_to_parent(
-                    Done(sender=self.node_id, nresults=self._nresults_to_parent),
+                    Done(nresults=self._nresults_to_parent),
                     retries=self._config.send_retries,
                 )
                 if done:
@@ -1101,7 +1099,7 @@ class AsyncWorker(Node):
                 self.logger.warning(f"{self.node_id}: Could not report Done to the parent")
         self._save_undelivered()
 
-        return ResultBatch.from_results(self._kept_results, sender=self.node_id)
+        return ResultBatch.from_results(self._kept_results)
 
     def _save_undelivered(self) -> None:
         """Write results that were never delivered to ``{node}_results.bin``."""
@@ -1111,7 +1109,7 @@ class AsyncWorker(Node):
             pieces += [o.msg for o in outs] + queued
         if not pieces:
             return
-        batch = ResultBatch.concat(pieces, sender=self.node_id)
+        batch = ResultBatch.concat(pieces)
         fname = os.path.join(os.getcwd(), f"{self.node_id}_results.bin")
         with open(fname, "wb") as f:
             f.write(batch.to_bytes())
@@ -1181,7 +1179,7 @@ class AsyncWorker(Node):
 
     async def run(self) -> ResultBatch:
         """Main entry point: initialise, execute tasks, collect results, stop."""
-        all_results = ResultBatch(sender=self.node_id)
+        all_results = ResultBatch()
         graceful = True
         try:
             ##lazy init

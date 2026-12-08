@@ -65,7 +65,7 @@ class AsyncWorkStealingWorker(AsyncWorker):
                     if self._config.task_request_size is None
                     else self._config.task_request_size
                 )
-                task_request = TaskRequest(sender=self.node_id, ntasks=ntasks)
+                task_request = TaskRequest(ntasks=ntasks)
                 self.logger.info(
                     f"{self.node_id}: Requesting {ntasks} tasks from master"
                 )

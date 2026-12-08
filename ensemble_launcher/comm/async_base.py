@@ -287,7 +287,7 @@ class AsyncComm:
 
     def _assign_message_id(self, msg: Message) -> None:
         if self._req_res and msg.message_id is None:
-            msg.message_id = uuid.uuid4().hex
+            msg.message_id = uuid.uuid4().bytes
 
     def _is_duplicate(self, msg: Message) -> bool:
         if not self._req_res or msg.message_id is None:
@@ -559,11 +559,7 @@ class AsyncComm:
         self, raw_data: list, loop: asyncio.AbstractEventLoop, parent_id: str
     ) -> None:
         try:
-            data_frames = raw_data[1:]
-            if len(data_frames) == 1:
-                msg = Message.from_bytes(data_frames[0])
-            else:
-                msg = Message.from_byte_array(data_frames)
+            msg = Message.from_byte_array(raw_data[1:])
             if self._is_duplicate(msg):
                 self.logger.debug(
                     f"{self._node_info.node_id}: Dropping duplicate {msg.message_id} from parent"
@@ -578,11 +574,7 @@ class AsyncComm:
     async def _deserialize_and_dispatch_child(self, raw_data: list) -> None:
         full_id, sender_id, _ = _decode_identity(raw_data[0])
         try:
-            data_frames = raw_data[1:]
-            if len(data_frames) == 1:
-                msg = Message.from_bytes(data_frames[0])
-            else:
-                msg = Message.from_byte_array(data_frames)
+            msg = Message.from_byte_array(raw_data[1:])
             if self._is_duplicate(msg):
                 self.logger.debug(
                     f"{self._node_info.node_id}: Dropping duplicate {msg.message_id} from child {sender_id}"

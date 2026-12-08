@@ -188,7 +188,7 @@ class _StubComm:
 
     async def _send(self, dest, msg):
         if msg.message_id is None:  # the real comm assigns it once, on first send
-            msg.message_id = uuid.uuid4().hex
+            msg.message_id = uuid.uuid4().bytes
         self.sent.append((dest, msg))
         self.active += 1
         self.max_active = max(self.max_active, self.active)
@@ -454,7 +454,7 @@ async def test_deleted_task_is_not_sent():
 
 def _result_piece(*names):
     return IResultBatch.from_results(
-        [Result(sender="w", uid=bytes(16), task_id=n, success=True) for n in names]
+        [Result(uid=bytes(16), task_id=n, success=True) for n in names]
     )
 
 
@@ -617,7 +617,7 @@ async def _close(m, sched):
 async def _survivor_finishes_and_stop_path_returns(m, sched, cid):
     """The surviving child finishes and sends Done; the stop path's wait must return."""
     sched.finish_tasks(sched.tasks.assigned_to(sched.state.children[cid].wid))
-    m._comm.from_children.put_nowait((cid, Done(sender=cid)))
+    m._comm.from_children.put_nowait((cid, Done()))
     await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
 
@@ -672,7 +672,7 @@ async def test_failed_send_to_failed_child_does_not_fail_requeued_tasks():
     m, sched = await _recovery_master(restart=False)
     (cid_a, a), (cid_b, b) = sched.state.children.items()
     idx = sched.tasks.assigned_to(a.wid)
-    msg = sched.tasks.build_update(idx, sender="test")
+    msg = sched.tasks.build_update(idx)
     m._fail_tasks = lambda idx, reason: failed.extend(idx)
     failed = []
     sched.transition(cid_a, ChildState.FAILED, requeue=True)
@@ -691,7 +691,7 @@ async def test_done_while_holding_tasks_fails_them_and_stop_does_not_wait():
     held = {h for c in sched.state.children.values() for h in sched.tasks.assigned_to(c.wid).tolist()}
     assert held
     for cid in sched.state.children:
-        m._comm.from_children.put_nowait((cid, Done(sender=cid)))
+        m._comm.from_children.put_nowait((cid, Done()))
     await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
     assert all(
@@ -709,7 +709,7 @@ def _results_of(sched, child):
     uids = list(sched.tasks.uids(sched.tasks.assigned_to(child.wid)))
     assert uids
     return uids, IResultBatch.from_results(
-        [Result(uid=u, task_id=u.hex(), data=None) for u in uids], sender=child.id
+        [Result(uid=u, task_id=u.hex(), data=None) for u in uids]
     )
 
 
@@ -728,7 +728,7 @@ async def test_done_and_its_results_in_either_order(done_first):
     m, sched = await _recovery_master(restart=False)
     cid, child = next(iter(sched.state.children.items()))
     uids, batch = _results_of(sched, child)
-    done = Done(sender=cid, nresults=len(uids))
+    done = Done(nresults=len(uids))
     first, second = (done, batch) if done_first else (batch, done)
     m._comm.from_children.put_nowait((cid, first))
     await asyncio.sleep(0.05)
@@ -749,7 +749,7 @@ async def test_done_whose_results_never_arrive_finishes_after_the_timeout():
     m, sched = await _recovery_master(restart=False, send_retries=1, send_timeout=0.1)
     cid, child = next(iter(sched.state.children.items()))
     held = set(sched.tasks.assigned_to(child.wid).tolist())
-    m._comm.from_children.put_nowait((cid, Done(sender=cid, nresults=3)))
+    m._comm.from_children.put_nowait((cid, Done(nresults=3)))
     await asyncio.sleep(0.05)
     assert child.state is ChildState.RUNNING
     await asyncio.sleep(0.2)
@@ -769,10 +769,10 @@ async def test_queued_task_requests_count_once_with_the_latest():
     calls = []
     sched.request = lambda child_id, n: calls.append((child_id, n)) or 0
     for n in (1, 2, 3):
-        m._comm.from_children.put_nowait((cid, TaskRequest(sender=cid, ntasks=n)))
+        m._comm.from_children.put_nowait((cid, TaskRequest(ntasks=n)))
     await asyncio.sleep(0.05)
     assert calls == [(cid, 3)]
-    m._comm.from_children.put_nowait((cid, TaskRequest(sender=cid, ntasks=7)))
+    m._comm.from_children.put_nowait((cid, TaskRequest(ntasks=7)))
     await asyncio.sleep(0.05)
     assert calls == [(cid, 3), (cid, 7)]
     await _close(m, sched)

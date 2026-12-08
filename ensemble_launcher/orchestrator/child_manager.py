@@ -217,7 +217,7 @@ class ChildManager:
         up = await self._comm.sync_heartbeat_with_child(child_id=child_id)
         if up:
             self.logger.info(f"Successfully synced heart beat with {child_id}")
-            update = NodeUpdate(sender=self.node_id, nodes=proc.obj.init_nodes)
+            update = NodeUpdate(nodes=proc.obj.init_nodes)
             # A child must have its nodes before its tasks. It pings, so keep trying until
             # the update is delivered or the child dies; wait an ACK timeout between tries
             # (an unreachable peer fails at once).

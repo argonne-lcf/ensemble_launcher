@@ -103,10 +103,18 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    (5 s / 15 s, run by libzmq's threads, so a busy loop can't cause a false alarm). The watcher
    is cancelled before the socket closes, so our own close is never reported. `AsyncComm` does
    not use it yet; `ClusterClient` does.
-   Messages are typed dataclasses in `comm/messages.py`: `Message`, `Status`, `Result`,
+   Messages are typed dataclasses in `comm/messages.py`: `Message`, `Status`,
    `ResultBatch`, `IResultBatch`, `TaskUpdate`, `NodeUpdate`, `Stop`, `Done`, `TaskRequest`,
    `NodeRequest`. (Heartbeats are not a message type — they live in `comm/hb.py` as
-   `HeartBeatProcess`.)
+   `HeartBeatProcess`.) **One wire format, nothing pickled on receipt:** frames are
+   `[header "!H16s" (type id, 16-byte message_id), record (the class's `_RECORD` struct of
+   scalar fields; strings fixed width, 32 B), *_COLUMNS, *_OBJECTS]`. Decoding is two struct
+   unpacks and attaching frames. `_OBJECTS` (`NodeUpdate.nodes`, `TaskRequest.free_resources`)
+   are pickled, rare messages only; result payloads stay cloudpickled per row and are decoded
+   only by `to_results()`. Messages carry no `sender` / `receiver` / `timestamp` (the
+   identity frame says who sent it). `Result` is not a message: it is what `to_results()`
+   builds. A transport that pickles frames (the MP pipe) must turn zero-copy `memoryview`
+   columns into bytes first.
 
 3. **Scheduler** (`ensemble_launcher/scheduler/`) — assigns tasks to worker nodes.
    The live async path is `AsyncChildrenScheduler` / `AsyncTaskScheduler`

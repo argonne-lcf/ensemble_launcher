@@ -177,7 +177,7 @@ def task_update_frames(batch: int, ntasks: int) -> list:
         Task(task_id=f"b{batch}-t{i}", nnodes=1, ppn=1, executable=noop)
         for i in range(ntasks)
     ]
-    return TaskUpdate.from_tasks(tasks, sender="main").to_byte_array()
+    return TaskUpdate.from_tasks(tasks).to_byte_array()
 
 
 def result_frames(m: AsyncMaster, uids) -> list:
@@ -190,7 +190,6 @@ def result_frames(m: AsyncMaster, uids) -> list:
         if child_uids:
             batch = IResultBatch.from_results(
                 [Result(uid=uid, task_id=uid.hex(), data=None) for uid in child_uids],
-                sender=child_id,
             )
             out.append((child_id, batch.to_byte_array()))
     return out

@@ -77,7 +77,7 @@ class AsyncMaster(Node):
         # Initial tasks as one TaskUpdate (a dict/list of Tasks, e.g. from EnsembleLauncher,
         # is encoded once here). Only the root is built with tasks: they become its first
         # `scheduler.queue()`. Every other master gets its tasks pushed by its parent.
-        self._init_tasks: Optional[TaskUpdate] = as_task_update(tasks, sender=id)
+        self._init_tasks: Optional[TaskUpdate] = as_task_update(tasks)
         self._init_nodes = Nodes
         self._config = config
         self._parent_data_conn = parent_data_conn
@@ -683,7 +683,7 @@ class AsyncMaster(Node):
         """Report tasks (by handle) as failed, as results routed like any other (to their
         client or the parent). The store builds the batch from its own columns; tasks
         already finished are skipped."""
-        batch, done = self._scheduler.tasks.build_failed_results(idx, self.node_id, reason)
+        batch, done = self._scheduler.tasks.build_failed_results(idx, reason)
         if len(done):
             self.logger.warning(f"{self.node_id}: Failing {len(done)} tasks: {reason}")
             self._scheduler.queue_result(batch, idx=done)
@@ -763,7 +763,7 @@ class AsyncMaster(Node):
                 self.logger.warning(f"{self.node_id}: Failed to send final status to parent")
             if self._result_senders["parent"].all_sent():
                 delivered = await self._comm.send_message_to_parent(
-                    Done(sender=self.node_id, nresults=self._nresults_to_parent),
+                    Done(nresults=self._nresults_to_parent),
                     retries=self._config.send_retries,
                 )
                 if delivered:
@@ -782,7 +782,7 @@ class AsyncMaster(Node):
         pieces = [o.msg for o in outs] + pieces
         if not pieces:
             return
-        batch = ResultBatch.concat(pieces, sender=self.node_id)
+        batch = ResultBatch.concat(pieces)
         fname = os.path.join(os.getcwd(), f"{self.node_id}_results.bin")
         with open(fname, "wb") as f:
             f.write(batch.to_bytes())
@@ -921,7 +921,7 @@ class AsyncMaster(Node):
     def _merge_results(self, pieces: List[IResultBatch]) -> Outgoing:
         if len(pieces) == 1:
             return Outgoing(pieces[0])
-        return Outgoing(IResultBatch.concat(pieces, sender=self.node_id))
+        return Outgoing(IResultBatch.concat(pieces))
 
     def _results_streamed(self, out: Outgoing) -> None:
         self._total_streamed += out.msg.nresults
@@ -982,7 +982,7 @@ class AsyncMaster(Node):
         idx = idx[store.assigned(idx) == child.wid]
         if not len(idx):
             return None
-        return Outgoing(store.build_update(idx, sender=self.node_id), idx)
+        return Outgoing(store.build_update(idx), idx)
 
     def _task_update_delivered(self, child_id: str, out: Outgoing) -> None:
         self.logger.info(f"Sent TaskUpdate of size {out.msg.ntasks} to {child_id}")
@@ -1441,7 +1441,7 @@ class AsyncMaster(Node):
     async def _send_stop(self, child_id: str) -> None:
         try:
             await self._comm.send_message_to_child(
-                child_id, Stop(sender=self.node_id), retries=self._config.send_retries
+                child_id, Stop(), retries=self._config.send_retries
             )
         except Exception as e:
             self.logger.warning(f"{self.node_id}: Stop to {child_id} failed: {e}")
@@ -1462,7 +1462,7 @@ class AsyncMaster(Node):
             outbox = self._scheduler.parent_outbox
             while not outbox.empty():
                 pieces.append(outbox.get_nowait())
-        return ResultBatch.concat(pieces, sender=self.node_id)
+        return ResultBatch.concat(pieces)
 
     def create_an_event_loop(self) -> None:
         """Entry point for a new child process: run the async event loop."""

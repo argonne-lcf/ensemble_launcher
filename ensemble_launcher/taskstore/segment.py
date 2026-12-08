@@ -335,7 +335,7 @@ class SegmentTaskStore(TaskStore):
         update = TaskUpdate.concat(parts, **msg_fields)
         return update if inv is None else update.select(inv, **msg_fields)
 
-    def build_failed_results(self, idx, sender: str, reason: str):
+    def build_failed_results(self, idx, reason: str):
         from ensemble_launcher.comm import blob
         from ensemble_launcher.comm.messages import IResultBatch
 
@@ -349,7 +349,7 @@ class SegmentTaskStore(TaskStore):
             for raw in update.meta_columns(rows)["task_id"].tolist():
                 task_ids.append(raw.decode("ascii"))
             handles.append((s << _ROW_BITS) + rows)
-        batch = IResultBatch(sender=sender)
+        batch = IResultBatch()
         batch._uids = b"".join(uid_parts)
         batch._success = bytes(len(task_ids))
         batch._payload, batch._payload_off = blob.encode_column(

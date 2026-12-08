@@ -83,7 +83,7 @@ async_load_str_file = "import json, os, socket; from ensemble_launcher.loop impo
            "run(child_obj.run()); "\
            "print(child_obj.node_id, start, after_deserialization);"
 
-def as_task_update(tasks, sender: Optional[str] = None):
+def as_task_update(tasks):
     """Initial tasks for a node as one TaskUpdate.
 
     Accepts a TaskUpdate (returned as is), a dict or iterable of Tasks (encoded once), or
@@ -98,4 +98,4 @@ def as_task_update(tasks, sender: Optional[str] = None):
     tasks = list(tasks)
     if not tasks:
         return None
-    return TaskUpdate.from_tasks(tasks, sender=sender)
+    return TaskUpdate.from_tasks(tasks)

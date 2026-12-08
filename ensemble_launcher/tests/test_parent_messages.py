@@ -37,7 +37,7 @@ def _node(cls):
 
 def _node_update():
     node = NodeResourceList.from_config(SystemConfig(name="local", ncpus=2))
-    return NodeUpdate(sender="main", nodes=JobResource(resources=[node], nodes=[socket.gethostname()]))
+    return NodeUpdate(nodes=JobResource(resources=[node], nodes=[socket.gethostname()]))
 
 
 def _task_update():
@@ -49,7 +49,7 @@ def _task_update():
 async def test_messages_before_the_node_update_are_kept_and_handled_first(cls):
     n = _node(cls)
     early = _task_update()
-    for msg in (early, Stop(sender="main"), _node_update()):
+    for msg in (early, Stop(), _node_update()):
         n._comm.from_parent.put_nowait(msg)
     await asyncio.wait_for(n._sync_with_parent(), 5)
     assert n._init_nodes is not None
@@ -80,6 +80,6 @@ async def test_parent_dying_during_the_handshake_raises(cls):
 @pytest.mark.asyncio
 async def test_bin_packing_layout_with_stop_before_any_task_does_not_hang():
     m = _node(AsyncMaster)
-    m._comm.from_parent.put_nowait(Stop(sender="main"))
+    m._comm.from_parent.put_nowait(Stop())
     await asyncio.wait_for(m._receive_first_task_update(), 5)
     assert [type(x) for x in m._early_from_parent] == [Stop]  # left for the consumer

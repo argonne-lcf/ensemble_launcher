@@ -49,10 +49,9 @@ class MPIOProcess(IOProcess):
             frames = [self._identity_frame, msg_id.to_bytes(8, "big")]
         else:
             frames = [self._identity_frame]
-        if isinstance(data, list):
-            frames.extend(data)
-        else:
-            frames.append(data)
+        # The pipe pickles the frames, and a memoryview (a zero-copy column) can't be pickled.
+        for f in data if isinstance(data, list) else [data]:
+            frames.append(bytes(f) if isinstance(f, memoryview) else f)
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._conn.send, frames)
         return True

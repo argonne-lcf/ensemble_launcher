@@ -9,6 +9,7 @@ import time
 
 from ensemble_launcher.comm import (
     AsyncComm,
+    IResultBatch,
     NodeInfo,
     Result,
     Stop,
@@ -81,10 +82,9 @@ async def _child_async(
 
     end = time.monotonic() + duration
     counter = 0
-    try:
-        msg = Result(data=payload, task_id=f"{child_id}-{counter}", success=True).pack()
-    except Exception:
-        msg = Result(data=payload, task_id=f"{child_id}-{counter}", success=True)
+    msg = IResultBatch.from_results(
+        [Result(data=payload, task_id=f"{child_id}-{counter}", success=True)]
+    )
     while time.monotonic() < end:
         counter += 1
         await comm.send_message_to_parent(msg)

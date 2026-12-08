@@ -39,8 +39,10 @@ class FakeSend:
 
 
 def build_one(items):
-    """One message per take: its sender names the items it holds."""
-    return Outgoing(Done(sender="+".join(items)), list(items))
+    """One message per take: its label names the items it holds."""
+    msg = Done()
+    msg.label = "+".join(items)
+    return Outgoing(msg, list(items))
 
 
 async def settle(n=10):
@@ -145,11 +147,11 @@ async def test_window_one_takes_next_item_only_after_delivery():
     s.outbox.put_nowait("a")
     s.outbox.put_nowait("b")
     await settle()
-    assert [m.sender for m in send.calls] == ["a"]
+    assert [m.label for m in send.calls] == ["a"]
     assert s.outbox.qsize() == 1  # "b" not taken: no slot
     send.answer(True)
     await settle()
-    assert [m.sender for m in send.calls] == ["a", "b"]
+    assert [m.label for m in send.calls] == ["a", "b"]
     send.answer(True)
     await settle()
     assert s.all_sent()
@@ -165,10 +167,10 @@ async def test_window_n_keeps_n_in_flight_in_queue_order():
         s.outbox.put_nowait(x)
     await settle()
     assert s.inflight == 3
-    assert [m.sender for m in send.calls] == ["a", "b", "c"]
+    assert [m.label for m in send.calls] == ["a", "b", "c"]
     send.answer(True)
     await settle()
-    assert s.inflight == 3 and [m.sender for m in send.calls][-1] == "d"
+    assert s.inflight == 3 and [m.label for m in send.calls][-1] == "d"
     await close(s)
 
 
@@ -182,12 +184,12 @@ async def test_resend_is_never_overtaken():
     await settle()
     send.answer(False)
     await asyncio.sleep(0.02)  # waiting for the resend: "b" must not go out
-    assert [m.sender for m in send.calls] == ["a"]
+    assert [m.label for m in send.calls] == ["a"]
     await asyncio.sleep(0.06)
-    assert [m.sender for m in send.calls] == ["a", "a"]
+    assert [m.label for m in send.calls] == ["a", "a"]
     send.answer(True)
     await settle()
-    assert [m.sender for m in send.calls] == ["a", "a", "b"]
+    assert [m.label for m in send.calls] == ["a", "a", "b"]
     await close(s)
 
 
@@ -202,7 +204,7 @@ async def test_merge_off_sends_one_message_per_item():
         s.outbox.put_nowait(x)
     s.start()
     await settle()
-    assert [m.sender for m in send.calls] == ["a", "b", "c"]
+    assert [m.label for m in send.calls] == ["a", "b", "c"]
     await close(s)
 
 
@@ -216,10 +218,10 @@ async def test_merge_folds_items_queued_during_a_send():
     for x in "bcd":
         s.outbox.put_nowait(x)
     await settle()
-    assert [m.sender for m in send.calls] == ["a"]
+    assert [m.label for m in send.calls] == ["a"]
     send.answer(True)
     await settle()
-    assert [m.sender for m in send.calls] == ["a", "b+c+d"]
+    assert [m.label for m in send.calls] == ["a", "b+c+d"]
     send.answer(True)
     await settle()
     await asyncio.wait_for(s.outbox.join(), 1)  # all four items done
@@ -236,7 +238,7 @@ async def test_ready_holds_the_loop():
     assert send.calls == [] and s.outbox.qsize() == 1
     ready.set()
     await settle()
-    assert [m.sender for m in send.calls] == ["a"]
+    assert [m.label for m in send.calls] == ["a"]
     await close(s)
 
 
@@ -246,8 +248,8 @@ async def test_ready_holds_the_loop():
     [
         lambda items: None,
         lambda items: 1 / 0,
-        lambda items: Done(sender="x"),  # a bare message
-        lambda items: (Done(sender="x"), None),  # a plain tuple
+        lambda items: Done(),  # a bare message
+        lambda items: (Done(), None),  # a plain tuple
         lambda items: Outgoing("not a message"),
     ],
 )
@@ -262,7 +264,7 @@ async def test_build_none_or_bad_keeps_the_loop_going(bad):
     s.outbox.put_nowait("bad")
     s.outbox.put_nowait("good")
     await settle()
-    assert [m.sender for m in send.calls] == ["good"]
+    assert [m.label for m in send.calls] == ["good"]
     assert s.all_sent()
     await asyncio.wait_for(s.outbox.join(), 1)
     await close(s)
@@ -280,7 +282,7 @@ async def test_linger_waits_then_sends_everything_queued():
     s.outbox.put_nowait("b")
     await _wait(lambda: send.calls)
     assert 0.18 <= loop.time() - start < 0.4
-    assert [m.sender for m in send.calls] == ["a+b"]
+    assert [m.label for m in send.calls] == ["a+b"]
     await close(s)
 
 
@@ -293,7 +295,7 @@ async def test_flush_does_not_linger():
     await settle()
     s.outbox.put_nowait("b")
     assert await s.flush(1)
-    assert [m.sender for m in send.calls] == ["a+b"]
+    assert [m.label for m in send.calls] == ["a+b"]
     # After the flush, lingering is back.
     s.outbox.put_nowait("c")
     await asyncio.sleep(0.05)
@@ -344,7 +346,7 @@ async def test_unsent_gives_unacked_oldest_first_and_queued_items():
         s.outbox.put_nowait(x)
     await settle()
     outs, items = s.unsent()
-    assert [o.msg.sender for o in outs] == ["a", "b"]
+    assert [o.msg.label for o in outs] == ["a", "b"]
     assert items == ["c", "d"] and s.outbox.empty()
     await close(s)
 
@@ -359,7 +361,7 @@ async def test_close_cancels_inflight_send_and_keeps_it_unacked():
     await s.close()
     assert s.inflight == 0
     outs, _ = s.unsent()
-    assert [o.msg.sender for o in outs] == ["a"]
+    assert [o.msg.label for o in outs] == ["a"]
 
 
 @pytest.mark.asyncio
@@ -374,4 +376,4 @@ async def test_after_close_a_pending_resend_never_fires():
     await s.close()
     await asyncio.sleep(0.1)
     assert len(send.calls) == 1
-    assert [o.msg.sender for o in s.unacked()] == ["a"]
+    assert [o.msg.label for o in s.unacked()] == ["a"]

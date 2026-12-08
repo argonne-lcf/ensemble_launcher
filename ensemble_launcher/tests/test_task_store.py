@@ -97,9 +97,8 @@ class TestBasics:
         store.add(ua)
         store.add(ub)
         order = [b[2], a[0], a[1], b[0], a[3]]
-        msg = store.build_update(_h(store, order), sender="m")
+        msg = store.build_update(_h(store, order))
         msg = Message.from_byte_array(msg.to_byte_array())
-        assert msg.sender == "m"
         assert msg.uids() == [t.uid for t in order]  # uids travel in the message
         assert [t.task_id for t in msg.to_tasks()] == ["b2", "a0", "a1", "b0", "a3"]
 
@@ -225,11 +224,11 @@ class TestClients:
         b, ub = _received("b", 3)
         ia, ib = store.add(ua), store.add(ub)
         store.release(ia[1:2])
-        batch, done = store.build_failed_results([ib[0], ia[1], ia[2]], "m", "boom")
+        batch, done = store.build_failed_results([ib[0], ia[1], ia[2]], "boom")
         assert done.tolist() == [ia[2], ib[0]]  # the released one is skipped
         batch = Message.from_byte_array(batch.to_byte_array())
         results = batch.to_results()
-        assert batch.sender == "m" and batch.uids() == store.uids(done)
+        assert batch.uids() == store.uids(done)
         assert [(r.task_id, r.success, r.exception) for r in results] == [
             ("a2", False, "boom"),
             ("b0", False, "boom"),

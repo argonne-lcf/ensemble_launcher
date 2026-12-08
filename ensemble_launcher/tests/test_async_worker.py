@@ -420,7 +420,7 @@ class _StubComm:
 
     async def _send(self, dest, msg):
         if msg.message_id is None:  # the real comm assigns it once, on first send
-            msg.message_id = uuid.uuid4().hex
+            msg.message_id = uuid.uuid4().bytes
         self.sent.append((dest, msg))
         return await self.behavior[dest](msg)
 
@@ -450,7 +450,7 @@ def _queue_results(w, dest_id, *task_ids):
     """Finish results for ``dest_id`` ("main": the parent) the way a task callback does."""
     client = dest_id if dest_id.startswith("client-") else None
     for tid in task_ids:
-        w._forward_result(Result(sender="test", uid=_uid(tid), task_id=tid, success=True), client)
+        w._forward_result(Result(uid=_uid(tid), task_id=tid, success=True), client)
 
 
 async def _wait_until(cond, timeout=5.0):

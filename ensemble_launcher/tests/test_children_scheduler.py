@@ -491,7 +491,7 @@ def _results(uids, ok=True):
     from ensemble_launcher.comm.messages import IResultBatch, Result
 
     return IResultBatch.from_results(
-        [Result(sender="w", uid=u, task_id=f"r{i}", success=ok) for i, u in enumerate(uids)]
+        [Result(uid=u, task_id=f"r{i}", success=ok) for i, u in enumerate(uids)]
     )
 
 
@@ -604,6 +604,6 @@ async def test_unfinished_lists_pool_then_children_once_each():
 
     # Failing them through queue_result empties the scheduler.
     for _, h in sched.unfinished():
-        batch, done = sched.tasks.build_failed_results(h, "main", "stop")
+        batch, done = sched.tasks.build_failed_results(h, "stop")
         sched.queue_result(batch, idx=done)
     assert len(sched.tasks) == 0

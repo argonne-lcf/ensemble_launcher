@@ -1,9 +1,9 @@
 import json
+import logging
 import pickle
 import struct
-from dataclasses import dataclass, field, fields
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Type, Union
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 import cloudpickle
 import numpy as np
@@ -22,118 +22,127 @@ from ensemble_launcher.ensemble.ensemble import (
 )
 from ensemble_launcher.scheduler.resource import JobResource
 
+logger = logging.getLogger(__name__)
 
 _MSG_REGISTRY: Dict[int, Type["Message"]] = {}
+
+# --------------------------------------------------------------------------- #
+#  Wire format                                                                #
+# --------------------------------------------------------------------------- #
+#
+# Every message travels as frames, and nothing in them is pickled except what a class
+# lists in ``_OBJECTS`` (rare messages only) and result payloads (decoded only by whoever
+# asks for them):
+#
+#   [header] [record] [column 0] [column 1] ... [object 0] ...
+#
+# ``header``  "!H16s": type id, message_id (16 zero bytes = none)
+# ``record``  the class's scalar fields, packed with its ``_RECORD`` struct (b"" if none);
+#             strings are fixed width (STR_BYTES), null padded
+# columns     ``_COLUMNS`` attributes as they are (bytes, buffers, arrays; "*_off" ones are
+#             int64 offsets)
+# objects     ``_OBJECTS``: (field, encode, decode), one frame each
+#
+# Receiving one only unpacks the two structs and wraps the frames.
+
+_HEADER = struct.Struct("!H16s")
+_NO_ID = bytes(16)
+STR_BYTES = 32
+
+
+def _record(fmt: str, *names: str) -> Tuple[struct.Struct, Tuple[str, ...]]:
+    return struct.Struct("!" + fmt), names
+
+
+def _dump(obj) -> bytes:
+    return b"" if obj is None else pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _load(frame):
+    return None if len(frame) == 0 else pickle.loads(frame)
+
+
+def _pack_value(v):
+    if isinstance(v, str):
+        b = v.encode()
+        if len(b) > STR_BYTES:
+            logger.warning(f"String field {v!r} truncated to {STR_BYTES} bytes")
+        return b
+    return v
+
+
+def _unpack_value(v):
+    return v.rstrip(b"\0").decode() if isinstance(v, bytes) else v
 
 
 @dataclass
 class Message:
+    """Base of every message. See the wire format above."""
+
     MSG_TYPE_ID: int = field(default=0, init=False, repr=False)
 
-    sender: str = None
-    receiver: str = None
-    timestamp: datetime = field(default_factory=datetime.now)
-    message_id: Optional[str] = None
+    message_id: Optional[bytes] = None
 
-    _packed: bool = field(default=False, init=False, repr=False)
-    _raw_deep: Optional[bytes] = field(default=None, init=False, repr=False)
-
-    def to_dict(self):
-        return {
-            "sender": self.sender,
-            "receiver": self.receiver,
-            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
-            "message_id": self.message_id,
-        }
-
-    # ------------------------------------------------------------------ #
-    #  pack / unpack                                                      #
-    # ------------------------------------------------------------------ #
-
-    @property
-    def is_packed(self) -> bool:
-        return self._packed
-
-    def _check_unpacked(self, field_name: str) -> None:
-        if self._packed:
-            raise RuntimeError(
-                f"{type(self).__name__}.{field_name} not accessible in packed state "
-                "— call unpack() first"
-            )
-
-    def pack(self):
-        if self._packed:
-            return self
-        self._packed = True
-        return self
-
-    def unpack(self) -> None:
-        if not self._packed:
-            return
-        self._packed = False
-
-    # ------------------------------------------------------------------ #
-    #  to_byte_array / from_byte_array  (zero-copy fast path)            #
-    # ------------------------------------------------------------------ #
+    _RECORD = None  # (struct, field names) or None
+    _COLUMNS = ()  # attribute names, in frame order
+    _OBJECTS = ()  # (field name, encode, decode)
 
     def to_byte_array(self) -> list:
-        if not self._packed:
-            self.pack()
-        shallow = {
-            k: v
-            for k, v in self.__dict__.items()
-            if k not in ("_packed", "_raw_deep", "MSG_TYPE_ID")
-        }
-        shallow_blob = cloudpickle.dumps(shallow)
-        header = struct.pack("!HI", self.MSG_TYPE_ID, len(shallow_blob))
-        if self._raw_deep is not None:
-            return [header, shallow_blob, self._raw_deep]
-        return [header, shallow_blob]
+        frames = [_HEADER.pack(self.MSG_TYPE_ID, self.message_id or _NO_ID)]
+        rec = self._RECORD
+        frames.append(rec[0].pack(*(_pack_value(getattr(self, n)) for n in rec[1])) if rec else b"")
+        for name in self._COLUMNS:
+            col = getattr(self, name)
+            frames.append(memoryview(col).cast("B") if isinstance(col, np.ndarray) else bytes(col))
+        frames.extend(enc(getattr(self, name)) for name, enc, _ in self._OBJECTS)
+        return frames
 
     @classmethod
     def from_byte_array(cls, frames: list) -> "Message":
-        header = frames[0]
-        (type_id,) = struct.unpack_from("!H", header, 0)
+        type_id, message_id = _HEADER.unpack(frames[0])
         msg_cls = _MSG_REGISTRY.get(type_id)
         if msg_cls is None:
             raise ValueError(f"Unknown message type ID: {type_id}")
-        if msg_cls is not cls and msg_cls.from_byte_array is not Message.from_byte_array:
-            return msg_cls.from_byte_array(frames)
-        shallow_blob = frames[1]
-        shallow_dict = cloudpickle.loads(shallow_blob)
-        deep_blob = frames[2] if len(frames) > 2 else None
         msg = msg_cls.__new__(msg_cls)
-        msg.__dict__.update(shallow_dict)
-        msg._packed = True
-        msg._raw_deep = deep_blob
-        msg.MSG_TYPE_ID = type_id
+        msg.message_id = None if message_id == _NO_ID else message_id
+        rec = msg_cls._RECORD
+        if rec:
+            for name, v in zip(rec[1], rec[0].unpack(frames[1])):
+                setattr(msg, name, _unpack_value(v))
+        ncols = len(msg_cls._COLUMNS)
+        for name, frame in zip(msg_cls._COLUMNS, frames[2 : 2 + ncols]):
+            setattr(msg, name, blob.offsets_from_frame(frame) if name.endswith("_off") else frame)
+        for (name, _, dec), frame in zip(msg_cls._OBJECTS, frames[2 + ncols :]):
+            setattr(msg, name, dec(frame))
+        msg._post_decode()
         return msg
 
-    # ------------------------------------------------------------------ #
-    #  to_bytes / from_bytes  (compat wrappers)                          #
-    # ------------------------------------------------------------------ #
+    def _post_decode(self) -> None:
+        pass
 
     def to_bytes(self) -> bytes:
-        return b"".join(self.to_byte_array())
+        """One buffer: ``!I`` frame count, ``!Q`` per frame length, then the frames."""
+        frames = self.to_byte_array()
+        lengths = struct.pack(f"!I{len(frames)}Q", len(frames), *(len(f) for f in frames))
+        return b"".join([lengths] + frames)
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> "Message":
-        (type_id,) = struct.unpack_from("!H", data, 0)
-        msg_cls = _MSG_REGISTRY.get(type_id)
-        if msg_cls is None:
-            raise ValueError(f"Unknown message type ID: {type_id}")
-        if msg_cls is not cls and msg_cls.from_bytes is not Message.from_bytes:
-            return msg_cls.from_bytes(data)
-        (shallow_len,) = struct.unpack_from("!I", data, 2)
-        shallow_dict = cloudpickle.loads(data[6 : 6 + shallow_len])
-        mv = memoryview(data)
-        deep_blob = mv[6 + shallow_len :]
-        msg = msg_cls.__new__(msg_cls)
-        msg.__dict__.update(shallow_dict)
-        msg._packed = True
-        msg._raw_deep = deep_blob if len(deep_blob) > 0 else None
-        msg.MSG_TYPE_ID = type_id
-        return msg
+    def from_bytes(cls, data) -> "Message":
+        (nframes,) = struct.unpack_from("!I", data, 0)
+        lengths = struct.unpack_from(f"!{nframes}Q", data, 4)
+        mv, pos, frames = memoryview(data), 4 + 8 * nframes, []
+        for n in lengths:
+            frames.append(mv[pos : pos + n])
+            pos += n
+        return cls.from_byte_array(frames)
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for name in self._COLUMNS:
+            col = getattr(self, name)
+            total += col.nbytes if isinstance(col, np.ndarray) else len(col)
+        return total
 
 
 @dataclass
@@ -150,14 +159,16 @@ class Status(Message):
     task_throughput: float = 0.0
     tag: str = ""
 
+    _RECORD = _record(
+        f"qqqqdqd{STR_BYTES}s",
+        "nrunning_tasks", "nfailed_tasks", "nsuccessful_tasks", "nfree_cores",
+        "nfree_gpus", "nremaining_tasks", "task_throughput", "tag",
+    )  # fmt: skip
+
     def __add__(self, other: Any) -> "Status":
         if not isinstance(other, Status):
-            raise TypeError(
-                f"Cannot add Status and {type(other)}"
-            )  # Should raise, not return
+            raise TypeError(f"Cannot add Status and {type(other)}")
         return Status(
-            sender=self.sender,
-            receiver=self.receiver,
             nrunning_tasks=self.nrunning_tasks + other.nrunning_tasks,
             nfailed_tasks=self.nfailed_tasks + other.nfailed_tasks,
             nsuccessful_tasks=self.nsuccessful_tasks + other.nsuccessful_tasks,
@@ -173,10 +184,6 @@ class Status(Message):
         with open(fname, "w") as f:
             json.dump(
                 {
-                    "sender": self.sender,
-                    "receiver": self.receiver,
-                    "timestamp": self.timestamp.isoformat() if self.timestamp else None,
-                    "message_id": self.message_id,
                     "nrunning_tasks": self.nrunning_tasks,
                     "nfailed_tasks": self.nfailed_tasks,
                     "nsuccessful_tasks": self.nsuccessful_tasks,
@@ -189,8 +196,9 @@ class Status(Message):
 
 
 @dataclass
-class Result(Message):
-    MSG_TYPE_ID: int = field(default=2, init=False, repr=False)
+class Result:
+    """One task's result, as user code sees it. Not a message: results travel in
+    `IResultBatch` columns, and `to_results()` builds these."""
 
     data: Any = None
     task_id: str = None
@@ -199,104 +207,16 @@ class Result(Message):
     uid: Optional[bytes] = None
 
     def to_dict(self):
-        ret_dict = super().to_dict()
-        ret_dict.update(
-            {
-                "data": self.data,
-                "task_id": self.task_id,
-                "success": self.success,
-                "exception": self.exception,
-            }
-        )
-        return ret_dict
-
-
-# --------------------------------------------------------------------------- #
-#  Blob-backed messages                                                       #
-# --------------------------------------------------------------------------- #
-#
-# TaskUpdate and the result batches carry their items as columns (comm/blob.py) instead of one
-# Python object per item. Frames on the wire:
-#
-#   [header] [container] [column 0] [column 1] ...
-#
-# ``header`` is ``!HI`` (type id, container length), as for every other message, and
-# ``container`` pickles the message's own dataclass fields (sender, message_id, ...). Receiving
-# one only wraps the frames: nothing is decoded per item until someone asks for it.
-
-_SKIP_FIELDS = ("MSG_TYPE_ID", "_packed", "_raw_deep")
-
-
-class _BlobMessage:
-    """Shared frame layout for messages whose payload is a fixed list of columns."""
-
-    _COLUMNS: tuple = ()  # attribute names, in frame order; "*_off" ones are int64 offsets
-
-    def _container(self) -> dict:
         return {
-            f.name: getattr(self, f.name)
-            for f in fields(self)
-            if f.name not in _SKIP_FIELDS
+            "data": self.data,
+            "task_id": self.task_id,
+            "success": self.success,
+            "exception": self.exception,
         }
-
-    def _frames(self) -> list:
-        out = []
-        for name in self._COLUMNS:
-            col = getattr(self, name)
-            out.append(memoryview(col).cast("B") if isinstance(col, np.ndarray) else bytes(col))
-        return out
-
-    def to_byte_array(self) -> list:
-        container = pickle.dumps(self._container(), protocol=pickle.HIGHEST_PROTOCOL)
-        header = struct.pack("!HI", self.MSG_TYPE_ID, len(container))
-        return [header, container] + self._frames()
-
-    @classmethod
-    def _from_frames(cls, container_blob, columns: list):
-        msg = cls.__new__(cls)
-        msg.__dict__.update(pickle.loads(container_blob))
-        msg._packed = False
-        msg._raw_deep = None
-        for name, frame in zip(cls._COLUMNS, columns):
-            setattr(msg, name, blob.offsets_from_frame(frame) if name.endswith("_off") else frame)
-        msg._post_decode()
-        return msg
-
-    def _post_decode(self) -> None:
-        pass
-
-    @classmethod
-    def from_byte_array(cls, frames: list):
-        return cls._from_frames(frames[1], frames[2:])
-
-    def to_bytes(self) -> bytes:
-        """One buffer: ``!HI`` (type id, frame count), ``!Q`` per frame length, then the frames."""
-        frames = self.to_byte_array()[1:]
-        head = struct.pack("!HI", self.MSG_TYPE_ID, len(frames))
-        lengths = struct.pack(f"!{len(frames)}Q", *(len(f) for f in frames))
-        return b"".join([head, lengths] + frames)
-
-    @classmethod
-    def from_bytes(cls, data: bytes):
-        (_, nframes) = struct.unpack_from("!HI", data, 0)
-        lengths = struct.unpack_from(f"!{nframes}Q", data, 6)
-        mv, pos, frames = memoryview(data), 6 + 8 * nframes, []
-        for n in lengths:
-            frames.append(mv[pos : pos + n])
-            pos += n
-        return cls._from_frames(frames[0], frames[1:])
-
-    @property
-    def nbytes(self) -> int:
-        total = 0
-        for name in self._COLUMNS:
-            col = getattr(self, name)
-            total += col.nbytes if isinstance(col, np.ndarray) else len(col)
-        return total
 
 
 @dataclass
-class _ResultColumns(_BlobMessage):
+class _ResultColumns(Message):
     """Results as columns: ``uids`` (16 B each), ``success`` (1 B each), and a payload record
     ``cloudpickle((task_id, data, exception))`` per result.
 
@@ -345,8 +265,8 @@ class _ResultColumns(_BlobMessage):
                 task_id, data, exception = cloudpickle.loads(
                     blob.record(self._payload, self._payload_off, i)
                 )
-                out.append(Result(sender=self.sender, uid=uid, task_id=task_id, data=data,
-                                  success=ok, exception=exception))  # fmt: skip
+                out.append(Result(uid=uid, task_id=task_id, data=data, success=ok,
+                                  exception=exception))  # fmt: skip
             self._decoded = out
         return self._decoded
 
@@ -378,19 +298,19 @@ class _ResultColumns(_BlobMessage):
 
 
 @dataclass
-class ResultBatch(_ResultColumns, Message):
+class ResultBatch(_ResultColumns):
     MSG_TYPE_ID: int = field(default=3, init=False, repr=False)
 
 
 # Results as they travel between nodes. `ResultBatch` (same layout) is what `run()` returns and
 # what the parent-dead fallback file holds; it is no longer sent between nodes (see `Done`).
 @dataclass
-class IResultBatch(_ResultColumns, Message):
+class IResultBatch(_ResultColumns):
     MSG_TYPE_ID: int = field(default=4, init=False, repr=False)
 
 
 @dataclass
-class TaskUpdate(_BlobMessage, Message):
+class TaskUpdate(Message):
     """Tasks as columns: ``uids`` (16 B each), a fixed-width metadata record per task (every
     non-deep field, one `ensemble.META_DTYPE` row; read whole columns with `meta_columns`) and
     a deep record per task (executable, args, kwargs, env,
@@ -403,6 +323,9 @@ class TaskUpdate(_BlobMessage, Message):
     deleted_uids: List[bytes] = field(default_factory=list)
 
     _COLUMNS = ("_uids", "_meta", "_deep", "_deep_off")
+    _OBJECTS = (
+        ("deleted_uids", b"".join, lambda f: blob.split_fixed(f, blob.UID_BYTES)),
+    )
 
     def __post_init__(self):
         self._uids = b""
@@ -478,6 +401,8 @@ class NodeUpdate(Message):
 
     nodes: Optional[JobResource] = None
 
+    _OBJECTS = (("nodes", _dump, _load),)
+
 
 @dataclass
 class Stop(Message):
@@ -494,15 +419,15 @@ class TaskRequest(Message):
     ntasks: int = 0
     free_resources: Optional[JobResource] = None
 
+    _RECORD = _record("q", "ntasks")
+    _OBJECTS = (("free_resources", _dump, _load),)
+
 
 @dataclass
 class NodeRequest(Message):
     MSG_TYPE_ID: int = field(default=11, init=False, repr=False)
 
 
-# A child is finished: sent to its parent after every one of its results was delivered (all
-# result sends ACKed). Results are buffered by type on the receiver, so they are all there by the
-# time Done is read. (A child's final ResultBatch used to carry this meaning.)
 @dataclass
 class Done(Message):
     """A node is finished. ``nresults``: result rows it sent to this parent, so the parent
@@ -511,11 +436,12 @@ class Done(Message):
     MSG_TYPE_ID: int = field(default=12, init=False, repr=False)
     nresults: int = 0
 
+    _RECORD = _record("q", "nresults")
+
 
 all_messages = [
     Message,
     Status,
-    Result,
     ResultBatch,
     TaskUpdate,
     NodeUpdate,

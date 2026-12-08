@@ -316,9 +316,9 @@ class ClusterClient:
             self._buffer = waiting
         if not ready:
             return
-        msg = TaskUpdate.from_tasks(ready, sender=self._client_id)
+        msg = TaskUpdate.from_tasks(ready)
         if self._req_res:
-            msg.message_id = uuid.uuid4().hex
+            msg.message_id = uuid.uuid4().bytes
         sent = asyncio.run_coroutine_threadsafe(
             self._send(msg.to_byte_array(), [t.uid for t in ready]), self._loop
         )

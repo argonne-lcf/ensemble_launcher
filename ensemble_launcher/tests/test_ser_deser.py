@@ -56,6 +56,7 @@ def _make_callable_task(**overrides):
 # ================================================================== #
 
 from ensemble_launcher.comm.messages import (
+    Done,
     IResultBatch,
     Message,
     NodeRequest,
@@ -72,8 +73,6 @@ from ensemble_launcher.comm.messages import (
 
 def _make_result(**overrides):
     defaults = dict(
-        sender="w0",
-        receiver="main",
         data={"accuracy": 0.95, "loss": 0.1},
         task_id="task-42",
         success=True,
@@ -87,7 +86,7 @@ def _make_result_batch(n=3):
     results = [
         _make_result(task_id=f"task-{i}", data={"val": i}) for i in range(n)
     ]
-    return ResultBatch.from_results(results, sender="w0", receiver="main")
+    return ResultBatch.from_results(results)
 
 
 def _make_task_update():
@@ -107,34 +106,28 @@ def _make_task_update():
         args=(10,),
     )
     return TaskUpdate.from_tasks(
-        [t1], sender="main", receiver="w0", deleted_uids=[t2.uid]
+        [t1], deleted_uids=[t2.uid]
     )
 
 
 # ------------------------------------------------------------------ #
-#  Message base (metadata-only) — pack/unpack are no-ops              #
+#  Message base: header only                                           #
 # ------------------------------------------------------------------ #
 
 
 class TestMessageBase:
-    def test_pack_unpack_noop(self):
-        m = Message(sender="a", receiver="b")
-        m.pack()
-        assert m.is_packed
-        assert m.sender == "a"
-        m.unpack()
-        assert not m.is_packed
-        assert m.sender == "a"
+    def test_message_id_travels_in_the_header(self):
+        mid = bytes(range(16))
+        for back in (Message.from_bytes(Message(message_id=mid).to_bytes()),
+                     Message.from_byte_array(Message(message_id=mid).to_byte_array())):
+            assert type(back) is Message and back.message_id == mid
 
-    def test_to_bytes_from_bytes_roundtrip(self):
-        m = Message(sender="a", receiver="b", message_id="m1")
-        wire = m.to_bytes()
-        m2 = Message.from_bytes(wire)
-        assert isinstance(m2, Message)
-        m2.unpack()
-        assert m2.sender == "a"
-        assert m2.receiver == "b"
-        assert m2.message_id == "m1"
+    def test_no_message_id_stays_none(self):
+        assert Message.from_byte_array(Stop().to_byte_array()).message_id is None
+
+    def test_header_and_record_frames(self):
+        frames = Done(nresults=3).to_byte_array()
+        assert len(frames) == 2 and len(frames[0]) == 18  # "!H16s" header, "!q" record
 
 
 # ------------------------------------------------------------------ #
@@ -172,8 +165,8 @@ class TestTaskUpdateRoundtrip:
     @pytest.mark.parametrize("make", [_make_str_task, _make_callable_task])
     def test_every_field_survives(self, make):
         t = make(status=TaskStatus.READY, estimated_runtime=2.5, driver_only=True)
-        u = _wire(_TU.from_tasks([t], sender="main"))
-        assert u.sender == "main" and u.ntasks == 1
+        u = _wire(_TU.from_tasks([t]))
+        assert u.ntasks == 1
         back = u.task(0)
         got, want = _all_fields(back), _all_fields(t)
         if callable(want["executable"]):
@@ -210,7 +203,7 @@ class TestTaskUpdateRoundtrip:
         assert [u.uid_at(i) for i in range(5)] == [t.uid for t in tasks]
 
     def test_empty_update(self):
-        u = _wire(_TU(sender="main"))
+        u = _wire(_TU())
         assert u.ntasks == 0 and u.uids() == [] and u.to_tasks() == []
 
     def test_deleted_uids_travel(self):
@@ -221,8 +214,8 @@ class TestTaskUpdateRoundtrip:
         from ensemble_launcher.comm.messages import Message
 
         tasks = [_make_str_task(task_id=f"t{i}", args=(i,)) for i in range(3)]
-        u = Message.from_bytes(_TU.from_tasks(tasks, message_id="m1").to_bytes())
-        assert type(u) is _TU and u.message_id == "m1"
+        u = Message.from_bytes(_TU.from_tasks(tasks, message_id=b"m" * 16).to_bytes())
+        assert type(u) is _TU and u.message_id == b"m" * 16
         assert [t.args for t in u.to_tasks()] == [(0,), (1,), (2,)]
 
 
@@ -233,8 +226,7 @@ class TestTaskUpdateSelectConcat:
     def test_select_keeps_given_order(self):
         tasks = self._tasks()
         u = _wire(_TU.from_tasks(tasks))
-        s = _wire(u.select([4, 0, 1, 2], sender="m"))
-        assert s.sender == "m"
+        s = _wire(u.select([4, 0, 1, 2]))
         assert s.uids() == [tasks[i].uid for i in (4, 0, 1, 2)]
         assert [t.args for t in s.to_tasks()] == [(4,), (0,), (1,), (2,)]
 
@@ -270,8 +262,8 @@ class TestResultBatches:
     @pytest.mark.parametrize("cls", [ResultBatch, IResultBatch])
     def test_roundtrip(self, cls):
         rs = _results()
-        b = _wire(cls.from_results(rs, sender="w0"))
-        assert type(b) is cls and b.sender == "w0" and b.nresults == 4
+        b = _wire(cls.from_results(rs))
+        assert type(b) is cls and b.nresults == 4
         assert list(b.rows()) == [(r.uid, r.success) for r in rs]
         got = [(r.uid, r.task_id, r.data, r.success, r.exception) for r in b.data]
         assert got == [(r.uid, r.task_id, r.data, r.success, r.exception) for r in rs]
@@ -295,8 +287,8 @@ class TestResultBatches:
         assert np.array_equal(b.data[0].data, arr)
 
     def test_to_bytes_from_bytes(self):
-        b = Message.from_bytes(IResultBatch.from_results(_results(3), message_id="r1").to_bytes())
-        assert type(b) is IResultBatch and b.message_id == "r1" and b.nresults == 3
+        b = Message.from_bytes(IResultBatch.from_results(_results(3), message_id=b"r" * 16).to_bytes())
+        assert type(b) is IResultBatch and b.message_id == b"r" * 16 and b.nresults == 3
 
     def test_empty(self):
         b = _wire(ResultBatch.from_results([]))
@@ -308,56 +300,48 @@ class TestResultBatches:
 # ------------------------------------------------------------------ #
 
 
-class TestMetadataOnlyMessages:
-    def test_status_roundtrip(self):
-        s = Status(
-            sender="w0",
-            receiver="main",
-            nrunning_tasks=5,
-            nfailed_tasks=1,
-            nsuccessful_tasks=10,
-            nfree_cores=8,
-            nfree_gpus=2,
-            nremaining_tasks=20,
-            task_throughput=3.14,
-            tag="gpu-pool",
-        )
-        wire = s.to_bytes()
-        s2 = Message.from_bytes(wire)
-        assert isinstance(s2, Status)
-        s2.unpack()
-        assert s2.nrunning_tasks == 5
-        assert s2.nfailed_tasks == 1
-        assert s2.nsuccessful_tasks == 10
-        assert s2.nfree_cores == 8
-        assert s2.nfree_gpus == 2
-        assert s2.nremaining_tasks == 20
-        assert s2.task_throughput == 3.14
-        assert s2.tag == "gpu-pool"
+def _job_resource():
+    import socket
 
-    def test_stop_roundtrip(self):
-        s = Stop(sender="main")
-        wire = s.to_bytes()
-        s2 = Message.from_bytes(wire)
-        assert isinstance(s2, Stop)
-        s2.unpack()
-        assert s2.sender == "main"
+    from ensemble_launcher.config import SystemConfig
+    from ensemble_launcher.scheduler.resource import JobResource, NodeResourceList
 
-    def test_task_request_roundtrip(self):
-        tr = TaskRequest(sender="w0", receiver="main", ntasks=5)
-        wire = tr.to_bytes()
-        tr2 = Message.from_bytes(wire)
-        assert isinstance(tr2, TaskRequest)
-        tr2.unpack()
-        assert tr2.ntasks == 5
+    node = NodeResourceList.from_config(SystemConfig(name="local", ncpus=2))
+    return JobResource(resources=[node], nodes=[socket.gethostname()])
 
-    def test_node_request_roundtrip(self):
-        nr = NodeRequest(sender="main", receiver="w0")
-        wire = nr.to_bytes()
-        nr2 = Message.from_bytes(wire)
-        assert isinstance(nr2, NodeRequest)
-        nr2.unpack()
-        assert nr2.sender == "main"
+
+def _both_ways(msg):
+    """The message decoded from frames and from one buffer."""
+    return [Message.from_byte_array(msg.to_byte_array()), Message.from_bytes(msg.to_bytes())]
+
+
+class TestSmallMessages:
+    def test_status(self):
+        s = Status(nrunning_tasks=5, nfailed_tasks=1, nsuccessful_tasks=10, nfree_cores=8,
+                   nfree_gpus=2.5, nremaining_tasks=20, task_throughput=3.14, tag="gpu-pool")  # fmt: skip
+        for s2 in _both_ways(s):
+            assert s2 == s
+
+    def test_status_tag_longer_than_its_width_is_truncated(self, caplog):
+        with caplog.at_level("WARNING"):
+            s2 = _both_ways(Status(tag="x" * 40))[0]
+        assert s2.tag == "x" * 32 and "truncated" in caplog.text
+
+    @pytest.mark.parametrize("msg", [Stop(), NodeRequest(), Done(nresults=7), TaskRequest(ntasks=5)])
+    def test_roundtrip(self, msg):
+        for back in _both_ways(msg):
+            assert back == msg
+
+    def test_node_update_carries_its_job_resource(self):
+        nodes = _job_resource()
+        for back in _both_ways(NodeUpdate(nodes=nodes)):
+            assert back.nodes.nodes == nodes.nodes
+            assert back.nodes.resources[0].cpus == nodes.resources[0].cpus
+        assert _both_ways(NodeUpdate())[0].nodes is None
+
+    def test_task_request_carries_its_free_resources(self):
+        back = _both_ways(TaskRequest(ntasks=2, free_resources=_job_resource()))[0]
+        assert back.ntasks == 2 and back.free_resources.nodes == _job_resource().nodes
 
 
 # ------------------------------------------------------------------ #
@@ -373,13 +357,14 @@ class TestFromBytesDispatch:
 
     def test_dispatch_returns_correct_subclass(self):
         cases = [
-            (Message(sender="a"), Message),
-            (Status(sender="a", nrunning_tasks=1), Status),
-            (_make_result(), Result),
+            (Message(), Message),
+            (Status(nrunning_tasks=1), Status),
+            (Done(nresults=2), Done),
+            (NodeUpdate(), NodeUpdate),
             (_make_result_batch(1), ResultBatch),
             (IResultBatch.from_results([_make_result()]), IResultBatch),
             (_make_task_update(), TaskUpdate),
-            (Stop(sender="a"), Stop),
+            (Stop(), Stop),
             (TaskRequest(ntasks=3), TaskRequest),
             (NodeRequest(), NodeRequest),
         ]
@@ -392,6 +377,9 @@ class TestFromBytesDispatch:
 
     def test_unknown_type_id_raises(self):
         import struct
-        bad_wire = struct.pack("!HI", 999, 0)
+        bad = [struct.pack("!H16s", 999, bytes(16)), b""]
         with pytest.raises(ValueError, match="Unknown message type ID"):
-            Message.from_bytes(bad_wire)
+            Message.from_byte_array(bad)
+
+    def test_result_is_not_a_message(self):
+        assert Result not in _MSG_REGISTRY.values()
