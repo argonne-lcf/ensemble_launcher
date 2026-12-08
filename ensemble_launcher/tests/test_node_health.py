@@ -249,9 +249,6 @@ class _Comm:
         self.sent.append((child_id, msg))
         return True
 
-    async def recv_message_from_child(self, cls, child_id, block=False, timeout=None):
-        await asyncio.Event().wait()
-
 
 class _ChildInfo:
     secret_id = "s"

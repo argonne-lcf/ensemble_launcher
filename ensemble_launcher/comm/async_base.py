@@ -4,7 +4,6 @@ import multiprocessing
 import queue
 import time
 import uuid
-from asyncio import Queue
 from logging import Logger
 from typing import Callable, Dict, List, Optional, Tuple, Type, TypeVar
 
@@ -12,7 +11,7 @@ from pydantic import BaseModel, SerializeAsAny
 
 
 from .hb import HeartBeatProcess
-from .messages import Message, all_messages
+from .messages import Message
 from .nodeinfo import NodeInfo
 from .pipe import (
     AsyncConnection,
@@ -84,106 +83,6 @@ def _encode_identity(node_id: str, secret_id: str) -> str:
     return f"{node_id}:{secret_id}"
 
 
-class AsyncMessageRoutingQueue:
-    """An async routing queue that organizes messages by type using separate LifoQueues. Not thread-safe."""
-
-    def __init__(
-        self, logger: Logger, message_types: Optional[List[Type[Message]]] = None
-    ):
-        self.logger = logger
-        self._queues: Dict[Type[Message], Queue] = {}
-        self._message_types = message_types
-        if message_types is not None:
-            for msg_type in message_types:
-                self._queues[msg_type] = Queue()
-
-    async def put(self, message: Message):
-        msg_type = type(message)
-        if msg_type not in self._queues:
-            self._queues[msg_type] = Queue()
-            self.logger.debug(
-                f"Created new queue for message type: {msg_type.__name__}"
-            )
-        await self._queues[msg_type].put(message)
-
-    def put_nowait(self, message: Message):
-        msg_type = type(message)
-        if msg_type not in self._queues:
-            self._queues[msg_type] = Queue()
-            self.logger.debug(
-                f"Created new queue for message type: {msg_type.__name__}"
-            )
-        self._queues[msg_type].put_nowait(message)
-
-    async def get(
-        self, msg_type: Type[Message], timeout: Optional[float] = None
-    ) -> Optional[Message]:
-        if msg_type not in self._queues:
-            self.logger.warning(f"No messages of type {msg_type.__name__} available")
-            return None
-        try:
-            self.logger.debug(
-                f"Waiting for message of type {msg_type.__name__} with timeout {timeout}"
-            )
-            msg = await asyncio.wait_for(self._queues[msg_type].get(), timeout=timeout)
-            self.logger.debug(
-                f"Retrieved message of type {msg_type.__name__} with timeout {timeout}"
-            )
-            return msg
-        except asyncio.TimeoutError:
-            self.logger.debug(
-                f"No messages of type {msg_type.__name__} available within timeout {timeout}s"
-            )
-            return None
-        except asyncio.QueueEmpty:
-            self.logger.debug(f"Queue of type {msg_type.__name__} is empty")
-            return None
-
-    def get_nowait(self, msg_type: Type[Message]) -> Optional[Message]:
-        if msg_type not in self._queues:
-            self.logger.warning(f"No messages of type {msg_type.__name__} available")
-            return None
-        try:
-            msg = self._queues[msg_type].get_nowait()
-            self.logger.debug(
-                f"Retrieved message of type {msg_type.__name__} without blocking"
-            )
-            return msg
-        except asyncio.QueueEmpty:
-            self.logger.debug(
-                f"No messages of type {msg_type.__name__} available in queue"
-            )
-            return None
-
-    def clear(self, msg_type: Optional[Type[Message]] = None):
-        if msg_type is not None:
-            if msg_type in self._queues:
-                try:
-                    while True:
-                        self._queues[msg_type].get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-        else:
-            for queue_obj in self._queues.values():
-                try:
-                    while True:
-                        queue_obj.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            self._queues.clear()
-
-    def empty(self, msg_type: Optional[Type[Message]] = None) -> bool:
-        if msg_type is not None:
-            if msg_type not in self._queues:
-                self.logger.warning(
-                    f"No messages of type {msg_type.__name__} available"
-                )
-                return True
-            return self._queues[msg_type].empty()
-        else:
-            return all(queue_obj.empty() for queue_obj in self._queues.values())
-
-
 class AsyncComm:
     def __init__(
         self,
@@ -243,9 +142,12 @@ class AsyncComm:
         self._recv_queue: asyncio.Queue = asyncio.Queue()
         self._recv_tasks: Dict[int, asyncio.Task] = {}
 
-        self._cache: Dict[str, AsyncMessageRoutingQueue] = {}
         self._stop_event = asyncio.Event()
-        self._client_queue: asyncio.Queue = asyncio.Queue()
+        # One queue per source, each read by one consumer. No order is guaranteed between
+        # messages (no ACKs without req_res; resends), so consumers never rely on one.
+        self.from_parent: asyncio.Queue = asyncio.Queue()  # msg
+        self.from_children: asyncio.Queue = asyncio.Queue()  # (child_id, msg)
+        self.from_clients: asyncio.Queue = asyncio.Queue()  # (full client id, msg)
 
         self._parent_monitor_started = False
         self._child_monitor_started = False
@@ -361,9 +263,6 @@ class AsyncComm:
                 self._child_generation[child_id] = self._generation_counter
                 self._hb_child_ready[child_id] = asyncio.Event()
                 self._child_dead_events[child_id] = asyncio.Event()
-                self._cache[child_id] = AsyncMessageRoutingQueue(
-                    logger=self.logger, message_types=all_messages
-                )
                 if self._hb_control_queue is not None:
                     child_secret = node_info.children_secret_ids[child_id]
                     self._hb_control_queue.put(
@@ -379,14 +278,8 @@ class AsyncComm:
                 self._hb_child_ready.pop(child_id, None)
                 self._child_dead_events.pop(child_id, None)
                 self._child_generation.pop(child_id, None)
-                self._cache.pop(child_id, None)
                 if self._hb_control_queue is not None:
                     self._hb_control_queue.put(("remove_child", child_id))
-
-    async def clear_cache(self):
-        for routing_queue in self._cache.values():
-            routing_queue.clear()
-        self._cache.clear()
 
     # -----------------------------------------------------------------
     #  req_res helpers
@@ -446,10 +339,6 @@ class AsyncComm:
 
         if self._parent_conn is not None and not self._parent_conn.is_open:
             await self._parent_conn.open()
-            if self._node_info.parent_id not in self._cache:
-                self._cache[self._node_info.parent_id] = AsyncMessageRoutingQueue(
-                    logger=self.logger, message_types=all_messages
-                )
             self._monitor_tasks.append(
                 asyncio.create_task(self._monitor_parent_data_conn())
             )
@@ -680,10 +569,7 @@ class AsyncComm:
                     f"{self._node_info.node_id}: Dropping duplicate {msg.message_id} from parent"
                 )
                 return
-            self._cache[parent_id].put_nowait(msg)
-            self.logger.debug(
-                f"{self._node_info.node_id}: Cached message from parent: {type(msg).__name__}"
-            )
+            self.from_parent.put_nowait(msg)
         except Exception as e:
             self.logger.warning(
                 f"{self._node_info.node_id}: Failed to deserialize message from parent: {e}"
@@ -703,15 +589,17 @@ class AsyncComm:
                 )
                 return
             if sender_id.startswith("client-"):
-                self._client_queue.put_nowait((full_id, msg))
+                self.from_clients.put_nowait((full_id, msg))
                 self.logger.debug(
                     f"{self._node_info.node_id}: Queued client message from {full_id}: {type(msg).__name__}"
                 )
                 return
-            self._cache[sender_id].put_nowait(msg)
-            self.logger.debug(
-                f"{self._node_info.node_id}: Cached message from child {sender_id}: {type(msg).__name__}"
-            )
+            if sender_id not in self._hb_child_ready:  # not (or no longer) a child of ours
+                self.logger.debug(
+                    f"{self._node_info.node_id}: Dropping {type(msg).__name__} from unknown child {sender_id}"
+                )
+                return
+            self.from_children.put_nowait((sender_id, msg))
         except Exception as e:
             self.logger.warning(
                 f"{self._node_info.node_id}: Failed to deserialize message from child {sender_id}: {e}"
@@ -786,25 +674,6 @@ class AsyncComm:
             )
             return False
 
-    async def recv_message_from_parent(
-        self,
-        cls: Type[Message],
-        block: bool = False,
-        timeout: Optional[float] = None,
-        unpack: bool = False,
-    ) -> Message | None:
-        parent_id = self._node_info.parent_id
-        if parent_id is None or parent_id not in self._cache:
-            self.logger.warning("No parent available to receive message from.")
-            return None
-        if block is False and timeout is None:
-            msg = self._cache[parent_id].get_nowait(cls)
-        else:
-            msg = await self._cache[parent_id].get(cls, timeout=timeout)
-        if msg is not None and unpack:
-            await asyncio.get_running_loop().run_in_executor(None, msg.unpack)
-        return msg
-
     async def send_message_to_child(
         self, child_id: str, msg: Message, retries: int = 1
     ) -> bool:
@@ -849,37 +718,6 @@ class AsyncComm:
                 f"{self._node_info.node_id}: Sending message to child {child_id} failed with {e}"
             )
             return False
-
-    async def recv_message_from_child(
-        self,
-        cls: Type[Message],
-        child_id: str,
-        block: bool = False,
-        timeout: Optional[float] = None,
-        unpack: bool = False,
-    ) -> Message | None:
-        if child_id not in self._cache:
-            self.logger.warning(
-                f"{child_id} not in cache. Current keys {self._cache.keys()}"
-            )
-            return None
-        if block is False and timeout is None:
-            msg = self._cache[child_id].get_nowait(cls)
-        else:
-            msg = await self._cache[child_id].get(cls, timeout=timeout)
-        if msg is not None and unpack:
-            await asyncio.get_running_loop().run_in_executor(None, msg.unpack)
-        return msg
-
-    async def recv_client_message(
-        self, timeout: Optional[float] = None
-    ) -> Optional[Tuple[str, "Message"]]:
-        try:
-            if timeout is not None:
-                return await asyncio.wait_for(self._client_queue.get(), timeout=timeout)
-            return await self._client_queue.get()
-        except asyncio.TimeoutError:
-            return None
 
     # ------------------------------------------------------------------ #
     # State / serialization                                               #
@@ -998,7 +836,6 @@ class AsyncComm:
 
         self.logger.info("Stopped HB process")
 
-        await self.clear_cache()
         try:
             if self._parent_conn and self._parent_conn.is_open:
                 await self._parent_conn.close()

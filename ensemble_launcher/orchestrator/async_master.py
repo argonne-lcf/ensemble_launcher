@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict
 import functools
 import json
 import os
@@ -20,10 +21,12 @@ from ensemble_launcher.comm import (
 from ensemble_launcher.comm.messages import (
     Done,
     IResultBatch,
+    Message,
     NodeUpdate,
     ResultBatch,
     Status,
     Stop,
+    TaskRequest,
     TaskUpdate,
 )
 from ensemble_launcher.config import LauncherConfig
@@ -103,15 +106,10 @@ class AsyncMaster(Node):
         self._stop_reporting_event = asyncio.Event()
         self._event_loop = None  # Will be set in run()
 
-        # Per-child tasks: waits for the child's Done, and receives its streamed results.
-        self._child_done_task: Dict[str, asyncio.Task] = {}  # child_id -> Done wait
-        self._child_forwarder_task: Dict[
-            str, asyncio.Task
-        ] = {}  # child_id -> result monitor task
-
-        self._child_status_task: Dict[
-            str, asyncio.Task
-        ] = {}  # child_id -> status monitor task
+        # The one consumer of every message from every child (comm.from_children).
+        self._child_message_task: Optional[asyncio.Task] = None
+        # Work stealing: the latest TaskRequest count per child, not yet served.
+        self._pending_requests: Dict[str, int] = {}
 
         self._checkpointer: Optional[Checkpointer] = None
         # Cached checkpoint data — populated early in _run() before sockets are set up.
@@ -121,15 +119,18 @@ class AsyncMaster(Node):
         self._policy_endpoint: Optional[PolicyEndpoint] = None
         self._policy_version_written: int = -1
 
-        # Cluster mode state
-        self._stop_task_update = asyncio.Event()
+        # The one consumer of the parent's messages (comm.from_parent), and what the
+        # handshake took off that queue before it started (no order is guaranteed).
         self._task_update_task: Optional[asyncio.Task] = None
+        self._early_from_parent: List[Message] = []
+        self._parent_stop = asyncio.Event()  # the parent's Stop arrived
+        # Result rows sent to the parent (Done carries it), and per child: rows its Done says
+        # it sent minus rows received. 0 means its Done and all its results are in.
+        self._nresults_to_parent = 0
+        self._results_owed: Dict[str, int] = defaultdict(int)
         self._client_monitor_task: Optional[asyncio.Task] = None
         self._reporting_task: asyncio.Task = None
         self._stop_signal_received = asyncio.Event()
-
-        # Per-child task request monitor tasks
-        self._child_task_request_task: Dict[str, asyncio.Task] = {}
 
         # Per-child task sender: sends the child's outbox once it is running.
         self._task_senders: Dict[str, Sender] = {}
@@ -155,11 +156,6 @@ class AsyncMaster(Node):
         """The child's lifecycle state, or None once it has been removed."""
         child = self._scheduler.state.children.get(child_id)
         return child.state if child is not None else None
-
-    def _set_child_status(self, child_id: str, status: Status) -> None:
-        child = self._scheduler.state.children.get(child_id)
-        if child is not None:
-            child.status = status
 
     @property
     def _all_children_done_event(self) -> asyncio.Event:
@@ -339,27 +335,14 @@ class AsyncMaster(Node):
         return self._instantiate_children(target_ids)
 
     async def _init_child(self, child_id: str, child: Node) -> None:
-        """Register a child and start its per-child tasks, before it is launched.
+        """Register a child and start its task sender, before it is launched.
 
-        update_node_info gives the comm a cache entry and a dead event for this child, so the
-        loops below can block on its messages from the moment they are created, and the
-        child manager can watch the process.
+        update_node_info makes the comm accept this child's messages (onto
+        ``comm.from_children``) and gives it a dead event, which the child manager watches.
         """
         self.add_child(child_id, child.info())
         child.set_parent(self.info())
         self._comm.update_node_info(self.info())
-
-        # Per-child Done wait: the child is finished once every result it sent was delivered.
-        self._child_done_task[child_id] = asyncio.create_task(
-            self._wait_for_child_done(child_id)
-        )
-        # Per-child status monitor (continuously drains Status messages).
-        self._child_status_task[child_id] = asyncio.create_task(
-            self._child_status_monitor(child_id)
-        )
-        self._child_forwarder_task[child_id] = asyncio.create_task(
-            self._child_result_monitor(child_id)
-        )
         self._start_task_sender(child_id)
 
     def _create_monitor_tasks(self) -> None:
@@ -378,10 +361,8 @@ class AsyncMaster(Node):
 
         self._unplaced_task = asyncio.create_task(self._unplaced_monitor())
         if self.parent:
-            # Every sub-master listens for tasks from its parent, in every mode.
-            self._task_update_task = asyncio.create_task(
-                self._parent_task_update_monitor()
-            )
+            # Every sub-master takes its parent's messages (tasks, Stop), in every mode.
+            self._task_update_task = asyncio.create_task(self._parent_message_monitor())
         if self._config.cluster:
             self._client_monitor_task = asyncio.create_task(
                 self._client_request_monitor()
@@ -440,6 +421,8 @@ class AsyncMaster(Node):
 
         # create scheduler
         self._scheduler = self._create_scheduler()
+        # Every child message goes through one consumer (no child exists yet).
+        self._child_message_task = asyncio.create_task(self._child_message_monitor())
 
         # Validate that nodes are initialized
         if not self.nodes:
@@ -634,28 +617,46 @@ class AsyncMaster(Node):
             raise TimeoutError(f"{self.node_id}: Can't connect to parent")
         self.logger.info(f"{self.node_id}: Synced heartbeat with parent")
 
-        # The parent pushes our NodeUpdate after the heartbeat sync (guaranteed delivery);
-        # just wait for it. Tasks are pushed later and read by _parent_task_update_monitor.
+        # The parent pushes our NodeUpdate after the heartbeat sync. Anything that lands
+        # before it is kept for _parent_message_monitor.
         self._init_nodes = (await self._recv_from_parent(NodeUpdate)).nodes
         self.logger.info(
             f"{self.node_id}: Received NodeUpdate with {len(self._init_nodes.nodes)} nodes"
         )
 
-    async def _recv_from_parent(self, cls):
-        """Wait for the next ``cls`` message from the parent; raise if the parent dies."""
-        while True:
-            if self._comm.parent_dead_event.is_set():
-                raise RuntimeError(f"{self.node_id}: Parent died while waiting for {cls.__name__}")
-            msg = await self._comm.recv_message_from_parent(cls, timeout=5.0)
-            if msg is not None:
-                return msg
+    async def _recv_from_parent(self, *classes) -> Message:
+        """The first parent message of one of ``classes``; the others taken meanwhile are
+        kept on ``_early_from_parent`` for the consumer. Raises if the parent dies first."""
+        wanted = {c.MSG_TYPE_ID for c in classes}
+        dead = asyncio.create_task(self._comm.parent_dead_event.wait())
+        try:
+            while True:
+                get = asyncio.create_task(self._comm.from_parent.get())
+                await asyncio.wait({get, dead}, return_when=asyncio.FIRST_COMPLETED)
+                if not get.done():
+                    get.cancel()
+                    raise RuntimeError(
+                        f"{self.node_id}: Parent died while waiting for "
+                        f"{[c.__name__ for c in classes]}"
+                    )
+                msg = get.result()
+                if msg.MSG_TYPE_ID in wanted:
+                    return msg
+                self._early_from_parent.append(msg)
+        finally:
+            dead.cancel()
 
     async def _receive_first_task_update(self) -> None:
         """For children policies that lay out children from tasks (bin packing): take the
-        parent's first TaskUpdate before creating children."""
-        update = await self._recv_from_parent(TaskUpdate)
-        await self._scheduler.queue(update)
-        self.logger.info(f"{self.node_id}: Received first {update.ntasks} tasks for layout")
+        parent's first TaskUpdate before creating children. A Stop first (the parent has
+        no tasks) is kept for the consumer, and the layout goes on without tasks."""
+        msg = await self._recv_from_parent(TaskUpdate, Stop)
+        if msg.MSG_TYPE_ID == Stop.MSG_TYPE_ID:
+            self._early_from_parent.append(msg)
+            self.logger.info(f"{self.node_id}: Stop before any task; laying out without tasks")
+            return
+        await self._scheduler.queue(msg)
+        self.logger.info(f"{self.node_id}: Received first {msg.ntasks} tasks for layout")
 
     # --------------------------------------------------------------------------
     #                               Task Routing
@@ -708,60 +709,15 @@ class AsyncMaster(Node):
     #                               Monitors
     # -------------------------------------------------------------------------
 
-    async def _wait_for_child_done(self, child_id: str) -> None:
-        """Wait for the child's Done: every result it sent has been delivered (they are in
-        this master's IResultBatch buffer already), so the child is finished."""
-        child = self._scheduler.state.children.get(child_id)
-        if child is None:
-            return
-        # A child given up on (FAILED) never sends Done: stop waiting when it turns terminal.
-        recv = asyncio.ensure_future(
-            self._comm.recv_message_from_child(Done, child_id=child_id, block=True)
-        )
-        ended = asyncio.ensure_future(child.done.wait())
-        try:
-            await asyncio.wait({recv, ended}, return_when=asyncio.FIRST_COMPLETED)
-            if not recv.done():
-                self.logger.info(f"{self.node_id}: {child_id} ended ({child.state.name}) without Done")
-                return
-            msg = recv.result()
-            if msg is not None:
-                self.logger.info(f"{self.node_id}: {child_id} is done")
-                if not child.terminal:
-                    # Anything it still holds (e.g. placed after it took Stop) goes to
-                    # unplaced and is failed.
-                    self._scheduler.transition(child_id, ChildState.SUCCESS)
-            else:
-                self.logger.warning(f"{self.node_id}: No Done received from {child_id}")
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            self.logger.error(f"{self.node_id}: Error waiting for Done from {child_id}: {e}")
-        finally:
-            for t in (recv, ended):
-                if not t.done():
-                    t.cancel()
-
     # -------------------------------------------------------------------------
     #                           Stop path (_wait_for_finish)
     # -------------------------------------------------------------------------
 
     async def _wait_for_children_done(self) -> None:
-        """Wait for every child's Done -- including children a recovery in progress adds --
-        then stop the status reporter."""
-        seen: set = set()
-        while True:
-            new = set(self._child_done_task.values()) - seen
-            if new:
-                seen.update(new)
-                await asyncio.gather(*new, return_exceptions=True)
-                continue  # recovery may have added more while we waited
-            # all_done is not set while any child is RECOVERING.
-            if self._all_children_done_event.is_set() and all(
-                t.done() for t in self._child_done_task.values()
-            ):
-                break
-            await asyncio.sleep(0.05)
+        """Wait until every child is finished: SUCCESS (its Done was handled, after all its
+        results) or FAILED. all_done is never set while a child is RECOVERING. Then stop the
+        status reporter."""
+        await self._all_children_done_event.wait()
         self.logger.info(f"{self.node_id}: All children are done")
         await self._stop_reporter()
 
@@ -773,13 +729,6 @@ class AsyncMaster(Node):
                 await self._reporting_task
             except (asyncio.CancelledError, Exception):
                 pass
-
-    async def _drain_forwarders(self) -> None:
-        """Each child's result monitor drains what that child streamed before its Done."""
-        tasks = list(self._child_forwarder_task.values())
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self.logger.info(f"{self.node_id}: All forwarders drained")
 
     def _fail_unfinished(self) -> None:
         """Give every task still unfinished -- in the pool, or held by a child (unsent in its
@@ -814,7 +763,8 @@ class AsyncMaster(Node):
                 self.logger.warning(f"{self.node_id}: Failed to send final status to parent")
             if self._result_senders["parent"].all_sent():
                 delivered = await self._comm.send_message_to_parent(
-                    Done(sender=self.node_id), retries=self._config.send_retries
+                    Done(sender=self.node_id, nresults=self._nresults_to_parent),
+                    retries=self._config.send_retries,
                 )
                 if delivered:
                     self.logger.info(f"{self.node_id}: Sent Done to parent")
@@ -927,24 +877,23 @@ class AsyncMaster(Node):
                 await asyncio.sleep(0.1)
 
     async def _client_request_monitor(self) -> None:
-        """Cluster mode: handle messages from any ClusterClient connected to this master."""
-        while not self._all_children_done_event.is_set():
+        """Cluster mode: the one consumer of messages from ClusterClients."""
+        while True:
+            client_id, msg = await self._comm.from_clients.get()
             try:
-                item = await self._comm.recv_client_message()
-                if item is None:
-                    continue
-                client_id, msg = item
-                if isinstance(msg, TaskUpdate):
-                    self._total_received += msg.ntasks
-                    self.logger.info(
-                        f"Received TaskUpdate from client. Total tasks: {self._total_received}"
-                    )
-                    await self._route_tasks(msg, client_id=client_id)
-            except asyncio.CancelledError:
-                break
+                match msg.MSG_TYPE_ID:
+                    case TaskUpdate.MSG_TYPE_ID:
+                        self._total_received += msg.ntasks
+                        self.logger.info(
+                            f"Received TaskUpdate from client. Total tasks: {self._total_received}"
+                        )
+                        await self._route_tasks(msg, client_id=client_id)
+                    case _:
+                        self.logger.warning(
+                            f"{self.node_id}: unexpected {type(msg).__name__} from {client_id}"
+                        )
             except Exception as e:
-                self.logger.error(f"Client task update monitor failed with error: {e}")
-                await asyncio.sleep(0.5)
+                self.logger.error(f"Client message from {client_id} failed: {e}")
 
     def _send_result_batch(self, dest_id: str, msg: IResultBatch, retries: int = 1):
         """Return the send coroutine for an IResultBatch bound for `dest_id`."""
@@ -963,7 +912,7 @@ class AsyncMaster(Node):
             merge=True,
             window=self._config.max_inflight_flushes,
             retry_delay=self._config.send_timeout,
-            on_delivered=self._results_streamed if dest.startswith("client-") else None,
+            on_delivered=self._results_streamed if dest.startswith("client-") else self._results_sent_up,
             logger=self.logger,
         )
         sender.start()
@@ -976,6 +925,9 @@ class AsyncMaster(Node):
 
     def _results_streamed(self, out: Outgoing) -> None:
         self._total_streamed += out.msg.nresults
+
+    def _results_sent_up(self, out: Outgoing) -> None:
+        self._nresults_to_parent += out.msg.nresults
 
     async def _new_client_monitor(self) -> None:
         """Start a result sender for each client the scheduler announces."""
@@ -1064,77 +1016,95 @@ class AsyncMaster(Node):
         )
         return True
 
-    async def _child_result_monitor(self, child_id: str) -> None:
-        """Receive IResultBatch messages from child and forward to client or parent."""
-        child_done = self._scheduler.state.children[child_id].done
-        done_task = asyncio.create_task(child_done.wait())
+    async def _parent_message_monitor(self) -> None:
+        """The one consumer of the parent's messages: first those the handshake kept, then
+        ``comm.from_parent``."""
         while True:
-            recv_task = asyncio.create_task(
-                self._comm.recv_message_from_child(
-                    IResultBatch, child_id=child_id, block=True
-                )
-            )
-            done, _ = await asyncio.wait(
-                {recv_task, done_task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if recv_task in done:
-                msg = recv_task.result()
-                if msg is not None:
-                    try:
-                        self._scheduler.queue_result(msg)
-                    except Exception as e:
-                        self.logger.error(
-                            f"{self.node_id}: Failed to forward result from {child_id}: {e}",
-                            exc_info=True,
-                        )
+            if self._early_from_parent:
+                msg = self._early_from_parent.pop(0)
             else:
-                recv_task.cancel()
-                try:
-                    await recv_task
-                except asyncio.CancelledError:
-                    pass
-            if done_task in done:
-                break
-        # Drain remaining results after child exits
-        while True:
-            msg = await self._comm.recv_message_from_child(
-                IResultBatch, child_id=child_id
-            )
-            if msg is None:
-                break
+                msg = await self._comm.from_parent.get()
             try:
-                self._scheduler.queue_result(msg)
+                match msg.MSG_TYPE_ID:
+                    case TaskUpdate.MSG_TYPE_ID:
+                        await self._route_tasks(msg)
+                    case Stop.MSG_TYPE_ID:
+                        self._parent_stop.set()
+                    case NodeUpdate.MSG_TYPE_ID:
+                        self.logger.info(f"{self.node_id}: NodeUpdate after the handshake ignored")
+                    case _:
+                        self.logger.warning(
+                            f"{self.node_id}: unexpected {type(msg).__name__} from parent"
+                        )
             except Exception as e:
                 self.logger.error(
-                    f"{self.node_id}: Failed to forward result from {child_id}: {e}",
+                    f"{self.node_id}: handling {type(msg).__name__} from parent failed: {e}",
                     exc_info=True,
                 )
 
-    async def _child_status_monitor(self, child_id: str) -> None:
-        """Continuously collect status messages from a single child and update scheduler."""
-        child_done = self._scheduler.state.children[child_id].done
-        try:
-            while not child_done.is_set():
-                status = await self._comm.recv_message_from_child(
-                    Status, child_id=child_id, block=True
-                )
-                if status is not None:
-                    self._set_child_status(child_id, status)
-                    if status.tag == "final":
-                        self.logger.info(
-                            f"Received final status from {child_id}"
+    async def _child_message_monitor(self) -> None:
+        """The one consumer of every message from every child, in arrival order. A child
+        sends Done only after all its results were delivered, so its results are always
+        handled before its Done."""
+        while True:
+            child_id, msg = await self._comm.from_children.get()
+            child = self._scheduler.state.children.get(child_id)
+            if child is None:
+                self.logger.debug(f"{self.node_id}: dropping {type(msg).__name__} from removed {child_id}")
+                continue
+            try:
+                match msg.MSG_TYPE_ID:
+                    case IResultBatch.MSG_TYPE_ID:
+                        self._scheduler.queue_result(msg)
+                        self._results_owed[child_id] -= msg.nresults
+                        if self._results_owed[child_id] == 0 and not child.terminal:
+                            self._scheduler.transition(child_id, ChildState.SUCCESS)
+                    case Status.MSG_TYPE_ID:
+                        child.status = msg
+                        if msg.tag == "final":
+                            self.logger.info(f"Received final status from {child_id}")
+                    case Done.MSG_TYPE_ID:
+                        # SUCCESS once its results are all in (they may arrive after Done);
+                        # what it still holds then (e.g. placed after it took Stop) goes to
+                        # unplaced and is failed. Results can be dropped: wait at most as long
+                        # as a node's final flush.
+                        self._results_owed[child_id] += msg.nresults
+                        owed = self._results_owed[child_id]
+                        self.logger.info(f"{self.node_id}: {child_id} is done ({owed} results owed)")
+                        if owed == 0 and not child.terminal:
+                            self._scheduler.transition(child_id, ChildState.SUCCESS)
+                        elif owed:
+                            asyncio.get_running_loop().call_later(
+                                max(1, self._config.send_retries) * self._config.send_timeout,
+                                lambda: child.terminal
+                                or self._scheduler.transition(child_id, ChildState.SUCCESS),
+                            )
+                    case TaskRequest.MSG_TYPE_ID:
+                        # Only the latest of the requests already queued counts: get() on a
+                        # non-empty queue doesn't yield, so they are all read before this runs.
+                        if child_id not in self._pending_requests:
+                            asyncio.get_running_loop().call_soon(
+                                self._serve_task_request, child_id
+                            )
+                        self._pending_requests[child_id] = msg.ntasks
+                    case _:
+                        self.logger.warning(
+                            f"{self.node_id}: unexpected {type(msg).__name__} from {child_id}"
                         )
-                        return
-            # Drain any remaining status messages after child process exits
-            while True:
-                status = await self._comm.recv_message_from_child(
-                    Status, child_id=child_id
+            except Exception as e:
+                self.logger.error(
+                    f"{self.node_id}: handling {type(msg).__name__} from {child_id} failed: {e}",
+                    exc_info=True,
                 )
-                if status is None:
-                    break
-                self._set_child_status(child_id, status)
-        except asyncio.CancelledError:
-            pass
+
+    def _serve_task_request(self, child_id: str) -> None:
+        """Work stealing: place up to the child's latest requested count of pool tasks on its
+        outbox."""
+        n = self._pending_requests.pop(child_id, None)
+        if n is None or child_id not in self._scheduler.state.children:
+            return
+        placed = self._scheduler.request(child_id, n)
+        self.logger.debug(f"{self.node_id}: {child_id} asked for {n} tasks, placed {placed}")
 
     async def _child_event_monitor(self) -> None:
         """The one consumer of the child manager's events. Up: the child is RUNNING (its
@@ -1180,6 +1150,7 @@ class AsyncMaster(Node):
             return
         try:
             attempt = self._scheduler.begin_recovery(child_id)
+            self._results_owed[child_id] = 0  # the new process counts its results from 0
             self.logger.info(
                 f"{self.node_id}: Relaunching {child_id} "
                 f"({attempt}/{self._config.child_restart_retries})"
@@ -1281,46 +1252,17 @@ class AsyncMaster(Node):
             self._scheduler.exclude_nodes(found)
         return (heads & known) | set(found)
 
-    async def _parent_task_update_monitor(self) -> None:
-        """Non-root master only: receive TaskUpdates from parent and route tasks to children."""
-        while not self._stop_task_update.is_set():
-            try:
-                task_update = await self._comm.recv_message_from_parent(
-                    TaskUpdate, block=True
-                )
-                if task_update is not None:
-                    await self._route_tasks(task_update)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                self.logger.error(f"Task update monitor error: {e}")
-                await asyncio.sleep(0.1)
-
     # -------------------------------------------------------------------------
     #                               Teardown
     # -------------------------------------------------------------------------
 
     async def _teardown_child(self, child_id: str) -> Optional[Child]:
-        """Cancel per-child tasks, remove the child from all bookkeeping, and prune
-        the comm cache so no stale entries remain. Returns the scheduler's removed record.
-        (Its process is the child manager's.)"""
-        # Cancel per-child monitor tasks and await them to avoid dangling coroutines.
-        tasks_to_cancel = []
-        for task_dict in (
-            self._child_done_task,
-            self._child_status_task,
-            self._child_forwarder_task,
-            self._child_task_request_task,
-        ):
-            t = task_dict.pop(child_id, None)
-            if t is not None:
-                t.cancel()
-                tasks_to_cancel.append(t)
+        """Close the child's task sender and remove it from the scheduler, this node and the
+        comm. Returns the scheduler's removed record. (Its process is the child manager's.)"""
         sender = self._task_senders.pop(child_id, None)
         if sender is not None:
             await sender.close()
-        if tasks_to_cancel:
-            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        self._pending_requests.pop(child_id, None)
 
         removed = self._scheduler.remove_child(child_id)
         self.remove_child(child_id)
@@ -1339,7 +1281,14 @@ class AsyncMaster(Node):
 
         # No relaunch while stopping.
         recovering = [
-            t for t in (self._child_event_task, *self._recovery_tasks.values(), *self._stop_sends) if t
+            t
+            for t in (
+                self._child_event_task,
+                self._child_message_task,
+                *self._recovery_tasks.values(),
+                *self._stop_sends,
+            )
+            if t
         ]
         for t in recovering:
             t.cancel()
@@ -1384,13 +1333,12 @@ class AsyncMaster(Node):
             self.logger.info("Stopped client monitor task")
 
         if self._task_update_task:
-            self._stop_task_update.set()
             self._task_update_task.cancel()
             try:
                 await self._task_update_task
             except asyncio.CancelledError:
                 pass
-            self.logger.info("Stopped parent task update monitor")
+            self.logger.info("Stopped parent message monitor")
 
         if self._policy_endpoint is not None:
             await self._policy_endpoint.stop()
@@ -1448,7 +1396,6 @@ class AsyncMaster(Node):
             sys.exit(1)
         await self._propagate_stop()
         await self._wait_for_children_done()
-        await self._drain_forwarders()
         self._fail_unfinished()
         await self._flush_results()
         await self._send_final_status_and_done()
@@ -1466,9 +1413,7 @@ class AsyncMaster(Node):
             self._stop_signal_received.wait()
         )
         if self.parent is not None:
-            stop_tasks["parent_stop"] = asyncio.create_task(
-                self._comm.recv_message_from_parent(Stop, block=True)
-            )
+            stop_tasks["parent_stop"] = asyncio.create_task(self._parent_stop.wait())
 
         done, pending = await asyncio.wait(
             set(stop_tasks.values()), return_when=asyncio.FIRST_COMPLETED
@@ -1479,15 +1424,7 @@ class AsyncMaster(Node):
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
-        if self.parent is None:
-            return True
-        parent_stop = stop_tasks["parent_stop"]
-        return (
-            parent_stop in done
-            and not parent_stop.cancelled()
-            and parent_stop.exception() is None
-            and parent_stop.result() is not None
-        )
+        return self.parent is None or self._parent_stop.is_set()
 
     async def _propagate_stop(self) -> None:
         """Ask every child to stop (they send their results, then Done). Only a RUNNING

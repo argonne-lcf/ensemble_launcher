@@ -224,9 +224,29 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    `requeue=True` places them on the other children and `requeue=False` puts them on
    `unplaced` (failed). SUCCESS is never refused: on `Done` the master moves the child to
    SUCCESS (no requeue), so tasks it still held (e.g. placed after it took `Stop`) are failed
-   instead of blocking the stop. Placement skips terminal children, and
-   `_wait_for_child_done` ends on `Done` *or* the child turning terminal, so the stop path
-   never waits on a failed child.
+   instead of blocking the stop. Placement skips terminal children, and the stop path waits
+   for `all_done` (every child terminal: SUCCESS on `Done`, or FAILED), so it never waits on
+   a failed child.
+
+   **One queue per source, no reliance on order.** Comm puts every message on one of three
+   queues: `comm.from_children` (`(child_id, msg)`), `comm.from_parent` (`msg`) and
+   `comm.from_clients` (`(client id, msg)`). There is no per-type routing queue. Each has one
+   consumer per node, which matches on `msg.MSG_TYPE_ID`: the master's
+   `_child_message_monitor` (`IResultBatch` -> `queue_result`, `Status`, `Done`, work
+   stealing's `TaskRequest`, of which only the latest queued counts: `_serve_task_request`
+   via `call_soon`), `_parent_message_monitor` on both nodes (`TaskUpdate`, `Stop` ->
+   `_parent_stop`, `NodeUpdate`), and the client monitors. **No message order is
+   guaranteed** (no ACKs without `req_res`; resends; windows > 1), so no consumer may rely
+   on one:
+   - `Done` carries `nresults`, the result rows the child sent up (counted by its parent
+     result sender's `on_delivered`). The master keeps `_results_owed[child]` (Done's count
+     minus rows received; reset to 0 when a relaunch begins) and moves the child to SUCCESS
+     when it hits 0, in either order. If results never come (dropped), it does so
+     `send_retries * send_timeout` after the `Done`. Don't go back to "Done means SUCCESS":
+     results still on the way had their tasks failed.
+   - The handshake (`_sync_with_parent`, bin packing's `_receive_first_task_update`) takes
+     messages off `from_parent` until the one it needs and keeps the others on
+     `_early_from_parent`, which the parent consumer handles first.
 
    **Child failure: one trigger, one handler.** Only the HB process declares a child dead:
    it stopped pinging (`heartbeat_dead_threshold`), or never pinged within
@@ -302,9 +322,9 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    **`Done`, not a final `ResultBatch`.** A node streams every result, and when it finishes it
    delivers everything still queued (`_flush_results` / the worker's final `flush` of its
    senders, bounded by `send_retries * send_timeout`), sends
-   its final `Status`, then `Done`. Results are buffered by type on the receiver, so when the
-   parent reads `Done` every result from that child is there; the parent then marks the child
-   SUCCESS (failing anything it still held). `ResultBatch` is only what `run()` returns and what the `{node}_results.bin`
+   its final `Status`, then `Done(nresults)`. The parent marks the child SUCCESS once it has
+   received that many results from it (they may arrive after `Done`), failing anything it
+   still held. `ResultBatch` is only what `run()` returns and what the `{node}_results.bin`
    fallback holds (results that could not be delivered; no `Done` is sent then).
 
    **One start path, one stop path.** Only the root is built with tasks (its first
@@ -318,7 +338,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    everything; results and `Done` go up only when the parent asked (`Stop`).** The root has
    no parent, so its stop signal is the graceful one. `_wait_for_stop_condition` returns
    `graceful`. Graceful, a master's `_wait_for_finish` goes: `Stop` to the children -> every
-   child's `Done` -> drain the forwarders -> `_fail_unfinished` (everything still in the
+   child's `Done` -> `_fail_unfinished` (everything still in the
    store, from `scheduler.unfinished()`, via `_fail_tasks`) -> `_flush_results` -> final
    status + `Done` -> `stop()`. Otherwise (SIGTERM on a non-root node, parent dead) it sends
    nothing, `stop()`s and exits 1; the parent resends its unfinished tasks to the relaunch.

@@ -11,7 +11,7 @@ import pytest
 from utils import echo, echo_stdout
 
 from ensemble_launcher.ensemble_launcher import run_batch
-from ensemble_launcher.comm.messages import Done, IResultBatch, Result, TaskUpdate
+from ensemble_launcher.comm.messages import Done, IResultBatch, Result, TaskRequest, TaskUpdate
 from ensemble_launcher.helper_functions import get_nodes
 from ensemble_launcher.config import (
     LauncherConfig,
@@ -558,10 +558,10 @@ class _ChildInfo:
 
 
 class _RecoveryComm:
-    """Just enough comm for recovery, teardown and the Done wait."""
+    """Just enough comm for recovery, teardown and child messages (``from_children``)."""
 
     def __init__(self):
-        self.done_sent = {}  # child_id -> Event: set to make that child's Done arrive
+        self.from_children = asyncio.Queue()
         self.sent = []
 
     hb_address = None
@@ -573,15 +573,11 @@ class _RecoveryComm:
         self.sent.append((child_id, msg))
         return True
 
-    async def recv_message_from_child(self, cls, child_id, block=False, timeout=None):
-        assert cls is Done
-        await self.done_sent.setdefault(child_id, asyncio.Event()).wait()
-        return Done(sender=child_id)
 
 
 async def _recovery_master(restart: bool, **config_kwargs):
-    """A master with a real scheduler and two RUNNING children holding 6 tasks, each with
-    its Done wait running; no processes."""
+    """A master with a real scheduler and two RUNNING children holding 6 tasks, and its
+    child-message consumer running; no processes."""
     from ensemble_launcher.scheduler import AsyncChildrenScheduler
 
     config = LauncherConfig(
@@ -608,14 +604,20 @@ async def _recovery_master(restart: bool, **config_kwargs):
     for cid in sched.state.children:
         sched.transition(cid, ChildState.RUNNING)
         m.children[cid] = _ChildInfo()  # what _init_child registers
-        m._child_done_task[cid] = asyncio.create_task(m._wait_for_child_done(cid))
+    m._child_message_task = asyncio.create_task(m._child_message_monitor())
     return m, sched
+
+
+async def _close(m, sched):
+    m._child_message_task.cancel()
+    await asyncio.gather(m._child_message_task, return_exceptions=True)
+    await sched.stop()
 
 
 async def _survivor_finishes_and_stop_path_returns(m, sched, cid):
     """The surviving child finishes and sends Done; the stop path's wait must return."""
     sched.finish_tasks(sched.tasks.assigned_to(sched.state.children[cid].wid))
-    m._comm.done_sent.setdefault(cid, asyncio.Event()).set()
+    m._comm.from_children.put_nowait((cid, Done(sender=cid)))
     await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
 
@@ -628,9 +630,8 @@ async def test_child_reinstated_but_never_relaunched_is_failed_and_tasks_requeue
     (cid_a, a), (cid_b, b) = sched.state.children.items()
     held = set(sched.tasks.uids(sched.tasks.assigned_to(a.wid)))
 
-    async def init_child(child_id, obj):  # registration and the Done wait only
+    async def init_child(child_id, obj):  # registration only
         m.children[child_id] = _ChildInfo()
-        m._child_done_task[child_id] = asyncio.create_task(m._wait_for_child_done(child_id))
 
     m._init_child = init_child
     m._instantiate_children = lambda ids: {cid: object() for cid in ids}
@@ -647,7 +648,7 @@ async def test_child_reinstated_but_never_relaunched_is_failed_and_tasks_requeue
     assert held <= set(sched.tasks.uids(sched.tasks.assigned_to(b.wid)))
     assert not sched.tasks.count(UNASSIGNED) and sched.unplaced.empty()
     await _survivor_finishes_and_stop_path_returns(m, sched, cid_b)
-    await sched.stop()
+    await _close(m, sched)
 
 
 @pytest.mark.asyncio
@@ -660,9 +661,8 @@ async def test_dead_child_without_restarts_is_failed_and_stop_does_not_wait_for_
 
     assert a.state is ChildState.FAILED and not sched.tasks.count(a.wid)
     assert held <= set(sched.tasks.uids(sched.tasks.assigned_to(b.wid))) and sched.unplaced.empty()
-    await asyncio.wait_for(m._child_done_task[cid_a], timeout=5)  # ended without a Done
-    await _survivor_finishes_and_stop_path_returns(m, sched, cid_b)
-    await sched.stop()
+    await _survivor_finishes_and_stop_path_returns(m, sched, cid_b)  # no Done from a: not needed
+    await _close(m, sched)
 
 
 @pytest.mark.asyncio
@@ -679,9 +679,7 @@ async def test_failed_send_to_failed_child_does_not_fail_requeued_tasks():
 
     assert m._task_send_failed(cid_a, Outgoing(msg, idx), None) is False  # dropped
     assert failed == []
-    for task in m._child_done_task.values():
-        task.cancel()
-    await sched.stop()
+    await _close(m, sched)
 
 
 @pytest.mark.asyncio
@@ -693,7 +691,7 @@ async def test_done_while_holding_tasks_fails_them_and_stop_does_not_wait():
     held = {h for c in sched.state.children.values() for h in sched.tasks.assigned_to(c.wid).tolist()}
     assert held
     for cid in sched.state.children:
-        m._comm.done_sent.setdefault(cid, asyncio.Event()).set()
+        m._comm.from_children.put_nowait((cid, Done(sender=cid)))
     await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
     assert all(
@@ -704,7 +702,80 @@ async def test_done_while_holding_tasks_fails_them_and_stop_does_not_wait():
     while not sched.unplaced.empty():
         unplaced.update(sched.unplaced.get_nowait().tolist())
     assert unplaced == held
-    await sched.stop()
+    await _close(m, sched)
+
+
+def _results_of(sched, child):
+    uids = list(sched.tasks.uids(sched.tasks.assigned_to(child.wid)))
+    assert uids
+    return uids, IResultBatch.from_results(
+        [Result(uid=u, task_id=u.hex(), data=None) for u in uids], sender=child.id
+    )
+
+
+def _forwarded(sched):
+    out = []
+    while not sched.parent_outbox.empty():
+        out += list(sched.parent_outbox.get_nowait().uids())
+    return set(out)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("done_first", [False, True])
+async def test_done_and_its_results_in_either_order(done_first):
+    """No order is guaranteed: whichever of a child's results and its Done comes first, the
+    child is SUCCESS only once both are in, its results are forwarded and nothing is failed."""
+    m, sched = await _recovery_master(restart=False)
+    cid, child = next(iter(sched.state.children.items()))
+    uids, batch = _results_of(sched, child)
+    done = Done(sender=cid, nresults=len(uids))
+    first, second = (done, batch) if done_first else (batch, done)
+    m._comm.from_children.put_nowait((cid, first))
+    await asyncio.sleep(0.05)
+    assert child.state is ChildState.RUNNING  # one of the two is still missing
+    m._comm.from_children.put_nowait((cid, second))
+    await asyncio.sleep(0.05)
+
+    assert child.state is ChildState.SUCCESS
+    assert sched.unplaced.empty()  # nothing it held was failed
+    assert _forwarded(sched) == set(uids)
+    await _close(m, sched)
+
+
+@pytest.mark.asyncio
+async def test_done_whose_results_never_arrive_finishes_after_the_timeout():
+    """Results can be dropped: a child whose Done says 3 results it never delivered is SUCCESS
+    send_retries * send_timeout after its Done, and what it held is failed."""
+    m, sched = await _recovery_master(restart=False, send_retries=1, send_timeout=0.1)
+    cid, child = next(iter(sched.state.children.items()))
+    held = set(sched.tasks.assigned_to(child.wid).tolist())
+    m._comm.from_children.put_nowait((cid, Done(sender=cid, nresults=3)))
+    await asyncio.sleep(0.05)
+    assert child.state is ChildState.RUNNING
+    await asyncio.sleep(0.2)
+
+    assert child.state is ChildState.SUCCESS
+    unplaced = set()
+    while not sched.unplaced.empty():
+        unplaced.update(sched.unplaced.get_nowait().tolist())
+    assert unplaced == held
+    await _close(m, sched)
+
+
+@pytest.mark.asyncio
+async def test_queued_task_requests_count_once_with_the_latest():
+    m, sched = await _recovery_master(restart=False)
+    cid = next(iter(sched.state.children))
+    calls = []
+    sched.request = lambda child_id, n: calls.append((child_id, n)) or 0
+    for n in (1, 2, 3):
+        m._comm.from_children.put_nowait((cid, TaskRequest(sender=cid, ntasks=n)))
+    await asyncio.sleep(0.05)
+    assert calls == [(cid, 3)]
+    m._comm.from_children.put_nowait((cid, TaskRequest(sender=cid, ntasks=7)))
+    await asyncio.sleep(0.05)
+    assert calls == [(cid, 3), (cid, 7)]
+    await _close(m, sched)
 
 if __name__ == "__main__":
     #print("Testing Async Master with ProcessPool Executor for 1 task per core")

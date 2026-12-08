@@ -40,7 +40,7 @@ class AsyncWorkStealingWorker(AsyncWorker):
 
     async def _lazy_init(self) -> None:
         """Base init, plus the periodic task requester. Starting and stopping are the base
-        worker's: tasks arrive through _task_update_monitor, and the worker runs until its
+        worker's: tasks arrive through _parent_message_monitor, and the worker runs until its
         parent sends Stop."""
         await super()._lazy_init()
         self.logger.info("I am workstealing worker!")
@@ -53,7 +53,7 @@ class AsyncWorkStealingWorker(AsyncWorker):
     async def _request_tasks_from_master(self) -> None:
         """Send a TaskRequest to the master (fire-and-forget).
 
-        The TaskUpdate that answers it is read by _task_update_monitor.
+        The TaskUpdate that answers it is read by _parent_message_monitor.
         """
         if (
             self._scheduler.cluster.free_cpus

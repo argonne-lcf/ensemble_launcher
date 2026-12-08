@@ -18,6 +18,7 @@ from ensemble_launcher.comm import (
 from ensemble_launcher.comm.messages import (
     Done,
     IResultBatch,
+    Message,
     NodeUpdate,
     Result,
     ResultBatch,
@@ -75,7 +76,7 @@ class AsyncWorker(Node):
         self._config = config
         # Initial tasks as one TaskUpdate (Tasks passed in are encoded once here). Only a root
         # worker is built with tasks; a worker under a master has them pushed by its parent
-        # and reads them in _task_update_monitor.
+        # and reads them in _parent_message_monitor.
         self._init_tasks: Optional[TaskUpdate] = as_task_update(tasks, sender=id)
         # Every finished task's Result, by uid (it outlives the task in the store): feeds the
         # final ResultBatch (minus what was streamed).
@@ -119,14 +120,13 @@ class AsyncWorker(Node):
         self._policy_endpoint: Optional[PolicyEndpoint] = None
         self._policy_version_written: int = -1
 
-        # Cluster mode state
-        self._stop_task_update = asyncio.Event()
-        self._task_update_task = None
+        # The one consumer of the parent's messages (comm.from_parent), and what the
+        # handshake took off that queue before it started (no order is guaranteed).
+        self._task_update_task: Optional[asyncio.Task] = None
+        self._early_from_parent: List[Message] = []
+        self._parent_stop = asyncio.Event()  # the parent's Stop arrived
+        self._nresults_to_parent = 0  # result rows sent to the parent (Done carries it)
         self._client_handler_task: Optional[asyncio.Task] = None
-
-        # Node update monitor state
-        self._stop_node_update = asyncio.Event()
-        self._node_update_task = None
 
         # Cluster mode / workstealing mode
         self._stop_signal_received = asyncio.Event()
@@ -228,11 +228,8 @@ class AsyncWorker(Node):
         self._reporting_task = asyncio.create_task(self.report_status())
 
         if self.parent:
-            self._node_update_task = asyncio.create_task(self._node_update_monitor())
-
-        if self.parent:
-            # Tasks are pushed by the parent in every mode.
-            self._task_update_task = asyncio.create_task(self._task_update_monitor())
+            # Tasks (and Stop) are pushed by the parent in every mode.
+            self._task_update_task = asyncio.create_task(self._parent_message_monitor())
 
         if self._config.cluster:
             self._client_handler_task = asyncio.create_task(
@@ -559,7 +556,8 @@ class AsyncWorker(Node):
         """Initial handshake with the parent: heartbeat, then the NodeUpdate it pushes.
 
         Tasks are not part of the handshake: the parent pushes them once this worker is
-        running, and _task_update_monitor reads them."""
+        running, and _parent_message_monitor reads them (with anything that landed before the
+        NodeUpdate: no order is guaranteed)."""
         if self.parent is None:
             return
 
@@ -568,18 +566,26 @@ class AsyncWorker(Node):
             raise TimeoutError(f"{self.node_id}: Can't connect to parent")
         self.logger.info(f"{self.node_id}: Synced heartbeat with parent")
 
-        while True:
-            if self._comm.parent_dead_event.is_set():
-                raise RuntimeError(
-                    f"{self.node_id}: Parent died while waiting for NodeUpdate"
-                )
-            node_update = await self._comm.recv_message_from_parent(NodeUpdate, timeout=5.0)
-            if node_update is not None and node_update.nodes:
-                self._init_nodes = node_update.nodes
-                self.logger.info(
-                    f"{self.node_id}: Received NodeUpdate with {len(self._init_nodes.nodes)} nodes"
-                )
-                break
+        # Takes messages off from_parent until the NodeUpdate; keeps the others for the
+        # consumer. Raises if the parent dies first.
+        dead = asyncio.create_task(self._comm.parent_dead_event.wait())
+        try:
+            while True:
+                get = asyncio.create_task(self._comm.from_parent.get())
+                await asyncio.wait({get, dead}, return_when=asyncio.FIRST_COMPLETED)
+                if not get.done():
+                    get.cancel()
+                    raise RuntimeError(f"{self.node_id}: Parent died while waiting for NodeUpdate")
+                msg = get.result()
+                if msg.MSG_TYPE_ID == NodeUpdate.MSG_TYPE_ID and msg.nodes:
+                    break
+                self._early_from_parent.append(msg)
+        finally:
+            dead.cancel()
+        self._init_nodes = msg.nodes
+        self.logger.info(
+            f"{self.node_id}: Received NodeUpdate with {len(self._init_nodes.nodes)} nodes"
+        )
 
     # --------------------------------------------------------------------------
     #                               Callbacks
@@ -637,6 +643,9 @@ class AsyncWorker(Node):
             self._results[task.uid] = task_result
             self._forward_result(task_result, client)
 
+    def _results_sent_up(self, out: Outgoing) -> None:
+        self._nresults_to_parent += out.msg.nresults
+
     def _client_of(self, h: int) -> Optional[str]:
         """The client that submitted live task ``h`` (None: the parent). Read it before the
         task is released."""
@@ -665,6 +674,7 @@ class AsyncWorker(Node):
                 linger=self._config.result_flush_interval,
                 window=self._config.max_inflight_flushes,
                 retry_delay=self._config.send_timeout,
+                on_delivered=self._results_sent_up if client is None else None,
                 logger=self.logger,
             )
             sender.start()
@@ -728,47 +738,49 @@ class AsyncWorker(Node):
         return (add_status, del_status)
 
     async def _client_request_handler(self) -> None:
-        """Cluster mode: handle messages from any ClusterClient connected to this worker."""
-        while not self._stop_task_update.is_set():
-            item = await self._comm.recv_client_message()
-            if item is None:
-                continue
-            client_id, msg = item
-            if isinstance(msg, TaskUpdate):
-                self._update_tasks(msg, client_id=client_id)
-
-    async def _node_update_monitor(self) -> None:
-        """Receive NodeUpdate messages from parent and update resource allocation."""
-        while not self._stop_node_update.is_set():
+        """Cluster mode: the one consumer of messages from ClusterClients."""
+        while True:
+            client_id, msg = await self._comm.from_clients.get()
             try:
-                node_update = await self._comm.recv_message_from_parent(
-                    NodeUpdate, block=True
-                )
-                if node_update is not None and node_update.nodes:
-                    self.nodes = node_update.nodes
-                    self.logger.info(
-                        f"{self.node_id}: Node update received: {len(node_update.nodes.nodes)} nodes"
-                    )
-            except asyncio.CancelledError:
-                break
+                match msg.MSG_TYPE_ID:
+                    case TaskUpdate.MSG_TYPE_ID:
+                        self._update_tasks(msg, client_id=client_id)
+                    case _:
+                        self.logger.warning(
+                            f"{self.node_id}: unexpected {type(msg).__name__} from {client_id}"
+                        )
             except Exception as e:
-                self.logger.error(f"Node update monitor error: {e}")
-                await asyncio.sleep(0.1)
+                self.logger.error(f"Client message from {client_id} failed: {e}")
 
-    async def _task_update_monitor(self) -> None:
-        """Receive TaskUpdate messages from parent and incorporate new tasks."""
-        while not self._stop_task_update.is_set():
+    async def _parent_message_monitor(self) -> None:
+        """The one consumer of the parent's messages: first those the handshake kept, then
+        ``comm.from_parent``."""
+        while True:
+            if self._early_from_parent:
+                msg = self._early_from_parent.pop(0)
+            else:
+                msg = await self._comm.from_parent.get()
             try:
-                task_update = await self._comm.recv_message_from_parent(
-                    TaskUpdate, block=True
-                )
-                if task_update is not None:
-                    self._update_tasks(task_update)
-            except asyncio.CancelledError:
-                break
+                match msg.MSG_TYPE_ID:
+                    case TaskUpdate.MSG_TYPE_ID:
+                        self._update_tasks(msg)
+                    case Stop.MSG_TYPE_ID:
+                        self._parent_stop.set()
+                    case NodeUpdate.MSG_TYPE_ID:
+                        if msg.nodes:
+                            self.nodes = msg.nodes
+                            self.logger.info(
+                                f"{self.node_id}: Node update received: {len(msg.nodes.nodes)} nodes"
+                            )
+                    case _:
+                        self.logger.warning(
+                            f"{self.node_id}: unexpected {type(msg).__name__} from parent"
+                        )
             except Exception as e:
-                self.logger.error(f"Task update monitor error: {e}")
-                await asyncio.sleep(0.1)
+                self.logger.error(
+                    f"{self.node_id}: handling {type(msg).__name__} from parent failed: {e}",
+                    exc_info=True,
+                )
 
     async def _submit_ready_tasks(self) -> None:
         """Consume the scheduler's ready_tasks queue and submit each task to the executor."""
@@ -949,9 +961,7 @@ class AsyncWorker(Node):
                 self._comm.parent_dead_event.wait()
             )
         if self.parent is not None:
-            stop_tasks["parent_stop"] = asyncio.create_task(
-                self._comm.recv_message_from_parent(Stop, block=True)
-            )
+            stop_tasks["parent_stop"] = asyncio.create_task(self._parent_stop.wait())
 
         done, pending = await asyncio.wait(
             set(stop_tasks.values()), return_when=asyncio.FIRST_COMPLETED
@@ -962,15 +972,7 @@ class AsyncWorker(Node):
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
-        if self.parent is None:
-            return True
-        parent_stop = stop_tasks["parent_stop"]
-        return (
-            parent_stop in done
-            and not parent_stop.cancelled()
-            and parent_stop.exception() is None
-            and parent_stop.result() is not None
-        )
+        return self.parent is None or self._parent_stop.is_set()
 
     async def wait_drained(self) -> None:
         """Wait until every task this worker holds has finished. Reports; it never stops the
@@ -998,13 +1000,10 @@ class AsyncWorker(Node):
         """
         self._stop_submission.set()
         self._stop_reporting.set()
-        self._stop_task_update.set()
-        self._stop_node_update.set()
         for task in [
             self._submission_task,
             self._reporting_task,
             self._task_update_task,
-            self._node_update_task,
             self._client_handler_task,
             self._checkpoint_task,
         ]:
@@ -1093,7 +1092,8 @@ class AsyncWorker(Node):
             parent_sender = self._result_senders.get(self.parent.node_id)
             if parent_sender is None or parent_sender.all_sent():
                 done = await self._comm.send_message_to_parent(
-                    Done(sender=self.node_id), retries=self._config.send_retries
+                    Done(sender=self.node_id, nresults=self._nresults_to_parent),
+                    retries=self._config.send_retries,
                 )
                 if done:
                     self.logger.info(f"{self.node_id}: Sent Done to parent")

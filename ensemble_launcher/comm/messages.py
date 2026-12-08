@@ -505,7 +505,11 @@ class NodeRequest(Message):
 # time Done is read. (A child's final ResultBatch used to carry this meaning.)
 @dataclass
 class Done(Message):
+    """A node is finished. ``nresults``: result rows it sent to this parent, so the parent
+    can tell results still on the way (no order is guaranteed) from tasks it never got."""
+
     MSG_TYPE_ID: int = field(default=12, init=False, repr=False)
+    nresults: int = 0
 
 
 all_messages = [

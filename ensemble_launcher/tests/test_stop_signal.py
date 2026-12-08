@@ -6,7 +6,6 @@ import logging
 
 import pytest
 
-from ensemble_launcher.comm.messages import Stop
 from ensemble_launcher.config import LauncherConfig
 from ensemble_launcher.orchestrator import AsyncMaster, AsyncWorker
 
@@ -14,15 +13,10 @@ pytestmark = pytest.mark.core
 
 
 class _StopComm:
-    """A comm whose parent sends Stop only when told to, and dies only when told to."""
+    """A comm whose parent dies only when told to (its Stop sets the node's _parent_stop)."""
 
     def __init__(self):
         self.parent_dead_event = asyncio.Event()
-        self.parent_stop = asyncio.Event()
-
-    async def recv_message_from_parent(self, cls, block=False, timeout=None):
-        await self.parent_stop.wait()
-        return Stop(sender="main")
 
 
 def _node(cls, with_parent: bool):
@@ -63,7 +57,7 @@ async def test_parent_dead_closes(cls):
 @pytest.mark.parametrize("cls", [AsyncMaster, AsyncWorker])
 async def test_parent_stop_is_graceful(cls):
     n = _node(cls, with_parent=True)
-    n._comm.parent_stop.set()
+    n._parent_stop.set()  # what the consumer does on the parent's Stop
     assert await asyncio.wait_for(n._wait_for_stop_condition(), 5) is True
 
 

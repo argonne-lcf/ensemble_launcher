@@ -76,9 +76,8 @@ def _node_worker(
             await comm.sync_heartbeat_with_child(child_id)
             logger.info(f"Done waiting for child {depth}")
 
-            recv_result = await comm.recv_message_from_child(
-                Result, child_id=child_id, block=True, unpack=True
-            )
+            _, recv_result = await comm.from_children.get()
+            recv_result.unpack()
 
             send_result.data.extend(recv_result.data)
 
@@ -235,9 +234,8 @@ def _node_worker_req_res(
             p.start()
             await comm.sync_heartbeat_with_child(child_id)
 
-            recv_result = await comm.recv_message_from_child(
-                Result, child_id=child_id, block=True, unpack=True
-            )
+            _, recv_result = await comm.from_children.get()
+            recv_result.unpack()
 
             assert recv_result.message_id is not None, "req_res message should have a UUID"
             send_result.data.extend(recv_result.data)
@@ -310,9 +308,9 @@ async def test_req_res_dedup():
     await child_comm.send_message_to_parent(msg1)
     await asyncio.sleep(0.2)
 
-    recv1 = await parent_comm.recv_message_from_child(
-        Result, child_id="child", block=True, timeout=5.0, unpack=True
-    )
+    sender, recv1 = await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0)
+    assert sender == "child"
+    recv1.unpack()
     assert recv1 is not None
     assert recv1.message_id is not None
     assert recv1.data == "hello"
@@ -328,9 +326,9 @@ async def test_req_res_dedup():
     await child_comm.send_message_to_parent(msg2)
     await asyncio.sleep(0.2)
 
-    recv2 = await parent_comm.recv_message_from_child(
-        Result, child_id="child", block=True, timeout=5.0, unpack=True
-    )
+    sender, recv2 = await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0)
+    assert sender == "child"
+    recv2.unpack()
     assert recv2 is not None
     assert recv2.message_id != saved_id
     assert recv2.data == "world"
