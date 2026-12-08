@@ -197,16 +197,22 @@ class AsyncMPIExecutor(Executor):
         job_resource: JobResource,
         task: Union[str, Callable, List],
         task_args: Tuple = (),
-        task_kwargs: Dict[str, Any] = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict[str, Any]] = None,
+        env: Optional[Dict[str, Any]] = None,
         mpi_args: Tuple = (),
-        mpi_kwargs: Dict[str, Any] = {},
+        mpi_kwargs: Optional[Dict[str, Any]] = None,
         serial_launch: bool = False,
         run_dir: str = os.getcwd(),
         stdout_file: Optional[str] = None,
         stderr_file: Optional[str] = None,
         **kwargs,
     ):
+        if mpi_kwargs is None:
+            mpi_kwargs = {}
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         task_id = str(uuid.uuid4())
         asyncio_task = asyncio.create_task(
             self.asubmit(
@@ -233,16 +239,22 @@ class AsyncMPIExecutor(Executor):
         job_resource: JobResource,
         task: Union[str, Callable, List],
         task_args: Tuple = (),
-        task_kwargs: Dict[str, Any] = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict[str, Any]] = None,
+        env: Optional[Dict[str, Any]] = None,
         mpi_args: Tuple = (),
-        mpi_kwargs: Dict[str, Any] = {},
+        mpi_kwargs: Optional[Dict[str, Any]] = None,
         serial_launch: bool = False,
         run_dir: str = os.getcwd(),
         stdout_file: Optional[str] = None,
         stderr_file: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> AsyncFuture:
+        if mpi_kwargs is None:
+            mpi_kwargs = {}
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if task_id is None:
             # task is a str command
             task_id = str(uuid.uuid4())

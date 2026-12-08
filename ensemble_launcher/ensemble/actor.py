@@ -372,7 +372,7 @@ class PrivateActorHandle:
                 self.logger.error(
                     f"Only {len(self._ready_actors)}/{expected} ready after {timeout}s"
                 )
-                raise asyncio.TimeoutError
+                raise
         else:
             await _wait_for_condition()
 
@@ -812,7 +812,7 @@ class PrivateActor(_ActorBase):
         self._recv_task = asyncio.create_task(self._recv())
         self._send_task = asyncio.create_task(self._send())
         self._main_loop_task = asyncio.create_task(self._main_loop())
-        asyncio.create_task(self._signal_ready())
+        self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
 
         await self._stop.wait()
 

@@ -94,11 +94,15 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         driver_only: bool = False,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if len(job_resource.nodes) > 1 and not driver_only:
             raise ValueError("MultiProcessingExecutor can only execute single node tasks")
 
@@ -200,10 +204,12 @@ class AsyncThreadPoolExecutor(ThreadPoolExecutor):
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = None,
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> AsyncFuture:
+        if task_kwargs is None:
+            task_kwargs = {}
         if env is None:
             env = {}
 
@@ -294,11 +300,15 @@ class AsyncLokyExecutor:
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         driver_only: bool = False,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if len(job_resource.nodes) > 1 and not driver_only:
             raise ValueError("AsyncLokyExecutor can only execute single node tasks")
 
@@ -481,11 +491,15 @@ class AsyncPinnedExecutor:
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         driver_only: bool = False,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if len(job_resource.nodes) > 1 and not driver_only:
             raise ValueError("AsyncPinnedExecutor can only execute single node tasks")
 

@@ -223,10 +223,14 @@ class AsyncMPIPoolExecutor:
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         np = sum([res.cpu_count for res in job_resource.resources])
         if np > 1:
             raise ValueError("AsyncMPIPoolExecutor can only execute serial tasks")

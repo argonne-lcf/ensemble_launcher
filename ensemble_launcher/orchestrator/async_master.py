@@ -1072,7 +1072,8 @@ class AsyncMaster(Node):
                         elif owed:
                             asyncio.get_running_loop().call_later(
                                 max(1, self._config.send_retries) * self._config.send_timeout,
-                                lambda: (
+                                # Bound now: by the time it fires, the loop has moved on.
+                                lambda child=child, child_id=child_id: (
                                     child.terminal
                                     or self._scheduler.transition(child_id, ChildState.SUCCESS)
                                 ),

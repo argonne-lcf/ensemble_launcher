@@ -156,11 +156,11 @@ class Checkpointer:
             os.makedirs(self.checkpoint_sub_dir, exist_ok=True)
             self.logger.info(f"Writing scheduler state to {self.scheduler_path}")
             self.logger.info(f"Writing comm state {self.comm_path}")
-        except FileExistsError:
+        except FileExistsError as e:
             if not os.path.isdir(self.checkpoint_sub_dir):
                 raise RuntimeError(
                     f"Checkpoint path {self.checkpoint_sub_dir!r} exists but is not a directory"
-                )
+                ) from e
 
         if cluster_secret is not None:
             self._write_secret(cluster_secret)

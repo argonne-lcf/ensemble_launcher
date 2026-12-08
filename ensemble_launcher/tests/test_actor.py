@@ -243,7 +243,7 @@ async def test_private_actor_single_call():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
     await handle.send(("add", (10, 20), None), target_id="priv-actor:secret")
     result = await asyncio.wait_for(handle.recv("add"), timeout=5.0)
@@ -276,7 +276,7 @@ async def test_private_actor_handle_getattr():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
     result = await asyncio.wait_for(handle.add(10, 20, actor_id="priv-getattr:secret"), timeout=5.0)
     assert result == 30
@@ -308,7 +308,7 @@ async def test_private_actor_handle_default_target_id():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
     result = await asyncio.wait_for(handle.add(5, 7), timeout=5.0)
     assert result == 12
@@ -340,7 +340,7 @@ async def test_private_actor_batch_call():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
     batch = [("add", (1, 2), None), ("add", (3, 4), None), ("add", (5, 6), None)]
     await handle.send(batch, target_id="priv-batch:secret")

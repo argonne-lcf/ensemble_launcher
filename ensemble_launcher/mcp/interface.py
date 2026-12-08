@@ -117,7 +117,7 @@ class ELFastMCP(FastMCP):
                     bound_args = new_sig.bind(*args, **kwargs)
                     bound_args.apply_defaults()
                 except TypeError as e:
-                    raise TypeError(f"Error binding arguments for ensemble: {e}")
+                    raise TypeError(f"Error binding arguments for ensemble: {e}") from e
 
                 list_arguments = bound_args.arguments
                 if not list_arguments:

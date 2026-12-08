@@ -416,7 +416,7 @@ class PolicyRegistry:
             self.available_policies[policy_name] = policy_class
 
     def create_policy(
-        self, policy_name: str, policy_args: Tuple = (), policy_kwargs: Dict = {}
+        self, policy_name: str, policy_args: Tuple = (), policy_kwargs: Optional[Dict] = None
     ) -> Policy:
         """Create a policy instance.
 
@@ -428,6 +428,8 @@ class PolicyRegistry:
         Returns:
             Policy instance with default configuration
         """
+        if policy_kwargs is None:
+            policy_kwargs = {}
         if policy_name in self.available_policies:
             return self.available_policies[policy_name](*policy_args, **policy_kwargs)
         elif policy_name in self.available_children_policies:

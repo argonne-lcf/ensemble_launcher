@@ -209,8 +209,8 @@ class _Node:
             for c in res.cpus:
                 cpus |= self.cpu_bit[c]
             gpus = {self.gpu_col[g]: _units(a) for g, a in res._gpu_amounts}
-        except KeyError:
-            raise ValueError(f"{res} names ids that node {self.name} does not have")
+        except KeyError as e:
+            raise ValueError(f"{res} names ids that node {self.name} does not have") from e
         if self.cpu_mask & cpus:
             raise ValueError(
                 f"CPUs on {self.name} are already free: the same allocation was deallocated twice."
@@ -375,13 +375,13 @@ class ClusterResource(ABC):
             if isinstance(req, NodeResourceCount):
                 ncpus, (whole, rem) = req.ncpus, _gpu_split(_request_units(req.ngpus))
 
-                def fits(node):
+                def fits(node, ncpus=ncpus, whole=whole, rem=rem):
                     return node.fits_count(ncpus, whole, rem)
 
             else:
                 ncpus = req.cpu_count  # skip full nodes before resolving ids
 
-                def fits(node):
+                def fits(node, ncpus=ncpus, req=req):
                     return node.ncpu_free >= ncpus and node.fits(req)
 
             for k in range(start, len(nodes)):
@@ -546,9 +546,9 @@ class AsyncLocalClusterResource(LocalClusterResource):
         if allocated:
             # Clear the event when the cluster is full, or can no longer fit the
             # smallest pending task.
-            if self._free_cpus == 0 and self._free_gpu_units == 0:
-                self._resource_available.clear()
-            elif self._min_resources is not None and self._place(self._min_resources) is None:
+            if (self._free_cpus == 0 and self._free_gpu_units == 0) or (
+                self._min_resources is not None and self._place(self._min_resources) is None
+            ):
                 self._resource_available.clear()
 
         return allocated, allocated_resource

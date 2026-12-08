@@ -95,9 +95,7 @@ class EnsembleLauncher:
                 # nnodes > 1
                 if nnodes <= 64:
                     nlevels = 1
-                elif nnodes > 64 and nnodes <= 256:
-                    nlevels = 2
-                elif nnodes > 256 and nnodes <= 2048:
+                elif nnodes <= 2048:
                     nlevels = 2
                 else:
                     nlevels = 3

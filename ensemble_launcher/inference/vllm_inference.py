@@ -81,8 +81,12 @@ def _setup_env(
     return snapshots
 
 
-def _create_engine(logger, snapshots, llm_kwargs: Dict[str, Any] = {}, async_engine: bool = False):
+def _create_engine(
+    logger, snapshots, llm_kwargs: Optional[Dict[str, Any]] = None, async_engine: bool = False
+):
 
+    if llm_kwargs is None:
+        llm_kwargs = {}
     try:
         if async_engine:
             from vllm.engine.arg_utils import AsyncEngineArgs
@@ -105,15 +109,17 @@ def _create_engine(logger, snapshots, llm_kwargs: Dict[str, Any] = {}, async_eng
         return engine
     except Exception as e:
         logger.error(f"Starting LLM failed with Exception: {e}")
-        raise RuntimeError(str(e))
+        raise RuntimeError(str(e)) from e
 
 
-def _create_online_engine(snapshots, server_args: Dict = {}, engine_cls=None):
+def _create_online_engine(snapshots, server_args: Optional[Dict] = None, engine_cls=None):
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.engine.async_llm_engine import AsyncLLMEngine
     from vllm.entrypoints.openai.cli_args import make_arg_parser
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+    if server_args is None:
+        server_args = {}
     if engine_cls is None:
         engine_cls = AsyncLLMEngine
 
@@ -146,9 +152,11 @@ class _VLLMOfflineMixin:
         cache_dir: str,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
-        llm_kwargs: Dict[str, Any] = {},
+        llm_kwargs: Optional[Dict[str, Any]] = None,
         async_engine: bool = False,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {}
         self.model = model
         self.cache_dir = cache_dir
         self._engine = None
@@ -185,11 +193,13 @@ class _VLLMOfflineMixin:
     async def generate(
         self,
         prompts: Union[str, List],
-        sampling_params: Dict = {"temperature": 0.0, "max_tokens": 1024},
+        sampling_params: Optional[Dict] = None,
         **kwargs,
     ):
         from vllm import SamplingParams
 
+        if sampling_params is None:
+            sampling_params = {"temperature": 0.0, "max_tokens": 1024}
         if isinstance(prompts, str):
             prompts = [prompts]
             single = True
@@ -236,14 +246,13 @@ class VLLMInference(_VLLMOfflineMixin, PublicActor):
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
-        llm_kwargs: Dict = {
-            "max_model_len": 2048,
-            "tensor_parallel_size": 1,
-        },
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {"max_model_len": 2048, "tensor_parallel_size": 1}
         if async_engine:
             _max_workers = max_workers
         else:
@@ -276,14 +285,13 @@ class PrivateVLLMInference(_VLLMOfflineMixin, PrivateActor):
         client_conn: ClientConnection,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
-        llm_kwargs: Dict = {
-            "max_model_len": 2048,
-            "tensor_parallel_size": 1,
-        },
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {"max_model_len": 2048, "tensor_parallel_size": 1}
         if async_engine:
             _max_workers = max_workers
         else:
@@ -313,8 +321,10 @@ class _VLLMOnlineMixin:
         cache_dir: str,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
-        server_args: Dict = {},
+        server_args: Optional[Dict] = None,
     ):
+        if server_args is None:
+            server_args = {}
         self.model = model
         self.cache_dir = cache_dir
         self._engine = None
@@ -448,13 +458,15 @@ class OnlineVLLMInference(_VLLMOnlineMixin, PublicActor):
         name: str,
         model: str,
         cache_dir: str,
-        server_args: Dict = {},
+        server_args: Optional[Dict] = None,
         transport: str = "zmq",
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
         **kwargs,
     ):
+        if server_args is None:
+            server_args = {}
         PublicActor.__init__(
             self, name, transport, ckpt_dir=ckpt_dir, max_workers=1, run_in_executor=False, **kwargs
         )
@@ -474,11 +486,13 @@ class PrivateOnlineVLLMInference(_VLLMOnlineMixin, PrivateActor):
         model: str,
         cache_dir: str,
         client_conn: ClientConnection,
-        server_args: Dict = {},
+        server_args: Optional[Dict] = None,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         **kwargs,
     ):
+        if server_args is None:
+            server_args = {}
         PrivateActor.__init__(
             self, name, client_conn, max_workers=1, run_in_executor=False, **kwargs
         )
@@ -786,7 +800,7 @@ class _MultiNodeVLLMMixin:
                 )
         except Exception as e:
             self.logger.error(f"Starting LLM failed with Exception: {e}")
-            raise RuntimeError(str(e))
+            raise RuntimeError(str(e)) from e
         self.logger.info(f"Rank {self._rank}: vLLM init done!")
 
     async def _setup_rank0_connection(self):
@@ -801,7 +815,7 @@ class _MultiNodeVLLMMixin:
 
         signal_ready = getattr(self, "_signal_ready", None)
         if callable(signal_ready):
-            asyncio.create_task(self._signal_ready())
+            self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
 
         await asyncio.gather(self._recv(), self._send(), self._main_loop())
 
@@ -862,11 +876,13 @@ class _MultiNodeVLLMMixin:
     async def generate(
         self,
         prompts: Union[str, List[str]],
-        sampling_params: Dict = {"temperature": 0.0, "max_tokens": 1024},
+        sampling_params: Optional[Dict] = None,
         **kwargs,
     ):
         from vllm import SamplingParams
 
+        if sampling_params is None:
+            sampling_params = {"temperature": 0.0, "max_tokens": 1024}
         if isinstance(prompts, str):
             prompts = [prompts]
             single = True
@@ -915,15 +931,17 @@ class MultiNodeVLLMInference(_MultiNodeVLLMMixin, PublicActor):
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
         gpu_selector: str = "ZE_AFFINITY_MASK",
-        llm_kwargs: Dict = {
-            "max_model_len": 2048,
-            "tensor_parallel_size": 1,
-            "pipeline_parallel_size": 1,
-        },
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {
+                "max_model_len": 2048,
+                "tensor_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            }
         if async_engine:
             _max_workers = max_workers
         else:
@@ -969,15 +987,17 @@ class PrivateMultiNodeVLLMInference(_MultiNodeVLLMMixin, PrivateActor):
         rank_env: str = "PALS_RANKID",
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
-        llm_kwargs: Dict = {
-            "max_model_len": 2048,
-            "tensor_parallel_size": 1,
-            "pipeline_parallel_size": 1,
-        },
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {
+                "max_model_len": 2048,
+                "tensor_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            }
         if async_engine:
             _max_workers = max_workers
         else:
@@ -1428,7 +1448,7 @@ class _MultiNodeOnlineVLLMMixin:
 
         except Exception as e:
             self.logger.error(f"Starting LLM failed with Exception: {e}")
-            raise RuntimeError(str(e))
+            raise RuntimeError(str(e)) from e
         self.logger.info(f"Rank {self._rank}: vLLM init done!")
 
     async def _setup_rank0_connection(self):
@@ -1442,7 +1462,7 @@ class _MultiNodeOnlineVLLMMixin:
             await self._setup_rank0_connection()
             signal_ready = getattr(self, "_signal_ready", None)
             if callable(signal_ready):
-                asyncio.create_task(self._signal_ready())
+                self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
             await asyncio.gather(self._recv(), self._send(), self._main_loop())
             await self.on_stop()
             if self._conn is not None:
@@ -1504,10 +1524,12 @@ class MultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PublicActor):
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
         gpu_selector: str = "ZE_AFFINITY_MASK",
-        server_kwargs: Dict = {},
+        server_kwargs: Optional[Dict] = None,
         max_workers: int = 1,
         **kwargs,
     ):
+        if server_kwargs is None:
+            server_kwargs = {}
         PublicActor.__init__(
             self, name, transport, max_workers=max_workers, run_in_executor=False, **kwargs
         )
@@ -1550,10 +1572,12 @@ class PrivateMultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PrivateActo
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
         gpu_selector: str = "ZE_AFFINITY_MASK",
-        server_kwargs: Dict = {},
+        server_kwargs: Optional[Dict] = None,
         max_workers: int = 1,
         **kwargs,
     ):
+        if server_kwargs is None:
+            server_kwargs = {}
         PrivateActor.__init__(
             self, name, client_conn, max_workers=max_workers, run_in_executor=False, **kwargs
         )

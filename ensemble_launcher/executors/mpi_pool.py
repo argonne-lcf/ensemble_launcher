@@ -163,7 +163,7 @@ async def _rank0_executor(local_queue, result_sock, stop):
             msg_id, fn, args, kwargs, env = cloudpickle.loads(payload)
             logger.debug(f"[rank 0] Executing task {msg_id} locally")
 
-            def _execute():
+            def _execute(msg_id, fn, args, kwargs, env):
                 original_env = os.environ.copy()
                 os.environ.update(env)
                 try:
@@ -175,7 +175,7 @@ async def _rank0_executor(local_queue, result_sock, stop):
                     os.environ.clear()
                     os.environ.update(original_env)
 
-            out = await loop.run_in_executor(pool, _execute)
+            out = await loop.run_in_executor(pool, _execute, msg_id, fn, args, kwargs, env)
             await result_sock.send(out)
     finally:
         logger.info("[rank0_executor] Shutting down thread pool")

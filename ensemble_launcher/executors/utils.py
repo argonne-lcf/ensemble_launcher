@@ -7,15 +7,19 @@ logger = logging.getLogger(__name__)
 def run_callable_with_affinity(
     fn: Callable,
     args: Tuple = (),
-    kwargs: Dict = {},
+    kwargs: Optional[Dict] = None,
     cpu_id: Optional[List[int]] = None,
-    env: Dict[str, Any] = {},
+    env: Optional[Dict[str, Any]] = None,
 ):
     """
     Function to run a callable on specific cpus and reset affinity after execution.
     """
     import os
 
+    if env is None:
+        env = {}
+    if kwargs is None:
+        kwargs = {}
     original_affinity = None
     if cpu_id is not None and len(cpu_id) > 0:
         try:
@@ -46,14 +50,18 @@ def run_callable_with_affinity(
 def run_cmd(
     cmd: str,
     args: Tuple = (),
-    kwargs: Dict = {},
+    kwargs: Optional[Dict] = None,
     cpu_id: Optional[List[int]] = None,
-    env: Dict[str, Any] = {},
+    env: Optional[Dict[str, Any]] = None,
     return_stdout: bool = False,
 ):
     import os
     import subprocess
 
+    if env is None:
+        env = {}
+    if kwargs is None:
+        kwargs = {}
     cmd = [s.strip() for s in cmd.split()]
 
     original_affinity = None
@@ -191,7 +199,9 @@ class ExecutorRegistry:
     def async_executors(self) -> List[str]:
         return self._async_executors
 
-    def create_executor(self, name: str, args: Tuple = (), kwargs: Dict = {}):
+    def create_executor(self, name: str, args: Tuple = (), kwargs: Optional[Dict] = None):
+        if kwargs is None:
+            kwargs = {}
         try:
             return self._available_executors[name](*args, **kwargs)
         except KeyError:

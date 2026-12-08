@@ -64,7 +64,15 @@ include = ["ensemble_launcher*"]
 line-length = 100
 
 [tool.ruff.lint]
-extend-select = ["I", "RUF022"]  # sorted imports and __all__
+extend-select = [
+    "I",  # sorted imports
+    "RUF022",  # sorted __all__
+    "B006",  # mutable argument default
+    "B023",  # closure reads a loop variable after the loop moved on
+    "B904",  # raise inside except without `from`
+    "RUF006",  # create_task result dropped (the task can be garbage-collected)
+    "SIM114",  # if/elif branches with the same body
+]
 # Allow typing.Dict / List / Tuple / Set / Optional / Union.
 ignore = [
     "UP006",  # use `dict` instead of `Dict`
