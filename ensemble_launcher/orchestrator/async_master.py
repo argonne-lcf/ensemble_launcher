@@ -619,12 +619,12 @@ class AsyncMaster(Node):
 
         # The parent pushes our NodeUpdate after the heartbeat sync. Anything that lands
         # before it is kept for _parent_message_monitor.
-        self._init_nodes = (await self._recv_from_parent(NodeUpdate)).nodes
+        self._init_nodes = (await self._recv_first_msg_from_parent(NodeUpdate)).nodes
         self.logger.info(
             f"{self.node_id}: Received NodeUpdate with {len(self._init_nodes.nodes)} nodes"
         )
 
-    async def _recv_from_parent(self, *classes) -> Message:
+    async def _recv_first_msg_from_parent(self, *classes) -> Message:
         """The first parent message of one of ``classes``; the others taken meanwhile are
         kept on ``_early_from_parent`` for the consumer. Raises if the parent dies first."""
         wanted = {c.MSG_TYPE_ID for c in classes}
@@ -650,7 +650,7 @@ class AsyncMaster(Node):
         """For children policies that lay out children from tasks (bin packing): take the
         parent's first TaskUpdate before creating children. A Stop first (the parent has
         no tasks) is kept for the consumer, and the layout goes on without tasks."""
-        msg = await self._recv_from_parent(TaskUpdate, Stop)
+        msg = await self._recv_first_msg_from_parent(TaskUpdate, Stop)
         if msg.MSG_TYPE_ID == Stop.MSG_TYPE_ID:
             self._early_from_parent.append(msg)
             self.logger.info(f"{self.node_id}: Stop before any task; laying out without tasks")
