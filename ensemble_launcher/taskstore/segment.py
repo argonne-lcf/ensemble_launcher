@@ -44,7 +44,11 @@ _SMALL_BATCH = 48
 
 
 def _as_idx(idx) -> np.ndarray:
-    return idx if isinstance(idx, np.ndarray) and idx.dtype == np.int64 else np.asarray(idx, dtype=np.int64).reshape(-1)
+    return (
+        idx
+        if isinstance(idx, np.ndarray) and idx.dtype == np.int64
+        else np.asarray(idx, dtype=np.int64).reshape(-1)
+    )
 
 
 def _group_locs(locs: np.ndarray):
@@ -143,7 +147,9 @@ class SegmentTaskStore(TaskStore):
         parts = []
         for s, rows in groups:
             seg = self._segments.get(s)
-            parts.append(np.full(len(rows), missing, np.int32) if seg is None else getattr(seg, column)[rows])
+            parts.append(
+                np.full(len(rows), missing, np.int32) if seg is None else getattr(seg, column)[rows]
+            )
         if not parts:
             return np.empty(0, dtype=np.int32)
         out = parts[0] if len(parts) == 1 else np.concatenate(parts)
@@ -488,9 +494,13 @@ class SegmentTaskStore(TaskStore):
     def _spill(self, seg_no: int, seg: _Segment) -> None:
         if self._dir is None:
             try:
-                self._dir = tempfile.mkdtemp(prefix=f"el-taskstore-{self.node_id}-", dir=self._spill_root)
+                self._dir = tempfile.mkdtemp(
+                    prefix=f"el-taskstore-{self.node_id}-", dir=self._spill_root
+                )
             except OSError as e:
-                self.logger.warning(f"Task store: cannot create spill dir in {self._spill_root}: {e}")
+                self.logger.warning(
+                    f"Task store: cannot create spill dir in {self._spill_root}: {e}"
+                )
                 seg.unspillable = True
                 return
         seg.spilling = True

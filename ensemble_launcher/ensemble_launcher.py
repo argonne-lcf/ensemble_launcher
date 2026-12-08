@@ -114,9 +114,7 @@ class EnsembleLauncher:
                 worker_logs=True,
             )
 
-        os.environ["EL_LOGDIR"] = os.path.join(
-            os.getcwd(), self.launcher_config.log_dir
-        )
+        os.environ["EL_LOGDIR"] = os.path.join(os.getcwd(), self.launcher_config.log_dir)
 
         logger.info(f"LauncherConfig: {self.launcher_config}")
 
@@ -168,6 +166,7 @@ class EnsembleLauncher:
         serve until stopped (SIGTERM, e.g. from ``stop()``)."""
         try:
             from ensemble_launcher.loop import run
+
             if self.launcher_config.cluster:
                 results = run(self._launcher.run())
             else:

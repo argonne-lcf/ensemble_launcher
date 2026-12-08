@@ -33,7 +33,6 @@ from ensemble_launcher.scheduler.resource import (
 pytestmark = pytest.mark.core
 
 
-
 @pytest.mark.asyncio
 async def test_async_master(nlevels=1, ntask_per_core=1):
     ##create tasks
@@ -78,7 +77,6 @@ async def test_async_master(nlevels=1, ntask_per_core=1):
     ), f"{[result for task_id, result in results.items()]}"
 
 
-
 @pytest.mark.asyncio
 async def test_async_mpi_master(nlevels=1):
     ##create tasks
@@ -104,7 +102,7 @@ async def test_async_mpi_master(nlevels=1):
             return_stdout=True,
             comm_name="async_zmq",
             child_scheduler_policy="simple_split_children_policy",
-            policy_config=PolicyConfig(nlevels=nlevels,nchildren=2),
+            policy_config=PolicyConfig(nlevels=nlevels, nchildren=2),
             child_executor_name="async_mpi",
             task_executor_name="async_mpi",
             log_level=logging.INFO,
@@ -447,7 +445,7 @@ async def test_deleted_task_is_not_sent():
     m._scheduler.tasks.release(idx[:1])  # finished / deleted while its item waited
     _start_sender(m, "A")
     await _wait_until(lambda: m._comm.sent)
-    (_, msg), = m._comm.sent
+    ((_, msg),) = m._comm.sent
     assert _names(m, msg.uids()) == ["t1"]
     await _stop_senders(m)
 
@@ -517,7 +515,8 @@ async def test_flush_results_waits_for_delivery_and_is_bounded():
     gate = asyncio.Event()
     m = _make_flush_master(
         {"client-x": _gated(gate), "client-y": _gated(asyncio.Event())},
-        send_retries=1, send_timeout=0.3,
+        send_retries=1,
+        send_timeout=0.3,
     )
     for dest in ("client-x", "client-y"):
         _start_result_sender(m, dest).put_nowait(_result_piece("t"))
@@ -545,7 +544,6 @@ async def test_task_resend_dropped_after_child_torn_down():
     assert len(m._comm.sent) == 1  # the old message never reaches the new process
     assert m._task_senders["A"].inflight == 0  # and the new sender sent nothing
     await _stop_senders(m)
-
 
 
 # ---------------------------------------------------------------------------
@@ -577,7 +575,6 @@ class _RecoveryComm:
     async def send_message_to_child(self, child_id, msg, retries=1):
         self.sent.append((child_id, msg))
         return True
-
 
 
 async def _recovery_master(restart: bool, **config_kwargs):
@@ -693,7 +690,9 @@ async def test_done_while_holding_tasks_fails_them_and_stop_does_not_wait():
     is marked SUCCESS anyway, what it held goes to unplaced (failed), and the stop path's wait
     returns."""
     m, sched = await _recovery_master(restart=False)
-    held = {h for c in sched.state.children.values() for h in sched.tasks.assigned_to(c.wid).tolist()}
+    held = {
+        h for c in sched.state.children.values() for h in sched.tasks.assigned_to(c.wid).tolist()
+    }
     assert held
     for cid in sched.state.children:
         m._comm.from_children.put_nowait(_item(cid, Done()))
@@ -803,11 +802,11 @@ async def test_child_consumer_serves_clients_and_drops_unknown_senders():
     assert all(c.state is ChildState.RUNNING for c in sched.state.children.values())
     await _close(m, sched)
 
+
 if __name__ == "__main__":
-    #print("Testing Async Master with ProcessPool Executor for 1 task per core")
-    #asyncio.run(test_async_master(nlevels=1, ntask_per_core=1))
+    # print("Testing Async Master with ProcessPool Executor for 1 task per core")
+    # asyncio.run(test_async_master(nlevels=1, ntask_per_core=1))
     # print("Testing Async Master with ProcessPool Executor for 10 tasks per core")
     # asyncio.run(test_async_master(nlevels=1, ntask_per_core=10))
     print("Testing Async Master with MPI Executor")
     asyncio.run(test_async_mpi_master(nlevels=3))
-

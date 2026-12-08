@@ -83,7 +83,7 @@ def test_el_fault_tolerance(sig):
         # Kill main.m0 node
         import json
 
-        time.sleep(random.randint(0,15))
+        time.sleep(random.randint(0, 15))
         fname = os.path.join(ckpt_dir, "main", "m0", "main.m0_meta.json")
         while True:
             if os.path.exists(fname):

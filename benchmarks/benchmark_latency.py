@@ -121,31 +121,19 @@ def benchmark_extra_level_latency(nodes: list[str], n_repeats: int = 100):
     nodes2 = nodes[:2]
 
     print(f"Running nlevels=1 on 2 nodes ({n_repeats} repeats)...")
-    lat1 = benchmark_roundtrip_latency(
-        nodes2, n_repeats=n_repeats, nlevels=1, nchildren=2
-    )
+    lat1 = benchmark_roundtrip_latency(nodes2, n_repeats=n_repeats, nlevels=1, nchildren=2)
     print(f"Running nlevels=2 on 2 nodes ({n_repeats} repeats)...")
-    lat2 = benchmark_roundtrip_latency(
-        nodes2, n_repeats=n_repeats, nlevels=2, nchildren=2
-    )
+    lat2 = benchmark_roundtrip_latency(nodes2, n_repeats=n_repeats, nlevels=2, nchildren=2)
 
     overhead = lat2 - lat1
     print(f"\nLatency comparison (2 nodes, no-op serial task, {n_repeats} repeats):")
-    print(
-        f"  nlevels=1  mean: {lat1.mean() * 1e3:.3f} ms  std: {lat1.std() * 1e3:.3f} ms"
-    )
-    print(
-        f"  nlevels=2  mean: {lat2.mean() * 1e3:.3f} ms  std: {lat2.std() * 1e3:.3f} ms"
-    )
+    print(f"  nlevels=1  mean: {lat1.mean() * 1e3:.3f} ms  std: {lat1.std() * 1e3:.3f} ms")
+    print(f"  nlevels=2  mean: {lat2.mean() * 1e3:.3f} ms  std: {lat2.std() * 1e3:.3f} ms")
     print(
         f"  extra-level overhead  mean: {overhead.mean() * 1e3:.3f} ms  std: {overhead.std() * 1e3:.3f} ms"
     )
-    record_result(
-        len(nodes2), nlevels=1, nchildren=2, n_repeats=n_repeats, latencies=lat1
-    )
-    record_result(
-        len(nodes2), nlevels=2, nchildren=2, n_repeats=n_repeats, latencies=lat2
-    )
+    record_result(len(nodes2), nlevels=1, nchildren=2, n_repeats=n_repeats, latencies=lat1)
+    record_result(len(nodes2), nlevels=2, nchildren=2, n_repeats=n_repeats, latencies=lat2)
 
 
 if __name__ == "__main__":
@@ -153,9 +141,7 @@ if __name__ == "__main__":
 
     from ensemble_launcher.helper_functions import get_nodes
 
-    parser = argparse.ArgumentParser(
-        description="Benchmark round-trip latency in cluster mode"
-    )
+    parser = argparse.ArgumentParser(description="Benchmark round-trip latency in cluster mode")
     parser.add_argument(
         "--repeats",
         type=int,
@@ -172,16 +158,12 @@ if __name__ == "__main__":
     nodes = get_nodes()
 
     if len(nodes) < 2:
-        raise ValueError(
-            f"At least 2 nodes are required for this benchmark, got {len(nodes)}."
-        )
+        raise ValueError(f"At least 2 nodes are required for this benchmark, got {len(nodes)}.")
     if args.extra_level:
         benchmark_extra_level_latency(nodes=nodes, n_repeats=args.repeats)
     else:
         latencies = benchmark_roundtrip_latency(nodes=nodes, n_repeats=args.repeats)
-        print(
-            f"Round-trip latency over {args.repeats} runs (2-node no-op serial task):"
-        )
+        print(f"Round-trip latency over {args.repeats} runs (2-node no-op serial task):")
         print(f"  mean : {latencies.mean() * 1e3:.3f} ms")
         print(f"  std  : {latencies.std() * 1e3:.3f} ms")
         record_result(

@@ -42,6 +42,7 @@ dev-core = [
     "pytest",
     "pytest-timeout",
     "pytest-asyncio",
+    "pre-commit",
     "ensemble_launcher[hpc]",
 ]
 dev-extensions = ["ensemble_launcher[dev-core,mcp,inference]"]
@@ -58,6 +59,9 @@ Issues = "https://github.com/argonne-lcf/ensemble_launcher/issues"
 
 [tool.setuptools.packages.find]
 include = ["ensemble_launcher*"]
+
+[tool.ruff]
+line-length = 100
 
 [tool.ruff.lint]
 # Allow typing.Dict / List / Tuple / Set / Optional / Union.

@@ -89,6 +89,7 @@ def _peer(queue: str, send_path: str, recv_path: str, mode: str, loop_kind: str)
             while (item := await q.get(timeout=120)) is not None and item != STOP:
                 on_data(item)
         else:  # data from its route queue, as it arrives; STOP still through get()
+
             async def consume():
                 while True:
                     on_data(await data_q.get())
@@ -203,12 +204,17 @@ def main() -> None:
         print(f"\n== {case}: {n:,} items x {size:,} B")
         for queue in args.queues:
             if case == "pingpong":
-                runs = [_run(ping_pong(queue, n, size, args.loop), args.loop) for _ in range(args.repeat)]
+                runs = [
+                    _run(ping_pong(queue, n, size, args.loop), args.loop)
+                    for _ in range(args.repeat)
+                ]
                 best = min(runs, key=lambda r: r["median_us"])
                 print(f"  {queue:14s} round trip  median {best['median_us']:7.1f} us"
                       f"   p99 {best['p99_us']:7.1f} us")  # fmt: skip
             else:
-                runs = [_run(one_way(queue, n, size, args.loop), args.loop) for _ in range(args.repeat)]
+                runs = [
+                    _run(one_way(queue, n, size, args.loop), args.loop) for _ in range(args.repeat)
+                ]
                 best = min(runs, key=lambda r: r["seconds"])
                 print(f"  {queue:14s} {best['items_per_s']:>12,.0f} items/s  {best['us_per_item']:8.2f} us/item"
                       f"  {best['MB_per_s']:9.1f} MB/s   (puts {best['put_seconds']:.3f}s of {best['seconds']:.3f}s)")  # fmt: skip

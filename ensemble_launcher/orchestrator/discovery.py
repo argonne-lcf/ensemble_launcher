@@ -89,9 +89,7 @@ def read_policy_endpoint(
     with open(secret_path, "r") as f:
         secret = f.read().strip()
 
-    return PolicyEndpointInfo(
-        node_id=resolved, address=state.address, secret=secret
-    )
+    return PolicyEndpointInfo(node_id=resolved, address=state.address, secret=secret)
 
 
 def discover_policy_nodes(checkpoint_dir: str) -> List[str]:

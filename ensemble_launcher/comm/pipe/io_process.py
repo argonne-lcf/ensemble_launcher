@@ -812,7 +812,9 @@ class IOProcess(ABC):
 # --------------------------------------------------------------------------- #
 
 
-async def start_io_process(io: IOProcess, routes: Routes = None) -> Tuple[Any, SocketIOQueue, List[str]]:
+async def start_io_process(
+    io: IOProcess, routes: Routes = None
+) -> Tuple[Any, SocketIOQueue, List[str]]:
     """Spawn ``io``'s class in a new process, joined to the caller by a `SocketIOQueue`.
 
     Returns ``(process, q, paths)``: the caller's (bind) end of the queue, already open; on

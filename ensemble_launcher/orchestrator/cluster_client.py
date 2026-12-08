@@ -17,7 +17,6 @@ from ensemble_launcher.logging import setup_logger
 from ensemble_launcher.orchestrator.discovery import _resolve_node_id, _wait_for_path
 
 
-
 class NodeConnectionLost(ConnectionError):
     """The node a `ClusterClient` was attached to died, hung or restarted before the task's
     result came back. The task may or may not have run."""
@@ -136,7 +135,9 @@ class ClusterClient:
         self._lock = threading.Lock()
         self._pending: Dict[bytes, ConcurrentFuture] = {}  # task uid -> future
         self._sends: set = set()  # in-flight _send calls, waited for by teardown
-        self._buffer: Deque[Tuple[Task, ConcurrentFuture, Optional[List[ConcurrentFuture]]]] = deque()
+        self._buffer: Deque[Tuple[Task, ConcurrentFuture, Optional[List[ConcurrentFuture]]]] = (
+            deque()
+        )
         # Loop thread only.
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._main_task: Optional[asyncio.Task] = None
@@ -347,9 +348,7 @@ class ClusterClient:
                 kwargs=kwargs or {},
                 serialize_executable_by_value=serialize_executable_by_value,
             )
-        raise TypeError(
-            f"submit() expects a Task, callable, or str; got {type(task_or_callable)}"
-        )
+        raise TypeError(f"submit() expects a Task, callable, or str; got {type(task_or_callable)}")
 
     def submit(
         self,

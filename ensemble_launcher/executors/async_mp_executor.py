@@ -100,9 +100,7 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
         **kwargs,
     ) -> AsyncFuture:
         if len(job_resource.nodes) > 1 and not driver_only:
-            raise ValueError(
-                "MultiProcessingExecutor can only execute single node tasks"
-            )
+            raise ValueError("MultiProcessingExecutor can only execute single node tasks")
 
         req = job_resource.resources[0]
         if isinstance(req, NodeResourceCount):
@@ -183,9 +181,7 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
 
 @executor_registry.register("async_threadpool", type="async")
 class AsyncThreadPoolExecutor(ThreadPoolExecutor):
-    def __init__(
-        self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs
-    ):
+    def __init__(self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs):
         self.logger = logger
         self._gpu_selector = gpu_selector
         self._return_stdout = False
@@ -279,17 +275,13 @@ class AsyncThreadPoolExecutor(ThreadPoolExecutor):
 
 @executor_registry.register("async_loky", type="async")
 class AsyncLokyExecutor:
-    def __init__(
-        self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs
-    ):
+    def __init__(self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs):
         self.logger = logger
         self._gpu_selector = gpu_selector
         self._return_stdout = kwargs.pop("return_stdout", False)
         max_workers = kwargs.pop("max_workers", None)
         self._timeout = kwargs.pop("timeout", 300)
-        self._executor = loky.get_reusable_executor(
-            max_workers=max_workers, timeout=self._timeout
-        )
+        self._executor = loky.get_reusable_executor(max_workers=max_workers, timeout=self._timeout)
 
         for i in range(os.cpu_count()):
             f = self._executor.submit(dummy_task)
@@ -431,18 +423,14 @@ class AsyncPinnedExecutor:
             per_pool = max_workers // npools + (1 if i < max_workers % npools else 0)
             env = {gpu_selector: str(self._gpus[i])} if self._gpus else {}
             self._pools.append(
-                loky.ProcessPoolExecutor(
-                    max_workers=per_pool, timeout=self._timeout, env=env
-                )
+                loky.ProcessPoolExecutor(max_workers=per_pool, timeout=self._timeout, env=env)
             )
 
         for pool in self._pools:
             f = pool.submit(dummy_task)
             f.result()
 
-        self._pool_of_gpu: Dict[GpuId, int] = {
-            gpu: i for i, gpu in enumerate(self._gpus)
-        }
+        self._pool_of_gpu: Dict[GpuId, int] = {gpu: i for i, gpu in enumerate(self._gpus)}
         self._next_pool = 0  # round-robin cursor for tasks that ask for no GPU
 
         self.logger.info(

@@ -15,26 +15,24 @@ from .async_connection import (
 
 T = TypeVar("T", bound="AsyncTransportState")
 
-def get_hsn_ip_cli(ifname="hsn0")->Optional[str]:
+
+def get_hsn_ip_cli(ifname="hsn0") -> Optional[str]:
     """
     Retrieves the IPv4 address by parsing the standard Linux `ip` command.
     """
     try:
         # Run: ip -4 addr show hsn0
         output = subprocess.check_output(
-            ["ip", "-4", "addr", "show", ifname],
-            stderr=subprocess.DEVNULL
-        ).decode('utf-8')
+            ["ip", "-4", "addr", "show", ifname], stderr=subprocess.DEVNULL
+        ).decode("utf-8")
 
         # Regex to match the first IPv4 address in the output
-        match = re.search(r'inet\s+(\d+\.\d+\.\d+\.\d+)', output)
+        match = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", output)
         if match:
             return match.group(1)
 
     except Exception:
-        pass # Interface doesn't exist or command failed
-
-
+        pass  # Interface doesn't exist or command failed
 
 
 class AsyncTransportState(BaseModel):
@@ -63,9 +61,7 @@ class AsyncTransport(ABC):
         key = f"{identity}:{secret_id}"
         conn = self._server_connections.get(key)
         if conn is None:
-            conn = self._create_server_connection(
-                identity, secret_id, req_res=req_res, **kwargs
-            )
+            conn = self._create_server_connection(identity, secret_id, req_res=req_res, **kwargs)
             self._server_connections[key] = conn
         return conn
 
@@ -75,9 +71,7 @@ class AsyncTransport(ABC):
         key = f"{identity}:{secret_id}"
         conn = self._client_connections.get(key)
         if conn is None and kwargs:
-            conn = self._create_client_connection(
-                identity, secret_id, req_res=req_res, **kwargs
-            )
+            conn = self._create_client_connection(identity, secret_id, req_res=req_res, **kwargs)
             self._client_connections[key] = conn
         return conn
 

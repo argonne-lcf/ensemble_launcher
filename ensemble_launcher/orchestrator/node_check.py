@@ -81,7 +81,9 @@ def main(argv):
     if reason:
         failed["memory"] = reason
 
-    print(json.dumps({"ok": not failed, "host": socket.gethostname(), "failed": failed}), flush=True)
+    print(
+        json.dumps({"ok": not failed, "host": socket.gethostname(), "failed": failed}), flush=True
+    )
     return 1 if failed else 0
 
 

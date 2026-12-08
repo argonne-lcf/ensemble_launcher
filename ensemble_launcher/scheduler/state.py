@@ -201,7 +201,9 @@ class TaskSchedulerState:
     nodes: Optional[JobResource] = None
     # The scheduler's dispatch container (PendingTaskQueue / PendingTaskHeap): supports
     # ``in``, ``len`` and iteration over handles.
-    pending_tasks: Union[PendingTaskQueue, PendingTaskHeap] = field(default_factory=PendingTaskQueue)
+    pending_tasks: Union[PendingTaskQueue, PendingTaskHeap] = field(
+        default_factory=PendingTaskQueue
+    )
     running_tasks: Dict[int, JobResource] = field(default_factory=dict)  # handle -> resource
     ncompleted: int = 0
     nfailed: int = 0

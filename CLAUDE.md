@@ -15,6 +15,10 @@ python3 -m pip install -e ".[dragonhpc]" # DragonHPC backend
 
 The CLI entry point is `el` (`ensemble_launcher/cli.py`).
 
+Formatting is `ruff format` (line length 100, `pyproject.toml`), run by pre-commit with a few
+whitespace / end-of-file fixes (`.pre-commit-config.yaml`). Run `pre-commit install` once per
+clone; `pre-commit run --all-files` formats everything. There is no lint hook yet.
+
 ## Running Tests
 
 Tests live in `ensemble_launcher/tests/`. They must be run from that directory because several tests import from `utils.py` via a relative import:

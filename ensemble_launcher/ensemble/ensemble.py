@@ -38,46 +38,55 @@ class TaskStatus(enum.Enum):
 UID_BYTES = 16
 STR_BYTES = 32
 
+
 def _truncate(v: str, info: ValidationInfo) -> str:
     if len(v) > STR_BYTES:
         warnings.warn(f"{info.field_name} is longer than {STR_BYTES} characters; truncated")
         return v[:STR_BYTES]
     return v
 
-STR_FMT = Annotated[str, StringConstraints(min_length=1, ascii_only=True), AfterValidator(_truncate)]
 
-_DEEP_FIELDS = ("executable", 
-                "args", 
-                "kwargs", 
-                "env", 
-                "exception", 
-                "cpu_affinity", 
-                "gpu_affinity", 
-                "run_dir",  
-                "stdout_file", 
-                "stderr_file",
-                "status",
-                "result",
-                "exception",
-                "start_time",
-                "end_time",
-                "driver_only")
+STR_FMT = Annotated[
+    str, StringConstraints(min_length=1, ascii_only=True), AfterValidator(_truncate)
+]
 
-_DEEP_FIELDS_NO_EXEC = ("args", 
-                        "kwargs", 
-                        "env", 
-                        "exception", 
-                        "cpu_affinity", 
-                        "gpu_affinity", 
-                        "run_dir",  
-                        "stdout_file", 
-                        "stderr_file",
-                        "status",
-                        "result",
-                        "exception",
-                        "start_time",
-                        "end_time",
-                        "driver_only")
+_DEEP_FIELDS = (
+    "executable",
+    "args",
+    "kwargs",
+    "env",
+    "exception",
+    "cpu_affinity",
+    "gpu_affinity",
+    "run_dir",
+    "stdout_file",
+    "stderr_file",
+    "status",
+    "result",
+    "exception",
+    "start_time",
+    "end_time",
+    "driver_only",
+)
+
+_DEEP_FIELDS_NO_EXEC = (
+    "args",
+    "kwargs",
+    "env",
+    "exception",
+    "cpu_affinity",
+    "gpu_affinity",
+    "run_dir",
+    "stdout_file",
+    "stderr_file",
+    "status",
+    "result",
+    "exception",
+    "start_time",
+    "end_time",
+    "driver_only",
+)
+
 
 class Task(BaseModel):
     task_id: STR_FMT
@@ -135,8 +144,7 @@ def resource_requirements(
 
     req = JobResource(
         resources=[
-            NodeResourceCount(ncpus=ppn, ngpus=ngpus_per_process * ppn)
-            for i in range(nnodes)
+            NodeResourceCount(ncpus=ppn, ngpus=ngpus_per_process * ppn) for i in range(nnodes)
         ]
     )
     cpu_affinity = cpu_affinity or []
@@ -170,10 +178,7 @@ def resource_requirements(
         elif ncpus >= 1 and ngpus == 0:
             if len(cpu_affinity) == ppn:
                 req = JobResource(
-                    resources=[
-                        NodeResourceList(cpus=tuple(cpu_affinity))
-                        for node in range(nnodes)
-                    ]
+                    resources=[NodeResourceList(cpus=tuple(cpu_affinity)) for node in range(nnodes)]
                 )
             else:
                 # This is a multi threading case where we might need more physical core per process
@@ -195,14 +200,14 @@ META_FIELDS: Tuple[str, ...] = tuple(
 )
 
 _META_DTYPE = {
-    "nnodes": "<i4",                          # 4 bytes, little-endian int32
-    "ppn": "<i4",                             # 4 bytes
-    "ngpus_per_process": "<f8",               # 8 bytes, float64 (int or float today)
-    "estimated_runtime": "<f8",               # 8 bytes
-    "serialize_executable_by_value": "?",     # 1 byte, bool
-    "task_id": f"S{STR_BYTES}",           # 32 bytes, null-padded ASCII
-    "executor_name": f"S{STR_BYTES}",        # 32 bytes, empty means None
-    "tag": f"S{STR_BYTES}",                  # 32 bytes, empty means None
+    "nnodes": "<i4",  # 4 bytes, little-endian int32
+    "ppn": "<i4",  # 4 bytes
+    "ngpus_per_process": "<f8",  # 8 bytes, float64 (int or float today)
+    "estimated_runtime": "<f8",  # 8 bytes
+    "serialize_executable_by_value": "?",  # 1 byte, bool
+    "task_id": f"S{STR_BYTES}",  # 32 bytes, null-padded ASCII
+    "executor_name": f"S{STR_BYTES}",  # 32 bytes, empty means None
+    "tag": f"S{STR_BYTES}",  # 32 bytes, empty means None
 }
 assert set(_META_DTYPE.keys()) == set(META_FIELDS), "All meta fields need a dtype"
 
@@ -286,9 +291,7 @@ class TaskMeta:
         self._values = values  # in META_FIELDS order; each field is a property below
 
     def get_resource_requirements(self) -> "JobResource":
-        return resource_requirements(
-            self.nnodes, self.ppn, self.ngpus_per_process
-        )
+        return resource_requirements(self.nnodes, self.ppn, self.ngpus_per_process)
 
     def __repr__(self) -> str:
         return f"TaskMeta(uid={self.uid.hex()}, task_id={self.task_id!r}, nnodes={self.nnodes}, ppn={self.ppn})"
@@ -330,6 +333,7 @@ class _AsyncWrapper:
         if self._loop is not None:
             return self._loop.run_until_complete(self._fn(*args, **kwargs))
         from ensemble_launcher.loop import run
+
         return run(self._fn(*args, **kwargs))
 
 
@@ -358,9 +362,7 @@ class AsyncTask(Task):
     loop: Optional[Any] = None
 
     def model_post_init(self, _: Any) -> None:
-        object.__setattr__(
-            self, "executable", _AsyncWrapper(self.executable, self.loop)
-        )
+        object.__setattr__(self, "executable", _AsyncWrapper(self.executable, self.loop))
 
 
 class TaskFactory:
@@ -369,9 +371,7 @@ class TaskFactory:
     @staticmethod
     def get_tasks(ensemble_name: str, ensemble_info: dict) -> Dict[str, Task]:
         """Return dictionary of Task objects"""
-        tasks, list_options = TaskFactory._generate_ensemble(
-            ensemble_name, ensemble_info
-        )
+        tasks, list_options = TaskFactory._generate_ensemble(ensemble_name, ensemble_info)
         task_objects = {}
         for task_id, task_dict in tasks.items():
             # Replace placeholders in cmd_template with actual task values

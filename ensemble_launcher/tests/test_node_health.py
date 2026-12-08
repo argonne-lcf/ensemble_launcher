@@ -51,7 +51,9 @@ def _scheduler(nchildren=2, names=NODES, **cfg):
 async def test_excluded_node_is_never_placed_and_never_comes_back():
     _, sched = _scheduler()
     cluster = sched.cluster
-    ok, held = cluster.allocate(JobResource(resources=[NodeResourceList(cpus=(0, 1))], nodes=["n1"]))
+    ok, held = cluster.allocate(
+        JobResource(resources=[NodeResourceList(cpus=(0, 1))], nodes=["n1"])
+    )
     assert ok
     assert sched.exclude_nodes(["n1", "n1", "nope"]) == ["n1"]
     assert sched.excluded_nodes == {"n1"}
@@ -151,7 +153,7 @@ def fake_ssh(tmp_path):
         'case "$1" in\n'
         "  slow) sleep 30 ;;\n"
         "  dead) echo 'ssh: connect to host dead: No route to host' >&2; exit 255 ;;\n"
-        'esac\n'
+        "esac\n"
         'exec sh -c "$2"\n'
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)

@@ -9,9 +9,7 @@ from ensemble_launcher.orchestrator import ClusterClient
 def start_el():
     ckpt_dir = os.path.join("/tmp", f"ckpt_{str(uuid.uuid4())[:6]}")
     os.makedirs(ckpt_dir, exist_ok=True)
-    system_config = SystemConfig(
-        name="local", ncpus=12, cpus=list(range(12)), ngpus=1, gpus=[0]
-    )
+    system_config = SystemConfig(name="local", ncpus=12, cpus=list(range(12)), ngpus=1, gpus=[0])
     launcher_config = LauncherConfig(
         worker_logs=True,
         policy_config=PolicyConfig(nlevels=0),

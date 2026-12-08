@@ -99,9 +99,7 @@ class HeartBeatProcess:
     async def _run(self):
         self._stop = asyncio.Event()
 
-        self.logger.info(
-            f"{self._node_id}: HB opening {len(self._hb_server_conns)} server conn(s)"
-        )
+        self.logger.info(f"{self._node_id}: HB opening {len(self._hb_server_conns)} server conn(s)")
         for conn in self._hb_server_conns:
             if not conn.is_open:
                 await conn.open()
@@ -158,14 +156,10 @@ class HeartBeatProcess:
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
-                    self.logger.warning(
-                        f"{self._node_id}: HB send to parent error: {e}"
-                    )
+                    self.logger.warning(f"{self._node_id}: HB send to parent error: {e}")
 
                 try:
-                    raw = await asyncio.wait_for(
-                        conn.recv(), timeout=self._heartbeat_interval
-                    )
+                    raw = await asyncio.wait_for(conn.recv(), timeout=self._heartbeat_interval)
                     if raw is not None and len(raw) >= 2 and raw[1] == _HB_PING:
                         if not self._parent_ready_sent:
                             self._notify_queue.put(("ready_parent",))
@@ -176,9 +170,7 @@ class HeartBeatProcess:
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
-                    self.logger.warning(
-                        f"{self._node_id}: HB recv from parent error: {e}"
-                    )
+                    self.logger.warning(f"{self._node_id}: HB recv from parent error: {e}")
 
                 elapsed = time.time() - self._last_parent_hb_time
                 if elapsed > self._heartbeat_dead_threshold:
@@ -296,9 +288,7 @@ class HeartBeatProcess:
         try:
             while not self._stop.is_set():
                 try:
-                    msg = await loop.run_in_executor(
-                        None, self._control_queue.get, True, 0.1
-                    )
+                    msg = await loop.run_in_executor(None, self._control_queue.get, True, 0.1)
                 except queue.Empty:
                     continue
                 except asyncio.CancelledError:
@@ -342,8 +332,6 @@ class HeartBeatProcess:
                     self._hb_server_conns.append(conn)
                     task = asyncio.create_task(self._hb_recv_loop(conn))
                     self._tasks.append(task)
-                    self.logger.info(
-                        f"{self._node_id}: HB added server conn {conn.address}"
-                    )
+                    self.logger.info(f"{self._node_id}: HB added server conn {conn.address}")
         except asyncio.CancelledError:
             pass

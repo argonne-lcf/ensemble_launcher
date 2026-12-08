@@ -28,9 +28,12 @@ from . import node_check
 
 DEFAULT_CMD = [
     "ssh",
-    "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout={timeout}",
-    "-o", "StrictHostKeyChecking=no",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout={timeout}",
+    "-o",
+    "StrictHostKeyChecking=no",
     "{host}",
     "{command}",
 ]

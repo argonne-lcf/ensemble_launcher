@@ -73,9 +73,7 @@ class PolicyEndpoint:
         self._send_timeout = send_timeout
         self._send_retries = send_retries
 
-        self._policies: Dict[
-            str, Tuple["PolicyStateMixin", Optional[Callable[[], int]]]
-        ] = {}
+        self._policies: Dict[str, Tuple["PolicyStateMixin", Optional[Callable[[], int]]]] = {}
         self._version: int = 0
         self._serve_task: Optional[asyncio.Task] = None
         self._stop = asyncio.Event()
@@ -148,9 +146,7 @@ class PolicyEndpoint:
         self._conn.set_unknown_sender_validator(self._validate_sender)
         await self._conn.open()
 
-        self._checkpointer.write_policy_endpoint(
-            self._conn.get_state().serialize(), self._secret
-        )
+        self._checkpointer.write_policy_endpoint(self._conn.get_state().serialize(), self._secret)
         self._stop.clear()
         self._serve_task = asyncio.create_task(self._serve())
         self._started = True
@@ -176,10 +172,7 @@ class PolicyEndpoint:
         self.logger.info(f"PolicyEndpoint for {self._node_id} stopped")
 
     def _validate_sender(self, sender_id: str, sender_secret: Optional[str]) -> bool:
-        return (
-            sender_id.startswith(POLICY_CLIENT_PREFIX)
-            and sender_secret == self._secret
-        )
+        return sender_id.startswith(POLICY_CLIENT_PREFIX) and sender_secret == self._secret
 
     # ------------------------------------------------------------------
     # Serve loop
@@ -237,9 +230,7 @@ class PolicyEndpoint:
         reply = cloudpickle.dumps((request_id, ok, payload))
         for attempt in range(self._send_retries):
             # send() does not retry internally -- it returns False on ACK timeout.
-            if await self._conn.send(
-                reply, target_id=sender_full_id, timeout=self._send_timeout
-            ):
+            if await self._conn.send(reply, target_id=sender_full_id, timeout=self._send_timeout):
                 return
             self.logger.warning(
                 f"PolicyEndpoint on {self._node_id}: reply to {sender_id} "
@@ -292,9 +283,7 @@ class PolicyEndpoint:
             # wedge the node, since every later add_task scores against it too.
             prev = policy.get_policy_state()
             try:
-                state = policy.set_policy_state(
-                    new_state, merge=params.get("merge", True)
-                )
+                state = policy.set_policy_state(new_state, merge=params.get("merge", True))
                 rescored = (
                     rescore_cb()
                     if params.get("rescore", False) and rescore_cb is not None
@@ -320,9 +309,7 @@ class PolicyEndpoint:
             "rescored": rescored,
         }
 
-    def _resolve(
-        self, kind: str
-    ) -> Tuple[str, "PolicyStateMixin", Optional[Callable[[], int]]]:
+    def _resolve(self, kind: str) -> Tuple[str, "PolicyStateMixin", Optional[Callable[[], int]]]:
         """Pick the target policy. A mismatch is an error, never a silent redirect."""
         if kind == "auto":
             if not self._policies:
@@ -335,8 +322,7 @@ class PolicyEndpoint:
             kind = next(iter(self._policies))
         if kind not in self._policies:
             raise ValueError(
-                f"{self._node_id} hosts no '{kind}' policy "
-                f"(has: {sorted(self._policies)})"
+                f"{self._node_id} hosts no '{kind}' policy (has: {sorted(self._policies)})"
             )
         policy, rescore_cb = self._policies[kind]
         return kind, policy, rescore_cb
@@ -347,10 +333,7 @@ class PolicyEndpoint:
 
     def snapshot(self) -> Dict[str, Dict[str, Any]]:
         """``{kind: state}`` for the checkpointer."""
-        return {
-            kind: policy.get_policy_state()
-            for kind, (policy, _cb) in self._policies.items()
-        }
+        return {kind: policy.get_policy_state() for kind, (policy, _cb) in self._policies.items()}
 
     def restore(self, states: Optional[Dict[str, Dict[str, Any]]]) -> None:
         """Re-apply checkpointed state after a restart.
@@ -372,6 +355,4 @@ class PolicyEndpoint:
                     f"'{kind}' policy state: {e}"
                 )
                 continue
-            self.logger.info(
-                f"PolicyEndpoint on {self._node_id}: restored '{kind}' policy state"
-            )
+            self.logger.info(f"PolicyEndpoint on {self._node_id}: restored '{kind}' policy state")

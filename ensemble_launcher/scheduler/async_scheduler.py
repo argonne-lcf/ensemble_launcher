@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 # self.logger = logging.getself.logger(__name__)
 
+
 def _as_handles(idx) -> np.ndarray:
     return np.asarray(idx, dtype=np.int64).reshape(-1)
 
@@ -360,7 +361,9 @@ class AsyncChildrenScheduler(AsyncScheduler):
         child = self.state.children.get(child_id)
         if child is None or not self.tasks.count(UNASSIGNED):
             return 0
-        placed, _ = self._place(self.tasks.assigned_to(UNASSIGNED), child_ids=[child_id], ntask=ntask)
+        placed, _ = self._place(
+            self.tasks.assigned_to(UNASSIGNED), child_ids=[child_id], ntask=ntask
+        )
         got = placed.get(child_id)
         if got is None or not len(got):
             return 0
@@ -437,9 +440,7 @@ class AsyncChildrenScheduler(AsyncScheduler):
         current = child.state if child is not None else None
         if current not in self._ALLOWED[to]:
             self.logger.error(f"Invalid transition {child_id}: {current} -> {to}")
-            raise RuntimeError(
-                f"Invalid child state transition for {child_id}: {current} -> {to}"
-            )
+            raise RuntimeError(f"Invalid child state transition for {child_id}: {current} -> {to}")
         child.state = to
         if to is ChildState.RUNNING:
             child.done.clear()
@@ -554,8 +555,7 @@ class AsyncChildrenScheduler(AsyncScheduler):
             state.add_child(child)
             self.transition(child.id, ChildState.READY)
         self.logger.info(
-            f"set_state: restored {len(state.children)} children; "
-            f"{len(self.tasks)} tasks to place"
+            f"set_state: restored {len(state.children)} children; {len(self.tasks)} tasks to place"
         )
 
 
@@ -755,10 +755,7 @@ class AsyncTaskScheduler(AsyncScheduler):
 
         min_nnodes, min_ppn, min_ngpus = self._min_req
         return JobResource(
-            resources=[
-                NodeResourceCount(ncpus=min_ppn, ngpus=min_ngpus)
-                for _ in range(min_nnodes)
-            ]
+            resources=[NodeResourceCount(ncpus=min_ppn, ngpus=min_ngpus) for _ in range(min_nnodes)]
         )
 
     def _allocate_pending(self) -> int:
@@ -804,9 +801,7 @@ class AsyncTaskScheduler(AsyncScheduler):
 
                 skipped.append(entry)
                 shape = (task.nnodes, task.ppn, task.ngpus_per_process * task.ppn)
-                skipped_min = (
-                    shape if skipped_min is None else tuple(map(min, skipped_min, shape))
-                )
+                skipped_min = shape if skipped_min is None else tuple(map(min, skipped_min, shape))
                 if self._strict_priority:
                     # Nothing can run until this head task fits, so its own
                     # requirement is the exact wake-up threshold.
@@ -856,9 +851,7 @@ class AsyncTaskScheduler(AsyncScheduler):
                 if self.state.pending_tasks.empty():
                     self.logger.info("No tasks available, waiting for new tasks")
                     stop_task = asyncio.create_task(self._stop_monitoring.wait())
-                    tasks_task = asyncio.create_task(
-                        self.state.pending_tasks.wait_for_tasks()
-                    )
+                    tasks_task = asyncio.create_task(self.state.pending_tasks.wait_for_tasks())
 
                     done, pending_aws = await asyncio.wait(
                         [stop_task, tasks_task], return_when=asyncio.FIRST_COMPLETED
@@ -942,9 +935,7 @@ class AsyncTaskScheduler(AsyncScheduler):
                 )
                 self._event_loop.call_soon_threadsafe(self.state.all_done.set)
             else:
-                self.logger.warning(
-                    "No event loop stored, setting event directly (may not work!)"
-                )
+                self.logger.warning("No event loop stored, setting event directly (may not work!)")
                 self.state.all_done.set()
 
     async def wait_for_completion(self):
@@ -1062,10 +1053,7 @@ class AsyncTaskScheduler(AsyncScheduler):
             self.logger.debug(f"Freed {task_id}")
 
             # Notify the policy about the completed task (only if it has the hook).
-            if (
-                type(self.scheduler_policy).on_task_complete
-                is not Policy.on_task_complete
-            ):
+            if type(self.scheduler_policy).on_task_complete is not Policy.on_task_complete:
                 self.scheduler_policy.on_task_complete(
                     handle=task_id,
                     status=status,

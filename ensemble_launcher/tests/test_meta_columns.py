@@ -85,7 +85,9 @@ def test_store_gathers_handles_in_any_order(tmp_path, spill):
         handles = []
         for seg in range(4):
             tasks = [
-                Task(task_id=f"s{seg}t{i}", nnodes=1 + i % 3, ppn=1 + seg, executable="x", args=(i,))
+                Task(
+                    task_id=f"s{seg}t{i}", nnodes=1 + i % 3, ppn=1 + seg, executable="x", args=(i,)
+                )
                 for i in range(20)
             ]
             handles += store.add(_received(tasks)).tolist()
@@ -144,7 +146,9 @@ def test_simple_split_columns_match_rows(seed):
     policy = SimpleSplitChildrenPolicy(PolicyConfig(nchildren=k))
 
     # One shape: identical assignment.
-    same = [Task(task_id=f"t{i}", nnodes=1, ppn=2, executable="x") for i in range(rng.randint(0, 60))]
+    same = [
+        Task(task_id=f"t{i}", nnodes=1, ppn=2, executable="x") for i in range(rng.randint(0, 60))
+    ]
     rows, cols = _both(policy, same, children, ntask)
     assert cols.tolist() == rows.tolist()
 

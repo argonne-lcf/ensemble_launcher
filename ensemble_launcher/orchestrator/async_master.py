@@ -99,7 +99,6 @@ class AsyncMaster(Node):
 
         self.logger = None
 
-
         # asyncio event
         # _all_children_done_event is owned by the scheduler after _lazy_init;
         # use __fallback_done_event before the scheduler is created.
@@ -216,7 +215,9 @@ class AsyncMaster(Node):
     def _setup_logger(self) -> None:
         """Configure the logger for this master, optionally writing to a per-node log file."""
         self.logger = setup_logger(
-            __name__, self.node_id, level=self._config.log_level,
+            __name__,
+            self.node_id,
+            level=self._config.log_level,
             log_to_file=self._config.master_logs,
         )
 
@@ -250,9 +251,7 @@ class AsyncMaster(Node):
             placement=self._placement,
         )
 
-    def _get_child_class(
-        self, child_assignment: Optional[Child] = None
-    ) -> type:
+    def _get_child_class(self, child_assignment: Optional[Child] = None) -> type:
         """Return the Node class to use for children at the next level."""
         if child_assignment is not None and child_assignment.child_class is not None:
             child_class = child_assignment.child_class
@@ -326,9 +325,7 @@ class AsyncMaster(Node):
         nodes: restrict the layout to these nodes (e.g. recovered nodes on retry).
         """
         existing_ids = set(self._scheduler.state.children) if partial else set()
-        self._scheduler.create_children(
-            self.level, self.node_id, reset=not partial, nodes=nodes
-        )
+        self._scheduler.create_children(self.level, self.node_id, reset=not partial, nodes=nodes)
         if not partial and not self._config.overload_orchestrator_core:
             self._apply_resource_headroom()
         target_ids = set(self._scheduler.state.children) - existing_ids
@@ -355,9 +352,7 @@ class AsyncMaster(Node):
         self._reporting_task = asyncio.create_task(self._report_status())
 
         if self._checkpointer is not None:
-            self._checkpoint_task = asyncio.create_task(
-                self._periodic_checkpoint_loop()
-            )
+            self._checkpoint_task = asyncio.create_task(self._periodic_checkpoint_loop())
 
         self._unplaced_task = asyncio.create_task(self._unplaced_monitor())
         if self.parent:
@@ -384,9 +379,7 @@ class AsyncMaster(Node):
         tick = time.perf_counter()
         self._setup_logger()
         tock = time.perf_counter()
-        self.logger.info(
-            f"{self.node_id}: Logger setup time: {tock - tick:.4f} seconds"
-        )
+        self.logger.info(f"{self.node_id}: Logger setup time: {tock - tick:.4f} seconds")
 
         try:
             self.logger.info(
@@ -423,9 +416,7 @@ class AsyncMaster(Node):
         # Validate that nodes are initialized
         if not self.nodes:
             self.logger.error(f"{self.node_id}: Nodes not initialized!")
-            raise RuntimeError(
-                f"{self.node_id}: Nodes must be initialized before execution"
-            )
+            raise RuntimeError(f"{self.node_id}: Nodes must be initialized before execution")
 
         # The root's initial tasks are just its first update. A sub-master is built without
         # tasks; its parent pushes them -- unless its children policy needs tasks to lay out
@@ -837,9 +828,7 @@ class AsyncMaster(Node):
         metadata file that each write reads before rewriting.
         """
         if self._checkpoint_write is not None and not self._checkpoint_write.done():
-            self.logger.debug(
-                f"{self.node_id}: Checkpoint still writing, skipping this interval"
-            )
+            self.logger.debug(f"{self.node_id}: Checkpoint still writing, skipping this interval")
             return
         self._checkpoint_write = asyncio.create_task(self._write_checkpoint())
         self._checkpoint_write.add_done_callback(self._checkpoint_write_done)
@@ -894,7 +883,9 @@ class AsyncMaster(Node):
             merge=True,
             window=self._config.max_inflight_flushes,
             retry_delay=self._config.send_timeout,
-            on_delivered=self._results_streamed if dest.startswith("client-") else self._results_sent_up,
+            on_delivered=self._results_streamed
+            if dest.startswith("client-")
+            else self._results_sent_up,
             logger=self.logger,
         )
         sender.start()
@@ -925,9 +916,7 @@ class AsyncMaster(Node):
         (The root has no parent sender: its parent outbox is the run's results.)
         """
         timeout = max(1, self._config.send_retries) * self._config.send_timeout
-        dests = [
-            d for d in self._result_senders if d != "parent" or self._parent_alive()
-        ]
+        dests = [d for d in self._result_senders if d != "parent" or self._parent_alive()]
 
         async def _one(dest: str) -> None:
             if not await self._result_senders[dest].flush(timeout):
@@ -970,9 +959,7 @@ class AsyncMaster(Node):
         self.logger.info(f"Sent TaskUpdate of size {out.msg.ntasks} to {child_id}")
         self._scheduler.delivered(out.data)
 
-    def _task_send_failed(
-        self, child_id: str, out: Outgoing, exc: Optional[BaseException]
-    ) -> bool:
+    def _task_send_failed(self, child_id: str, out: Outgoing, exc: Optional[BaseException]) -> bool:
         """A TaskUpdate send to ``child_id`` failed: resend it (True) or drop it (False), by
         the child's state. Runs in the send's done-callback, so the check is atomic with
         respect to the loop."""
@@ -1077,22 +1064,24 @@ class AsyncMaster(Node):
                         # as a node's final flush.
                         self._results_owed[child_id] += msg.nresults
                         owed = self._results_owed[child_id]
-                        self.logger.info(f"{self.node_id}: {child_id} is done ({owed} results owed)")
+                        self.logger.info(
+                            f"{self.node_id}: {child_id} is done ({owed} results owed)"
+                        )
                         if owed == 0 and not child.terminal:
                             self._scheduler.transition(child_id, ChildState.SUCCESS)
                         elif owed:
                             asyncio.get_running_loop().call_later(
                                 max(1, self._config.send_retries) * self._config.send_timeout,
-                                lambda: child.terminal
-                                or self._scheduler.transition(child_id, ChildState.SUCCESS),
+                                lambda: (
+                                    child.terminal
+                                    or self._scheduler.transition(child_id, ChildState.SUCCESS)
+                                ),
                             )
                     case TaskRequest.MSG_TYPE_ID:
                         # Only the latest of the requests already queued counts: get() on a
                         # non-empty queue doesn't yield, so they are all read before this runs.
                         if child_id not in self._pending_requests:
-                            asyncio.get_running_loop().call_soon(
-                                self._serve_task_request, child_id
-                            )
+                            asyncio.get_running_loop().call_soon(self._serve_task_request, child_id)
                         self._pending_requests[child_id] = msg.ntasks
                     case _:
                         self.logger.warning(
@@ -1245,16 +1234,20 @@ class AsyncMaster(Node):
         own = self._own_head_node()
         to_check = [h for h in heads if h not in known and h != own]
         cfg = self._config
-        found = await probe_nodes(
-            to_check,
-            address=self._comm.hb_address,
-            timeout=cfg.node_check_timeout,
-            cmd_template=cfg.node_check_cmd,
-            max_concurrent=cfg.node_check_max_concurrent,
-            slow_import=cfg.node_check_slow_import,
-            min_mem_frac=cfg.node_check_min_mem_frac,
-            logger=self.logger.getChild("health"),
-        ) if to_check else {}
+        found = (
+            await probe_nodes(
+                to_check,
+                address=self._comm.hb_address,
+                timeout=cfg.node_check_timeout,
+                cmd_template=cfg.node_check_cmd,
+                max_concurrent=cfg.node_check_max_concurrent,
+                slow_import=cfg.node_check_slow_import,
+                min_mem_frac=cfg.node_check_min_mem_frac,
+                logger=self.logger.getChild("health"),
+            )
+            if to_check
+            else {}
+        )
         if found:
             self._scheduler.exclude_nodes(found)
         return (heads & known) | set(found)
@@ -1405,12 +1398,8 @@ class AsyncMaster(Node):
         stop_tasks: Dict[str, asyncio.Task] = {}
 
         if self._comm.parent_dead_event is not None:
-            stop_tasks["parent_dead"] = asyncio.create_task(
-                self._comm.parent_dead_event.wait()
-            )
-        stop_tasks["stop_signal"] = asyncio.create_task(
-            self._stop_signal_received.wait()
-        )
+            stop_tasks["parent_dead"] = asyncio.create_task(self._comm.parent_dead_event.wait())
+        stop_tasks["stop_signal"] = asyncio.create_task(self._stop_signal_received.wait())
         if self.parent is not None:
             stop_tasks["parent_stop"] = asyncio.create_task(self._parent_stop.wait())
 
@@ -1466,6 +1455,7 @@ class AsyncMaster(Node):
     def create_an_event_loop(self) -> None:
         """Entry point for a new child process: run the async event loop."""
         from ensemble_launcher.loop import run
+
         run(self.run())
 
     # -------------------------------------------------------------------------
@@ -1479,9 +1469,7 @@ class AsyncMaster(Node):
             "node_id": self.node_id,
             "config": self._config.model_dump_json(),
             "parent": self.parent.serialize() if self.parent else None,
-            "children": {
-                child_id: child.serialize() for child_id, child in self.children.items()
-            },
+            "children": {child_id: child.serialize() for child_id, child in self.children.items()},
             "parent_data_conn": self.parent_data_conn.get_state().serialize()
             if self.parent_data_conn is not None
             else None,
@@ -1491,9 +1479,7 @@ class AsyncMaster(Node):
         }
 
         if include_tasks:
-            raise NotImplementedError(
-                "Including tasks in serialization is not implemented yet."
-            )
+            raise NotImplementedError("Including tasks in serialization is not implemented yet.")
 
         obj_dict["secret_id"] = self._secret_id
         return obj_dict
@@ -1515,9 +1501,7 @@ class AsyncMaster(Node):
         parent_data_conn = None
         parent_hb_conn = None
         if parent_data_conn_data is not None:
-            tt = transport_registry.get(
-                json.loads(parent_data_conn_data)["transport_type"]
-            )
+            tt = transport_registry.get(json.loads(parent_data_conn_data)["transport_type"])
 
             parent_data_conn_state = tt["client_connection_state"].deserialize(
                 parent_data_conn_data
@@ -1525,12 +1509,8 @@ class AsyncMaster(Node):
             parent_data_conn = tt["client_connection"].set_state(parent_data_conn_state)
         ##
         if parent_hb_conn_data is not None:
-            tt = transport_registry.get(
-                json.loads(parent_hb_conn_data)["transport_type"]
-            )
-            parent_hb_conn_state = tt["client_connection_state"].deserialize(
-                parent_hb_conn_data
-            )
+            tt = transport_registry.get(json.loads(parent_hb_conn_data)["transport_type"])
+            parent_hb_conn_state = tt["client_connection_state"].deserialize(parent_hb_conn_data)
             parent_hb_conn = tt["client_connection"].set_state(parent_hb_conn_state)
 
         master = cls(

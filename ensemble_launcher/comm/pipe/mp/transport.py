@@ -74,12 +74,8 @@ class AsyncMPTransport(AsyncTransport):
     def get_state(self) -> Optional[AsyncMPTransportState]:
         return AsyncMPTransportState(
             transport_type="mp",
-            server_connections={
-                k: v.get_state() for k, v in self._server_connections.items()
-            },
-            client_connections={
-                k: v.get_state() for k, v in self._client_connections.items()
-            },
+            server_connections={k: v.get_state() for k, v in self._server_connections.items()},
+            client_connections={k: v.get_state() for k, v in self._client_connections.items()},
             pairs=self._pairs.copy(),
         )
 
@@ -93,7 +89,5 @@ class AsyncMPTransport(AsyncTransport):
             #
             client_id = client_key.split(":")[0]
             client_secret = client_key.split(":")[1]
-            transport.create_child_pipe(
-                server_id, server_secret, client_id, client_secret
-            )
+            transport.create_child_pipe(server_id, server_secret, client_id, client_secret)
         return transport

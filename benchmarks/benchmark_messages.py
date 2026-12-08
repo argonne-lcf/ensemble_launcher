@@ -151,7 +151,9 @@ async def main(args):
                          children_secret_ids={"child": "child_secret"}),
         req_res=args.req_res, io_process=args.io_process,
     )  # fmt: skip
-    data_conn, hb_conn = await comm.create_child_pipe(child_id="child", child_secret_id="child_secret")
+    data_conn, hb_conn = await comm.create_child_pipe(
+        child_id="child", child_secret_id="child_secret"
+    )
     await comm.start_monitors()
     proc = mp.get_context("spawn").Process(target=child_main, args=(args, data_conn, hb_conn))
     proc.start()
@@ -159,7 +161,9 @@ async def main(args):
         if not await comm.sync_heartbeat_with_child(child_id="child", timeout=60.0):
             raise RuntimeError("child never came up")
         print(f"req_res={args.req_res} io_process={args.io_process} n={args.n}")
-        print(f"  {'pair':<14} {'down':<12} {'up':<12} {'bytes':>9} {'median':>9} {'p90':>9} {'mean':>9}")
+        print(
+            f"  {'pair':<14} {'down':<12} {'up':<12} {'bytes':>9} {'median':>9} {'p90':>9} {'mean':>9}"
+        )
         for name, (down, up) in _pairs().items():
             rtts = []
             for i in range(WARMUP + args.n):
@@ -176,8 +180,10 @@ async def main(args):
             )
 
         print(f"  one-way bursts, window {WINDOW}")
-        print(f"  {'rows/msg':>9} {'msgs':>6} {'bytes/msg':>10} "
-              f"{'tasks msgs/s':>13} {'tasks/s':>12} {'results msgs/s':>15} {'results/s':>12}")
+        print(
+            f"  {'rows/msg':>9} {'msgs':>6} {'bytes/msg':>10} "
+            f"{'tasks msgs/s':>13} {'tasks/s':>12} {'results msgs/s':>15} {'results/s':>12}"
+        )
         to_child = lambda msg: comm.send_message_to_child("child", msg)  # noqa: E731
         for rows in args.rows:
             nmsgs, tasks, results = _nmsgs(args, rows), _tasks(rows), _results(rows)
@@ -210,8 +216,14 @@ if __name__ == "__main__":
     p.add_argument("--req-res", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--io-process", action="store_true", help="comm_io_process (req_res only)")
     p.add_argument("--n", type=int, default=2000, help="round trips per pair (after a warmup)")
-    p.add_argument("--rows", type=int, nargs="+", default=[1, 10, 100, 1000, 10000],
-                   help="tasks / result rows per message in the bursts")
-    p.add_argument("--burst", type=int, default=200_000,
-                   help="rows per burst (20 to 2000 messages)")
+    p.add_argument(
+        "--rows",
+        type=int,
+        nargs="+",
+        default=[1, 10, 100, 1000, 10000],
+        help="tasks / result rows per message in the bursts",
+    )
+    p.add_argument(
+        "--burst", type=int, default=200_000, help="rows per burst (20 to 2000 messages)"
+    )
     asyncio.run(main(p.parse_args()))

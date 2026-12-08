@@ -100,7 +100,9 @@ def profile(
     native: bool = typer.Option(False, help="Include C frames"),
     gil: bool = typer.Option(False, help="Keep only samples of threads holding the GIL"),
     idle: bool = typer.Option(True, help="Keep samples of idle threads"),
-    duration: Optional[int] = typer.Option(None, help="Seconds to record; default until nodes exit"),
+    duration: Optional[int] = typer.Option(
+        None, help="Seconds to record; default until nodes exit"
+    ),
     wait_timeout: float = typer.Option(120.0, help="Seconds to wait for the nodes to checkpoint"),
     pyspy: Optional[str] = typer.Option(None, help="py-spy executable (default: from PATH)"),
 ):

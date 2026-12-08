@@ -106,7 +106,7 @@ async def test_up_after_heartbeat_and_node_update_then_dead_with_the_error():
     proc.future = asyncio.get_running_loop().create_future()
     proc.task = asyncio.create_task(cm._up("c"))
     assert await _event(cm) == ChildEvent("c", True)
-    (cid, msg), = comm.sent
+    ((cid, msg),) = comm.sent
     assert cid == "c" and isinstance(msg, NodeUpdate) and msg.nodes is obj.init_nodes
     proc.future.set_exception(RuntimeError("boom"))
     comm.dead["c"].set()

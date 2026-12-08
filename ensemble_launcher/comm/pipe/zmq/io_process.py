@@ -32,9 +32,7 @@ class ZMQRouterIOProcess(IOProcess):
 
         self._context = Context()
         self._socket = self._context.socket(zmq.ROUTER, socket_class=Socket)
-        self._socket.setsockopt(
-            zmq.IDENTITY, f"{self._identity}:{self._secret_id}".encode()
-        )
+        self._socket.setsockopt(zmq.IDENTITY, f"{self._identity}:{self._secret_id}".encode())
 
         if self._lightweight:
             self._context.set(zmq.IO_THREADS, 1)
@@ -61,9 +59,7 @@ class ZMQRouterIOProcess(IOProcess):
                 max_attempts = 10
                 for attempt in range(max_attempts):
                     try:
-                        port = int(self._address.split(":")[-1]) + random.randint(
-                            1, 1000
-                        )
+                        port = int(self._address.split(":")[-1]) + random.randint(1, 1000)
                         self._address = f"{self._address.rsplit(':', 1)[0]}:{port}"
                         self._socket.bind(f"tcp://{self._address}")
                         break
@@ -194,9 +190,7 @@ class ZMQDealerIOProcess(IOProcess):
 
         self._context = Context()
         self._socket = self._context.socket(zmq.DEALER, socket_class=Socket)
-        self._socket.setsockopt(
-            zmq.IDENTITY, f"{self._identity}:{self._secret_id}".encode()
-        )
+        self._socket.setsockopt(zmq.IDENTITY, f"{self._identity}:{self._secret_id}".encode())
 
         if self._lightweight:
             self._context.set(zmq.IO_THREADS, 1)
@@ -261,7 +255,6 @@ class ZMQDealerIOProcess(IOProcess):
         ZMQ strips the routing id; the first frame is the sender's identity.
         """
         return await self._socket.recv_multipart()
-
 
 
 __all__ = ["ZMQRouterIOProcess", "ZMQDealerIOProcess"]

@@ -56,9 +56,7 @@ def _alive(pids):
 
 def _wait_for_nodes(ckpt_dir, timeout=120.0):
     deadline = time.time() + timeout
-    paths = [
-        os.path.join(ckpt_dir, *n.split("."), f"{n}_meta.json") for n in NODES
-    ]
+    paths = [os.path.join(ckpt_dir, *n.split("."), f"{n}_meta.json") for n in NODES]
     while time.time() < deadline:
         if all(os.path.exists(p) for p in paths):
             return
@@ -100,8 +98,9 @@ def test_cluster_stop_cleans_up_every_process(child_executor):
         with ClusterClient(checkpoint_dir=ckpt_dir, node_id="global") as client:
             futures = [
                 client.submit(
-                    Task(task_id=f"t{i}", nnodes=1, ppn=1, executable=echo_sleep,
-                         args=(f"t{i}", 0.1))
+                    Task(
+                        task_id=f"t{i}", nnodes=1, ppn=1, executable=echo_sleep, args=(f"t{i}", 0.1)
+                    )
                 )
                 for i in range(16)
             ]
@@ -123,7 +122,8 @@ def test_cluster_stop_cleans_up_every_process(child_executor):
         if left:
             ps = subprocess.run(
                 ["ps", "-o", "pid,ppid,stat,command", "-p", ",".join(map(str, left))],
-                capture_output=True, text=True,
+                capture_output=True,
+                text=True,
             ).stdout
             pytest.fail(f"{len(left)} process(es) left after stop:\n{ps}")
         assert set(glob.glob(".mpi_tmp_*")) - tmp_before == set(), "scratch dirs left"

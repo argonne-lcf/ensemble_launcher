@@ -23,7 +23,6 @@ class AddPrivateActor(PrivateActor):
         return a + b
 
 
-
 # ---------------------------------------------------------------------------
 # Unit tests (no cluster needed)
 # ---------------------------------------------------------------------------
@@ -155,9 +154,7 @@ async def test_actor_pool_invoke():
 
     transport = transport_registry.get("zmq")["transport"]()
     pool_secret = "pool_secret"
-    server, client = transport.create_child_pipe(
-        "pool_parent", pool_secret, "pool", pool_secret
-    )
+    server, client = transport.create_child_pipe("pool_parent", pool_secret, "pool", pool_secret)
 
     pool = ActorPool(
         name="pool",
@@ -174,20 +171,14 @@ async def test_actor_pool_invoke():
     cluster_client.start()
     cluster_client.submit(pool_task)
 
-    handle = ActorPool.create_handle(
-        server, default_target_id=f"pool:{pool_secret}"
-    )
+    handle = ActorPool.create_handle(server, default_target_id=f"pool:{pool_secret}")
     await handle.open()
     await handle.wait_for_ready(expected=1)
 
-    result = await asyncio.wait_for(
-        handle.invoke_children(0, "add", (3, 4)), timeout=30.0
-    )
+    result = await asyncio.wait_for(handle.invoke_children(0, "add", (3, 4)), timeout=30.0)
     assert result == 7
 
-    result = await asyncio.wait_for(
-        handle.invoke_children(1, "add", (10, 20)), timeout=30.0
-    )
+    result = await asyncio.wait_for(handle.invoke_children(1, "add", (10, 20)), timeout=30.0)
     assert result == 30
 
     await asyncio.wait_for(handle.stop(), timeout=30.0)
@@ -223,9 +214,7 @@ async def test_actor_pool_invoke_all():
     cluster_client.start()
     cluster_client.submit(pool_task)
 
-    handle = ActorPool.create_handle(
-        server, default_target_id=f"pool_bc:{pool_secret}"
-    )
+    handle = ActorPool.create_handle(server, default_target_id=f"pool_bc:{pool_secret}")
     await handle.open()
     await handle.wait_for_ready(expected=1)
 
@@ -334,9 +323,7 @@ async def test_actor_pool_get_n_actors_and_ids():
     cluster_client.start()
     cluster_client.submit(pool_task)
 
-    handle = ActorPool.create_handle(
-        server, default_target_id=f"pool_info:{pool_secret}"
-    )
+    handle = ActorPool.create_handle(server, default_target_id=f"pool_info:{pool_secret}")
     await handle.open()
     await handle.wait_for_ready(expected=1)
 
@@ -351,5 +338,3 @@ async def test_actor_pool_get_n_actors_and_ids():
     cluster_client.teardown()
     process.terminate()
     process.join(timeout=10.0)
-
-

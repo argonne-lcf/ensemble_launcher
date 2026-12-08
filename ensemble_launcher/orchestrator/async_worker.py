@@ -99,7 +99,6 @@ class AsyncWorker(Node):
 
         self.logger = None
 
-
         self._stop_submission = asyncio.Event()
         self._stop_reporting = asyncio.Event()
 
@@ -198,7 +197,9 @@ class AsyncWorker(Node):
     def _setup_logger(self) -> None:
         """Configure the logger, optionally writing to a per-worker log file."""
         self.logger = setup_logger(
-            __name__, self.node_id, level=self._config.log_level,
+            __name__,
+            self.node_id,
+            level=self._config.log_level,
             log_to_file=self._config.worker_logs,
         )
 
@@ -233,13 +234,9 @@ class AsyncWorker(Node):
             self._task_update_task = asyncio.create_task(self._parent_message_monitor())
 
         if self._config.cluster:
-            self._client_handler_task = asyncio.create_task(
-                self._client_request_handler()
-            )
+            self._client_handler_task = asyncio.create_task(self._client_request_handler())
         if self._checkpointer is not None:
-            self._checkpoint_task = asyncio.create_task(
-                self._periodic_checkpoint_loop()
-            )
+            self._checkpoint_task = asyncio.create_task(self._periodic_checkpoint_loop())
 
     async def _lazy_init(self) -> None:
         """Set up all resources needed before task execution begins.
@@ -254,9 +251,7 @@ class AsyncWorker(Node):
         tick = time.perf_counter()
         self._setup_logger()
         tock = time.perf_counter()
-        self.logger.info(
-            f"{self.node_id}: Logger setup time: {tock - tick:.4f} seconds"
-        )
+        self.logger.info(f"{self.node_id}: Logger setup time: {tock - tick:.4f} seconds")
 
         try:
             self.logger.info(f"My cpu affinity: {os.sched_getaffinity(0)}")
@@ -272,9 +267,7 @@ class AsyncWorker(Node):
 
         # We need to create pipe so that a server connection is create and
         #  client could connect to the child too
-        await self._comm.create_child_pipe(
-            child_id="child0", child_secret_id=secrets.token_hex(16)
-        )
+        await self._comm.create_child_pipe(child_id="child0", child_secret_id=secrets.token_hex(16))
 
         # # Restore saved comm state before binding so parent can reconnect.
         # await self._restore_comm_state()
@@ -305,9 +298,7 @@ class AsyncWorker(Node):
                     ncpus=original_head_node.ncpus - 1, ngpus=original_head_node.ngpus
                 )
             else:
-                trimmed_head_node = original_head_node.with_cpus(
-                    original_head_node.cpus[1:]
-                )
+                trimmed_head_node = original_head_node.with_cpus(original_head_node.cpus[1:])
 
             self._init_nodes.resources[0] = trimmed_head_node
 
@@ -323,9 +314,7 @@ class AsyncWorker(Node):
         # Validate that nodes are initialized
         if not self.nodes:
             self.logger.error(f"{self.node_id}: Nodes not initialized!")
-            raise RuntimeError(
-                f"{self.node_id}: Nodes must be initialized before execution"
-            )
+            raise RuntimeError(f"{self.node_id}: Nodes must be initialized before execution")
 
         await self._create_policy_endpoint()
 
@@ -415,8 +404,7 @@ class AsyncWorker(Node):
         """
         kwargs: Dict[str, Any] = {}
         np = sum(
-            [original_head_node.cpu_count]
-            + [node.cpu_count for node in self.nodes.resources[1:]]
+            [original_head_node.cpu_count] + [node.cpu_count for node in self.nodes.resources[1:]]
         )
         kwargs["mpi_info"] = {"np": np}
         all_nodes_identical = (
@@ -440,9 +428,7 @@ class AsyncWorker(Node):
 
         kwargs["cpu_to_pid"] = {}
         pid = 0
-        for host, res in zip(
-            self.nodes.nodes, [original_head_node] + self.nodes.resources[1:]
-        ):
+        for host, res in zip(self.nodes.nodes, [original_head_node] + self.nodes.resources[1:]):
             for cpu_id in res.cpus:
                 kwargs["cpu_to_pid"][(host, cpu_id)] = pid
                 pid += 1
@@ -915,9 +901,7 @@ class AsyncWorker(Node):
         metadata file that each write reads before rewriting.
         """
         if self._checkpoint_write is not None and not self._checkpoint_write.done():
-            self.logger.debug(
-                f"{self.node_id}: Checkpoint still writing, skipping this interval"
-            )
+            self.logger.debug(f"{self.node_id}: Checkpoint still writing, skipping this interval")
             return
         self._checkpoint_write = asyncio.create_task(self._write_checkpoint())
         self._checkpoint_write.add_done_callback(self._checkpoint_write_done)
@@ -965,13 +949,9 @@ class AsyncWorker(Node):
         """
         stop_tasks: Dict[str, asyncio.Task] = {}
 
-        stop_tasks["stop_signal"] = asyncio.create_task(
-            self._stop_signal_received.wait()
-        )
+        stop_tasks["stop_signal"] = asyncio.create_task(self._stop_signal_received.wait())
         if self._comm.parent_dead_event is not None:
-            stop_tasks["parent_dead"] = asyncio.create_task(
-                self._comm.parent_dead_event.wait()
-            )
+            stop_tasks["parent_dead"] = asyncio.create_task(self._comm.parent_dead_event.wait())
         if self.parent is not None:
             stop_tasks["parent_stop"] = asyncio.create_task(self._parent_stop.wait())
 
@@ -1059,9 +1039,7 @@ class AsyncWorker(Node):
         self._scheduler.fail_unfinished()
         reason = f"{self.node_id} stopped before the task finished"
         for uid, name, client in rows:
-            result = Result(
-                uid=uid, task_id=name, success=False, exception=reason
-            )
+            result = Result(uid=uid, task_id=name, success=False, exception=reason)
             self._results[uid] = result
             self._forward_result(result, client)
         self.logger.warning(f"{self.node_id}: failed {len(rows)} unfinished tasks: {reason}")
@@ -1081,12 +1059,12 @@ class AsyncWorker(Node):
         # Deliver everything still queued or in flight (a flush does not linger). The senders
         # keep resending, so the wait is bounded: ``send_retries`` ACK timeouts.
         timeout = max(1, self._config.send_retries) * self._config.send_timeout
-        delivered = await asyncio.gather(
-            *(s.flush(timeout) for s in self._result_senders.values())
-        )
+        delivered = await asyncio.gather(*(s.flush(timeout) for s in self._result_senders.values()))
         for dest_id, ok in zip(list(self._result_senders), delivered):
             if not ok:
-                self.logger.error(f"{self.node_id}: Results for {dest_id} not delivered in {timeout}s")
+                self.logger.error(
+                    f"{self.node_id}: Results for {dest_id} not delivered in {timeout}s"
+                )
         # Nothing new comes after this (unfinished tasks were failed above). Close the senders
         # so nothing they still hold is resent behind our back while it is saved to disk.
         await asyncio.gather(*(s.close() for s in self._result_senders.values()))
@@ -1127,7 +1105,9 @@ class AsyncWorker(Node):
         fname = os.path.join(os.getcwd(), f"{self.node_id}_results.bin")
         with open(fname, "wb") as f:
             f.write(batch.to_bytes())
-        self.logger.warning(f"{self.node_id}: Saved {batch.nresults} undelivered results to {fname}")
+        self.logger.warning(
+            f"{self.node_id}: Saved {batch.nresults} undelivered results to {fname}"
+        )
 
     async def stop(self) -> None:
         """Gracefully shut down the worker in a fixed teardown order.
@@ -1204,9 +1184,7 @@ class AsyncWorker(Node):
             if graceful:
                 all_results = await self._send_final_results_and_status()
             else:
-                self.logger.warning(
-                    f"{self.node_id}: Stopped without the parent's Stop; closing"
-                )
+                self.logger.warning(f"{self.node_id}: Stopped without the parent's Stop; closing")
         finally:
             await self.stop()
         if not graceful:
@@ -1220,6 +1198,7 @@ class AsyncWorker(Node):
     def create_an_event_loop(self) -> None:
         """Entry point for a new child process: run the async event loop."""
         from ensemble_launcher.loop import run
+
         run(self.run())
 
     # -------------------------------------------------------------------------
@@ -1233,9 +1212,7 @@ class AsyncWorker(Node):
             "node_id": self.node_id,
             "config": self._config.model_dump_json(),
             "parent": self.parent.serialize() if self.parent else None,
-            "children": {
-                child_id: child.serialize() for child_id, child in self.children.items()
-            },
+            "children": {child_id: child.serialize() for child_id, child in self.children.items()},
             "parent_data_conn": self.parent_data_conn.get_state().serialize()
             if self.parent_data_conn is not None
             else None,
@@ -1245,9 +1222,7 @@ class AsyncWorker(Node):
         }
 
         if include_tasks:
-            raise NotImplementedError(
-                "Including tasks in serialization is not implemented yet."
-            )
+            raise NotImplementedError("Including tasks in serialization is not implemented yet.")
 
         obj_dict["secret_id"] = self._secret_id
 
@@ -1257,9 +1232,7 @@ class AsyncWorker(Node):
     def fromdict(cls, data: dict) -> "AsyncWorker":
         """Reconstruct an AsyncWorker from a serialised dict (inverse of asdict)."""
         config = LauncherConfig.model_validate_json(data["config"])
-        parent = (
-            NodeInfo.deserialize(data["parent"]) if data["parent"] is not None else None
-        )
+        parent = NodeInfo.deserialize(data["parent"]) if data["parent"] is not None else None
         children = {
             child_id: NodeInfo.deserialize(child_json)
             for child_id, child_json in data["children"].items()
@@ -1271,21 +1244,15 @@ class AsyncWorker(Node):
         parent_data_conn = None
         parent_hb_conn = None
         if parent_data_conn_data is not None:
-            tt = transport_registry.get(
-                json.loads(parent_data_conn_data)["transport_type"]
-            )
+            tt = transport_registry.get(json.loads(parent_data_conn_data)["transport_type"])
             parent_data_conn_state = tt["client_connection_state"].deserialize(
                 parent_data_conn_data
             )
             parent_data_conn = tt["client_connection"].set_state(parent_data_conn_state)
 
         if parent_hb_conn_data is not None:
-            tt = transport_registry.get(
-                json.loads(parent_hb_conn_data)["transport_type"]
-            )
-            parent_hb_conn_state = tt["client_connection_state"].deserialize(
-                parent_hb_conn_data
-            )
+            tt = transport_registry.get(json.loads(parent_hb_conn_data)["transport_type"])
+            parent_hb_conn_state = tt["client_connection_state"].deserialize(parent_hb_conn_data)
             parent_hb_conn = tt["client_connection"].set_state(parent_hb_conn_state)
 
         worker = cls(

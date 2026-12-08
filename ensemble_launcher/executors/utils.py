@@ -117,16 +117,12 @@ def gen_affinity_bash_script_1(num_gpus: int, num_ranks: int, gpu_selector: str)
         "   _MPI_RANKID=$PALS_LOCAL_RANKID",
         "fi",
         "unset EnableWalkerPartition",
-        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
-        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
+        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT" if gpu_selector == "ZE_AFFINITY_MASK" else "",
+        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1" if gpu_selector == "ZE_AFFINITY_MASK" else "",
         "# Calculate the GPUs assigned to this rank",
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
-        "if [ \"$num_gpus_per_rank\" -lt 1 ]; then num_gpus_per_rank=1; fi",
+        'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
         f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',
@@ -160,16 +156,12 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
         "   _MPI_RANKID=$PALS_LOCAL_RANKID",
         "fi",
         "unset EnableWalkerPartition",
-        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
-        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
+        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT" if gpu_selector == "ZE_AFFINITY_MASK" else "",
+        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1" if gpu_selector == "ZE_AFFINITY_MASK" else "",
         "# Calculate the GPUs assigned to this rank",
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
-        "if [ \"$num_gpus_per_rank\" -lt 1 ]; then num_gpus_per_rank=1; fi",
+        'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
         f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',

@@ -79,9 +79,7 @@ class AsyncZMQRouterConnection(ServerConnection):
         )
 
     @classmethod
-    def set_state(
-        cls, state: AsyncZMQRouterConnectionState
-    ) -> "AsyncZMQRouterConnection":
+    def set_state(cls, state: AsyncZMQRouterConnectionState) -> "AsyncZMQRouterConnection":
         return cls(
             identity=state.identity,
             secret_id=state.secret_id,
@@ -91,7 +89,6 @@ class AsyncZMQRouterConnection(ServerConnection):
             lightweight=state.lightweight,
             io_process=state.io_process,
         )
-
 
 
 # ---------------------------------------------------------------------------
@@ -160,9 +157,7 @@ class AsyncZMQDealerConnection(ClientConnection):
         )
 
     @classmethod
-    def set_state(
-        cls, state: AsyncZMQDealerConnectionState
-    ) -> "AsyncZMQDealerConnection":
+    def set_state(cls, state: AsyncZMQDealerConnectionState) -> "AsyncZMQDealerConnection":
         return cls(
             identity=state.identity,
             secret_id=state.secret_id,
@@ -173,7 +168,6 @@ class AsyncZMQDealerConnection(ClientConnection):
             lightweight=state.lightweight,
             io_process=state.io_process,
         )
-
 
 
 __all__ = [

@@ -108,9 +108,7 @@ class MPIConfig(BaseModel):
     # Individual fields below always take precedence over flavor defaults. #
     # ------------------------------------------------------------------ #
     flavor: Optional[
-        Literal[
-            "intel", "cray-pals", "openmpi", "mpich", "srun", "aprun", "jsrun", "test"
-        ]
+        Literal["intel", "cray-pals", "openmpi", "mpich", "srun", "aprun", "jsrun", "test"]
     ] = None
 
     # ------------------------------------------------------------------ #

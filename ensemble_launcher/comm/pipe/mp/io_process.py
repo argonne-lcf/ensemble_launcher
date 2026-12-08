@@ -75,5 +75,4 @@ class MPIOProcess(IOProcess):
             raise
 
 
-
 __all__ = ["MPIOProcess"]

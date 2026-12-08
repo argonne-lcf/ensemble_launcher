@@ -106,7 +106,6 @@ def _node_worker(
     return result
 
 
-
 def test_mp_comm():
     max_depth = 3
     results = _node_worker(0, max_depth, None, None, "mp")
@@ -116,7 +115,6 @@ def test_mp_comm():
         assert result == f"Message from {i + 1} to {i}"
 
 
-
 def test_zmq_comm():
     max_depth = 2
     results = _node_worker(0, max_depth, None, None, "zmq")
@@ -124,7 +122,6 @@ def test_zmq_comm():
     data = results.data
     for i, result in enumerate(reversed(data)):
         assert result == f"Message from {i + 1} to {i}"
-
 
 
 @pytest.mark.asyncio
@@ -170,14 +167,8 @@ async def test_comm_state_roundtrip_zmq():
     assert isinstance(restored.data_transport_state, AsyncZMQTransportState)
     assert isinstance(restored.hb_transport_state, AsyncZMQTransportState)
 
-    assert (
-        restored.parent_conn_state.remote_address
-        == child_state.parent_conn_state.remote_address
-    )
-    assert (
-        restored.data_transport_state.hostname
-        == child_state.data_transport_state.hostname
-    )
+    assert restored.parent_conn_state.remote_address == child_state.parent_conn_state.remote_address
+    assert restored.data_transport_state.hostname == child_state.data_transport_state.hostname
 
     rebuilt = AsyncComm.set_state(restored)
     assert rebuilt._node_info.node_id == "child"
@@ -253,9 +244,7 @@ def _node_worker_req_res(
         await comm.close()
         return send_result
 
-    return asyncio.run(
-        _run_node(depth, max_depth, parent_conn, parent_hb_conn, transport)
-    )
+    return asyncio.run(_run_node(depth, max_depth, parent_conn, parent_hb_conn, transport))
 
 
 def test_zmq_comm_req_res():
@@ -291,15 +280,21 @@ async def test_req_res_dedup():
     )
 
     parent_comm = AsyncComm(
-        logger, node_info=parent_info, req_res=True, skip_hb=True,
+        logger,
+        node_info=parent_info,
+        req_res=True,
+        skip_hb=True,
     )
     data_client, hb_client = await parent_comm.create_child_pipe(
         child_id="child", child_secret_id=child_secret
     )
     child_comm = AsyncComm(
-        logger, node_info=child_info,
-        parent_conn=data_client, hb_parent_conn=hb_client,
-        req_res=True, skip_hb=True,
+        logger,
+        node_info=child_info,
+        parent_conn=data_client,
+        hb_parent_conn=hb_client,
+        req_res=True,
+        skip_hb=True,
     )
 
     await parent_comm.start_monitors()
@@ -344,8 +339,11 @@ async def test_req_res_state_roundtrip():
     )
 
     comm = AsyncComm(
-        logger, node_info=parent_info,
-        req_res=True, send_retries=5, send_timeout=10.0,
+        logger,
+        node_info=parent_info,
+        req_res=True,
+        send_retries=5,
+        send_timeout=10.0,
     )
 
     state = comm.get_state()

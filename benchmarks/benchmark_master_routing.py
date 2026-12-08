@@ -153,9 +153,7 @@ def make_master(nchildren: int, cpus_per_node: int) -> AsyncMaster:
     node = NodeResourceList.from_config(
         SystemConfig(name="bench", ncpus=cpus_per_node, cpus=list(range(cpus_per_node)))
     )
-    nodes = JobResource(
-        resources=[node] * nchildren, nodes=[f"node{i}" for i in range(nchildren)]
-    )
+    nodes = JobResource(resources=[node] * nchildren, nodes=[f"node{i}" for i in range(nchildren)])
     m = AsyncMaster("main.m0", config, Nodes=nodes, parent=parent)
     m._event_loop = asyncio.get_running_loop()
     m.logger = setup_logger("bench.master")
@@ -174,8 +172,7 @@ def make_master(nchildren: int, cpus_per_node: int) -> AsyncMaster:
 def task_update_frames(batch: int, ntasks: int) -> list:
     """One encoded TaskUpdate of ``ntasks`` no-op tasks, as the parent would send it."""
     tasks = [
-        Task(task_id=f"b{batch}-t{i}", nnodes=1, ppn=1, executable=noop)
-        for i in range(ntasks)
+        Task(task_id=f"b{batch}-t{i}", nnodes=1, ppn=1, executable=noop) for i in range(ntasks)
     ]
     return TaskUpdate.from_tasks(tasks).to_byte_array()
 
@@ -379,8 +376,11 @@ def parse_args():
     p.add_argument("--nchildren", type=int, default=128)
     p.add_argument("--cpus-per-node", type=int, default=102)
     p.add_argument("--gc", choices=("on", "off", "freeze"), default="on")
-    p.add_argument("--hold", action="store_true",
-                   help="send no results back, so the master keeps every task it routes")
+    p.add_argument(
+        "--hold",
+        action="store_true",
+        help="send no results back, so the master keeps every task it routes",
+    )
     p.add_argument("--pyspy", metavar="DIR", help="profile the batches with py-spy into DIR")
     p.add_argument("--rate", type=int, default=200, help="py-spy samples per second")
     p.add_argument("--native", action="store_true", help="py-spy --native")

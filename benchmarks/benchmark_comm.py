@@ -114,7 +114,7 @@ def child_main(
     skip_child_monitors=False,
     heartbeat_interval=1.0,
     heartbeat_dead_threshold=30.0,
-    use_uv = False,
+    use_uv=False,
 ):
     if use_uv:
         uv_run(
@@ -146,7 +146,6 @@ def child_main(
         )
 
 
-
 async def busy_wait(duration):
     import cloudpickle
 
@@ -166,12 +165,10 @@ async def main(
     hb_threshold,
     use_mpi,
     skip_child_monitors=False,
-    use_uv = False,
+    use_uv=False,
 ):
     children_ids = [f"child-{i}" for i in range(num_children)]
-    children_secret_ids = {
-        f"child-{i}": f"child_secret_{i}" for i in range(num_children)
-    }
+    children_secret_ids = {f"child-{i}": f"child_secret_{i}" for i in range(num_children)}
 
     my_node_info = NodeInfo(
         node_id="parent",
@@ -189,9 +186,7 @@ async def main(
     child_conns = {}
     for i in range(num_children):
         child_id = f"child-{i}"
-        result = comm.create_child_pipe(
-            child_id=child_id, child_secret_id=f"child_secret_{i}"
-        )
+        result = comm.create_child_pipe(child_id=child_id, child_secret_id=f"child_secret_{i}")
         if asyncio.iscoroutine(result):
             result = await result
         data_conn, hb_conn = result
@@ -210,9 +205,7 @@ async def main(
 
         nodes = get_nodes()
         if len(nodes) < 2:
-            raise RuntimeError(
-                f"--mpi requires at least 2 nodes, got {len(nodes)}: {nodes}"
-            )
+            raise RuntimeError(f"--mpi requires at least 2 nodes, got {len(nodes)}: {nodes}")
         remote_node = nodes[1]
         logger.info(f"Launching children on remote node: {remote_node}")
 
@@ -230,7 +223,18 @@ async def main(
             task = executor.submit(
                 job_resource=job_resource,
                 task=child_main,
-                task_args=(i, mps, duration, payload_size, data_conn, hb_conn, False, hb_interval, hb_threshold, use_uv),
+                task_args=(
+                    i,
+                    mps,
+                    duration,
+                    payload_size,
+                    data_conn,
+                    hb_conn,
+                    False,
+                    hb_interval,
+                    hb_threshold,
+                    use_uv,
+                ),
             )
             mpi_tasks[child_id] = task
     else:
@@ -260,9 +264,7 @@ async def main(
     try:
         if not skip_child_monitors:
             for child_id in children_ids:
-                ok = await comm.sync_heartbeat_with_child(
-                    child_id=child_id, timeout=30.0
-                )
+                ok = await comm.sync_heartbeat_with_child(child_id=child_id, timeout=30.0)
                 if not ok:
                     logger.error(f"Failed to sync heartbeat with {child_id}")
                     success = False
@@ -328,12 +330,8 @@ async def main(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Heartbeat robustness benchmark")
     parser.add_argument("--children", type=int, default=1, help="Number of children")
-    parser.add_argument(
-        "--mps", type=int, default=10, help="Messages per second per child"
-    )
-    parser.add_argument(
-        "--duration", type=int, default=30, help="Test duration in seconds"
-    )
+    parser.add_argument("--mps", type=int, default=10, help="Messages per second per child")
+    parser.add_argument("--duration", type=int, default=30, help="Test duration in seconds")
     parser.add_argument(
         "--payload-size", type=int, default=0, help="Payload size in bytes (0 = empty)"
     )

@@ -146,7 +146,8 @@ class AsyncConnection(ABC):
         self.peer_connected, self.peer_lost = asyncio.Event(), asyncio.Event()
         if self.out_of_process:
             self._proc, self._q, self._io_paths = await start_io_process(
-                io, routes=routes  # data skips _listen
+                io,
+                routes=routes,  # data skips _listen
             )
         else:
             io.logger = self.logger
@@ -368,9 +369,7 @@ class ServerConnection(AsyncConnection):
             identity=identity, secret_id=secret_id, req_res=req_res, io_process=io_process
         )
         self._expected_remotes: Dict[str, str] = dict(expected_remotes or {})
-        self._unknown_sender_validator: Optional[
-            Callable[[str, Optional[str]], bool]
-        ] = None
+        self._unknown_sender_validator: Optional[Callable[[str, Optional[str]], bool]] = None
 
     @property
     def address(self) -> Optional[str]:
@@ -388,9 +387,7 @@ class ServerConnection(AsyncConnection):
         self._expected_remotes.pop(node_id, None)
         self._control("remove_remote", node_id)
 
-    def set_unknown_sender_validator(
-        self, validator: Callable[[str, Optional[str]], bool]
-    ) -> None:
+    def set_unknown_sender_validator(self, validator: Callable[[str, Optional[str]], bool]) -> None:
         """Out of process, this must be a `SenderRule` (it has to reach the IOProcess). May be
         called after ``open()``: the running IOProcess gets the new rule."""
         self._unknown_sender_validator = validator

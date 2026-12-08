@@ -32,7 +32,16 @@ class AsyncWorkStealingWorker(AsyncWorker):
         parent_hb_conn=None,
     ) -> None:
         """Initialise work-stealing specific state on top of AsyncWorker."""
-        super().__init__(id, config, Nodes, tasks, parent, children, parent_data_conn=parent_data_conn, parent_hb_conn=parent_hb_conn)
+        super().__init__(
+            id,
+            config,
+            Nodes,
+            tasks,
+            parent,
+            children,
+            parent_data_conn=parent_data_conn,
+            parent_hb_conn=parent_hb_conn,
+        )
 
     # ------------------------------------------------------------------
     # Initialisation
@@ -49,16 +58,13 @@ class AsyncWorkStealingWorker(AsyncWorker):
     # ------------------------------------------------------------------
     # Callbacks
     # ------------------------------------------------------------------
-    
+
     async def _request_tasks_from_master(self) -> None:
         """Send a TaskRequest to the master (fire-and-forget).
 
         The TaskUpdate that answers it is read by _parent_message_monitor.
         """
-        if (
-            self._scheduler.cluster.free_cpus
-            and self._scheduler.state.pending_tasks.empty()
-        ):
+        if self._scheduler.cluster.free_cpus and self._scheduler.state.pending_tasks.empty():
             try:
                 ntasks = (
                     self._scheduler.cluster.free_cpus
@@ -66,9 +72,7 @@ class AsyncWorkStealingWorker(AsyncWorker):
                     else self._config.task_request_size
                 )
                 task_request = TaskRequest(ntasks=ntasks)
-                self.logger.info(
-                    f"{self.node_id}: Requesting {ntasks} tasks from master"
-                )
+                self.logger.info(f"{self.node_id}: Requesting {ntasks} tasks from master")
                 await self._comm.send_message_to_parent(task_request)
 
             except Exception as e:

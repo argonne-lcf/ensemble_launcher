@@ -323,9 +323,7 @@ class TaskUpdate(Message):
     deleted_uids: List[bytes] = field(default_factory=list)
 
     _COLUMNS = ("_uids", "_meta", "_deep", "_deep_off")
-    _OBJECTS = (
-        ("deleted_uids", b"".join, lambda f: blob.split_fixed(f, blob.UID_BYTES)),
-    )
+    _OBJECTS = (("deleted_uids", b"".join, lambda f: blob.split_fixed(f, blob.UID_BYTES)),)
 
     def __post_init__(self):
         self._uids = b""
@@ -454,11 +452,7 @@ all_messages = [
 
 _MSG_REGISTRY.update(
     {
-        next(
-            f.default
-            for f in cls.__dataclass_fields__.values()
-            if f.name == "MSG_TYPE_ID"
-        ): cls
+        next(f.default for f in cls.__dataclass_fields__.values() if f.name == "MSG_TYPE_ID"): cls
         for cls in all_messages
     }
 )

@@ -51,9 +51,7 @@ def load_external_policies():
             logger.info(f"External policies loaded. Available policies: {all_policies}")
 
         except ImportError as e:
-            logger.warning(
-                f"Could not import external policy module '{policy_module}': {e}"
-            )
+            logger.warning(f"Could not import external policy module '{policy_module}': {e}")
         except Exception as e:
             logger.error(
                 f"Error loading external policy module '{policy_module}': {e}",

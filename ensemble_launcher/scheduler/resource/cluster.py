@@ -86,8 +86,18 @@ class _Node:
                 quarters is the lowest GPU in the first non-empty mask of q, q+1, ..., 4.
     """
 
-    __slots__ = ("name", "index", "cpu_ids", "cpu_bit", "gpu_ids", "gpu_col",
-                 "cpu_mask", "ncpu_free", "gpu_free", "free_mask")
+    __slots__ = (
+        "name",
+        "index",
+        "cpu_ids",
+        "cpu_bit",
+        "gpu_ids",
+        "gpu_col",
+        "cpu_mask",
+        "ncpu_free",
+        "gpu_free",
+        "free_mask",
+    )
 
     def __init__(self, name: str, index: int, res: NodeResourceList):
         self.name = name
@@ -203,8 +213,7 @@ class _Node:
             raise ValueError(f"{res} names ids that node {self.name} does not have")
         if self.cpu_mask & cpus:
             raise ValueError(
-                f"CPUs on {self.name} are already free: the same allocation was "
-                f"deallocated twice."
+                f"CPUs on {self.name} are already free: the same allocation was deallocated twice."
             )
         if any(self.gpu_free[j] + u > _UNITS for j, u in gpus.items()):
             raise ValueError(
@@ -265,7 +274,8 @@ class ClusterResource(ABC):
         """Replace the cluster's nodes; everything in ``nodes`` is free."""
         self.logger.info(f"Updating cluster nodes to {len(nodes.nodes)} nodes")
         self._nodes = [
-            _Node(name, i, _with_ids(r)) for i, (name, r) in enumerate(zip(nodes.nodes, nodes.resources))
+            _Node(name, i, _with_ids(r))
+            for i, (name, r) in enumerate(zip(nodes.nodes, nodes.resources))
         ]
         # Heaps of node indexes by what a request needs, made the first time it's needed:
         #   ("cpu", n)   nodes with at least n free CPUs           (CPU-only requests)
@@ -463,6 +473,7 @@ class ClusterResource(ABC):
         nodes_str = "\n  ".join(f"{name}: {r}" for name, r in self.nodes.to_dict().items())
         return f"{self.__class__.__name__}(\n  {nodes_str}\n)"
 
+
 class LocalClusterResource(ClusterResource):
     """
     Manages resource allocation and deallocation for a cluster of nodes.
@@ -514,7 +525,7 @@ class AsyncLocalClusterResource(LocalClusterResource):
     def set_event_loop(self, loop):
         self._loop = loop
 
-    async def wait_for_free(self, min_resources: Optional[JobResource]=None):
+    async def wait_for_free(self, min_resources: Optional[JobResource] = None):
         """This will return only when thereare free resources"""
         self._min_resources = min_resources
         await self._resource_available.wait()
@@ -524,7 +535,7 @@ class AsyncLocalClusterResource(LocalClusterResource):
         self._resource_available.set()
 
     def allocate(self, job_resource):
-        allocated,allocated_resource = super().allocate(job_resource)
+        allocated, allocated_resource = super().allocate(job_resource)
 
         if allocated:
             # Clear the event when the cluster is full, or can no longer fit the

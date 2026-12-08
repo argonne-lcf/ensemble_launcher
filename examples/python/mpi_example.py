@@ -5,9 +5,11 @@ import argparse
 from time import sleep
 
 import mpi4py.rc
+
 mpi4py.rc.initialize = False
 mpi4py.rc.finalize = False
 from mpi4py import MPI
+
 
 def parse_args() -> argparse.Namespace:
     """
@@ -22,6 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sleep_time", type=int, default=10, help="Time to sleep in seconds")
     parser.add_argument("--debug", action="store_true", help="Debug mode")
     return parser.parse_args()
+
 
 def main() -> None:
     """
@@ -45,7 +48,10 @@ def main() -> None:
         p = psutil.Process()
         cpu_affinity = p.cpu_affinity()
         gpu_affinity = os.getenv("ZE_AFFINITY_MASK") or os.getenv("CUDA_VISIBLE_DEVICES")
-        print(f"Hello from rank {rank}/{size} on node {hostname}, CPU cores {cpu_affinity} and GPU {gpu_affinity}", flush=True)
+        print(
+            f"Hello from rank {rank}/{size} on node {hostname}, CPU cores {cpu_affinity} and GPU {gpu_affinity}",
+            flush=True,
+        )
 
     # Sleep for the given time
     comm.Barrier()
@@ -53,6 +59,7 @@ def main() -> None:
     comm.Barrier()
 
     MPI.Finalize()
+
 
 if __name__ == "__main__":
     main()

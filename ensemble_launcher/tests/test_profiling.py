@@ -12,7 +12,13 @@ import pytest
 from ensemble_launcher.checkpointing import CheckpointData
 from ensemble_launcher.orchestrator.discovery import NodeProcess, read_node_processes
 from ensemble_launcher.profiling import PySpyProfiler
-from ensemble_launcher.profiling.merge_traces import merge_traces, node_events, node_pid, read_trace, select
+from ensemble_launcher.profiling.merge_traces import (
+    merge_traces,
+    node_events,
+    node_pid,
+    read_trace,
+    select,
+)
 from ensemble_launcher.profiling.pyspy import select_nodes
 
 pytestmark = pytest.mark.core
@@ -162,8 +168,11 @@ def test_merge_splits_threads_with_huge_pthread_ids(tmp_path):
     loop_tid, pool_tid = 22725463062336, 22723105142464
 
     def stack(tid, names, t0, t1):
-        return [{"name": n, "cat": "py-spy", "ph": "B", "pid": 9, "tid": tid, "ts": t0} for n in names] + [
-            {"name": n, "cat": "py-spy", "ph": "E", "pid": 9, "tid": tid, "ts": t1} for n in reversed(names)
+        return [
+            {"name": n, "cat": "py-spy", "ph": "B", "pid": 9, "tid": tid, "ts": t0} for n in names
+        ] + [
+            {"name": n, "cat": "py-spy", "ph": "E", "pid": 9, "tid": tid, "ts": t1}
+            for n in reversed(names)
         ]
 
     events = stack(pool_tid, ["Thread.run", "_worker", "_WorkItem.run"], 0, 10) + stack(

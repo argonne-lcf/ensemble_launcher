@@ -94,7 +94,6 @@ def _make_mp_pair(req_res=False):
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_basic_send_recv():
     server, client = await _open_zmq_pair(req_res=False)
 
@@ -107,7 +106,6 @@ async def test_zmq_basic_send_recv():
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_basic_roundtrip():
     server, client = await _open_zmq_pair(req_res=False)
 
@@ -124,7 +122,6 @@ async def test_zmq_basic_roundtrip():
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_multiple_messages():
     server, client = await _open_zmq_pair(req_res=False)
 
@@ -144,7 +141,6 @@ async def test_zmq_multiple_messages():
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_req_res_send_recv(io_process):
     server, client = await _open_zmq_pair(req_res=True, io_process=io_process)
 
@@ -158,7 +154,6 @@ async def test_zmq_req_res_send_recv(io_process):
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_req_res_roundtrip(io_process):
     server, client = await _open_zmq_pair(req_res=True, io_process=io_process)
 
@@ -177,7 +172,6 @@ async def test_zmq_req_res_roundtrip(io_process):
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_req_res_multiple(io_process):
     server, client = await _open_zmq_pair(req_res=True, io_process=io_process)
 
@@ -193,7 +187,6 @@ async def test_zmq_req_res_multiple(io_process):
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_req_res_pickled_data(io_process):
     """Verify cloudpickled payloads work through req_res."""
     server, client = await _open_zmq_pair(req_res=True, io_process=io_process)
@@ -217,7 +210,6 @@ async def test_zmq_req_res_pickled_data(io_process):
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_router_state_roundtrip(io_process):
     server, client = await _open_zmq_pair(req_res=True, io_process=io_process)
 
@@ -239,7 +231,6 @@ async def test_zmq_router_state_roundtrip(io_process):
 
 
 @pytest.mark.asyncio
-
 async def test_zmq_dealer_state_roundtrip(io_process):
     server, client = await _open_zmq_pair(req_res=True, io_process=io_process)
 
@@ -263,7 +254,6 @@ async def test_zmq_dealer_state_roundtrip(io_process):
 
 
 @pytest.mark.asyncio
-
 async def test_mp_basic_send_recv():
     server, client = _make_mp_pair(req_res=False)
     await server.open()
@@ -277,7 +267,6 @@ async def test_mp_basic_send_recv():
 
 
 @pytest.mark.asyncio
-
 async def test_mp_basic_roundtrip():
     server, client = _make_mp_pair(req_res=False)
     await server.open()
@@ -296,7 +285,6 @@ async def test_mp_basic_roundtrip():
 
 
 @pytest.mark.asyncio
-
 async def test_mp_multiple_messages():
     server, client = _make_mp_pair(req_res=False)
     await server.open()
@@ -318,7 +306,6 @@ async def test_mp_multiple_messages():
 
 
 @pytest.mark.asyncio
-
 async def test_mp_req_res_send_recv():
     server, client = _make_mp_pair(req_res=True)
     await server.open()
@@ -334,7 +321,6 @@ async def test_mp_req_res_send_recv():
 
 
 @pytest.mark.asyncio
-
 async def test_mp_req_res_roundtrip():
     server, client = _make_mp_pair(req_res=True)
     await server.open()
@@ -355,7 +341,6 @@ async def test_mp_req_res_roundtrip():
 
 
 @pytest.mark.asyncio
-
 async def test_mp_req_res_multiple():
     server, client = _make_mp_pair(req_res=True)
     await server.open()

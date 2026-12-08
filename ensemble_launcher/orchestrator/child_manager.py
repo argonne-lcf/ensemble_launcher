@@ -83,7 +83,10 @@ class ChildManager:
         assert name in executor_registry.async_executors, (
             f"Executor {name} not found in async executors {executor_registry.async_executors}"
         )
-        kwargs = {"logger": logger.getChild("executor"), "max_workers": nodes.resources[0].cpu_count}
+        kwargs = {
+            "logger": logger.getChild("executor"),
+            "max_workers": nodes.resources[0].cpu_count,
+        }
         if name == "async_mpi":
             kwargs["mpi_config"] = config.mpi_config
         # The child executor launches nodes rather than tasks, but it is built from the same
@@ -157,8 +160,7 @@ class ChildManager:
         own = [c for c, obj in batch.items() if obj.init_nodes.nodes[0] == self._head_node]
         rest = [c for c in batch if c not in own]
         heads_equal = all(
-            batch[c].init_nodes.resources[0] == batch[rest[0]].init_nodes.resources[0]
-            for c in rest
+            batch[c].init_nodes.resources[0] == batch[rest[0]].init_nodes.resources[0] for c in rest
         )
         seq = self._config.sequential_child_launch
         together = len(rest) > 1 and (seq is False or (seq is None and heads_equal))

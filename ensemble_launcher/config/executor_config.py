@@ -53,11 +53,7 @@ class ExecutorConfig(BaseModel):
         every runtime argument with ``None``".  Dropping unset fields here keeps the set/unset
         distinction across the wire, and still lets a caller pass an explicit ``None``.
         """
-        return {
-            key: value
-            for key, value in handler(self).items()
-            if key in self.model_fields_set
-        }
+        return {key: value for key, value in handler(self).items() if key in self.model_fields_set}
 
     def overrides(self) -> Dict[str, Any]:
         """The explicitly-set fields, as keyword arguments for the executor's constructor.

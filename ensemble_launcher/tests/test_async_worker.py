@@ -79,10 +79,7 @@ async def test_async_worker(task_executor="async_processpool", ntasks_per_core=1
         results[r.task_id] = r.data
 
     assert len(results) > 0 and all(
-        [
-            result.strip() == f"Hello from task {task_id}"
-            for task_id, result in results.items()
-        ]
+        [result.strip() == f"Hello from task {task_id}" for task_id, result in results.items()]
     ), f"{[result for task_id, result in results.items()]}"
 
 
@@ -298,8 +295,7 @@ async def test_async_mpi_pool_worker(task_executor="async_mpi_processpool"):
     results = {r.task_id: r.data for r in res.data}
 
     assert len(results) > 0 and all(
-        result.strip() == f"Hello from task {task_id}"
-        for task_id, result in results.items()
+        result.strip() == f"Hello from task {task_id}" for task_id, result in results.items()
     ), f"{[result for task_id, result in results.items()]}"
 
 
@@ -396,8 +392,7 @@ async def test_run_dir():
 
     assert len(results) > 0 and all(
         [
-            result.split(",")[0].strip()
-            == f"Hello from task {task_id}: {os.getcwd()}/{task_id}"
+            result.split(",")[0].strip() == f"Hello from task {task_id}: {os.getcwd()}/{task_id}"
             for task_id, result in results.items()
         ]
     ), f"{[result for task_id, result in results.items()]}"
@@ -613,7 +608,8 @@ async def test_final_drain_waits_for_inflight_flush():
     await asyncio.wait_for(finish, 5.0)
     sent = [msg for _, msg in w._comm.sent]
     assert [[r.task_id for r in m.data] for m in sent if type(m).__name__ == "IResultBatch"] == [
-        ["t0"], ["t1"]
+        ["t0"],
+        ["t1"],
     ]
     assert type(sent[-1]).__name__ == "Done"
     assert w._result_senders["main"].all_sent()
@@ -631,7 +627,9 @@ SLOW = 8.0  # seconds a "slow" task sleeps
 async def test_stop_fails_unfinished_tasks():
     """A worker stopped mid-run reports every task: finished ones as they were, the
     running and pending ones as failed, without waiting for them."""
-    tasks = {"quick": AsyncTask(task_id="quick", nnodes=1, ppn=1, executable=async_echo, args=("quick",))}
+    tasks = {
+        "quick": AsyncTask(task_id="quick", nnodes=1, ppn=1, executable=async_echo, args=("quick",))
+    }
     for i in range(5):
         tasks[f"slow-{i}"] = AsyncTask(
             task_id=f"slow-{i}", nnodes=1, ppn=1, executable=async_sleep, args=(f"slow-{i}", SLOW)

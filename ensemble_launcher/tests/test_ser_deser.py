@@ -83,9 +83,7 @@ def _make_result(**overrides):
 
 
 def _make_result_batch(n=3):
-    results = [
-        _make_result(task_id=f"task-{i}", data={"val": i}) for i in range(n)
-    ]
+    results = [_make_result(task_id=f"task-{i}", data={"val": i}) for i in range(n)]
     return ResultBatch.from_results(results)
 
 
@@ -105,9 +103,7 @@ def _make_task_update():
         executable=_my_fn,
         args=(10,),
     )
-    return TaskUpdate.from_tasks(
-        [t1], deleted_uids=[t2.uid]
-    )
+    return TaskUpdate.from_tasks([t1], deleted_uids=[t2.uid])
 
 
 # ------------------------------------------------------------------ #
@@ -118,8 +114,10 @@ def _make_task_update():
 class TestMessageBase:
     def test_message_id_travels_in_the_header(self):
         mid = bytes(range(16))
-        for back in (Message.from_bytes(Message(message_id=mid).to_bytes()),
-                     Message.from_byte_array(Message(message_id=mid).to_byte_array())):
+        for back in (
+            Message.from_bytes(Message(message_id=mid).to_bytes()),
+            Message.from_byte_array(Message(message_id=mid).to_byte_array()),
+        ):
             assert type(back) is Message and back.message_id == mid
 
     def test_no_message_id_stays_none(self):
@@ -271,7 +269,9 @@ class TestResultBatches:
     def test_select_and_concat(self):
         rs = _results(5)
         b = _wire(IResultBatch.from_results(rs))
-        c = _wire(ResultBatch.concat([b.select([3, 1]), IResultBatch.from_results([]), b.select([0])]))
+        c = _wire(
+            ResultBatch.concat([b.select([3, 1]), IResultBatch.from_results([]), b.select([0])])
+        )
         assert type(c) is ResultBatch
         assert [r.task_id for r in c.data] == ["task-3", "task-1", "task-0"]
 
@@ -287,7 +287,9 @@ class TestResultBatches:
         assert np.array_equal(b.data[0].data, arr)
 
     def test_to_bytes_from_bytes(self):
-        b = Message.from_bytes(IResultBatch.from_results(_results(3), message_id=b"r" * 16).to_bytes())
+        b = Message.from_bytes(
+            IResultBatch.from_results(_results(3), message_id=b"r" * 16).to_bytes()
+        )
         assert type(b) is IResultBatch and b.message_id == b"r" * 16 and b.nresults == 3
 
     def test_empty(self):
@@ -327,7 +329,9 @@ class TestSmallMessages:
             s2 = _both_ways(Status(tag="x" * 40))[0]
         assert s2.tag == "x" * 32 and "truncated" in caplog.text
 
-    @pytest.mark.parametrize("msg", [Stop(), NodeRequest(), Done(nresults=7), TaskRequest(ntasks=5)])
+    @pytest.mark.parametrize(
+        "msg", [Stop(), NodeRequest(), Done(nresults=7), TaskRequest(ntasks=5)]
+    )
     def test_roundtrip(self, msg):
         for back in _both_ways(msg):
             assert back == msg
@@ -352,6 +356,7 @@ class TestSmallMessages:
 class TestFromBytesDispatch:
     def test_all_types_in_registry(self):
         from ensemble_launcher.comm.messages import all_messages
+
         for cls in all_messages:
             assert cls in _MSG_REGISTRY.values(), f"{cls.__name__} missing from registry"
 
@@ -377,6 +382,7 @@ class TestFromBytesDispatch:
 
     def test_unknown_type_id_raises(self):
         import struct
+
         bad = [struct.pack("!H16s", 999, bytes(16)), b""]
         with pytest.raises(ValueError, match="Unknown message type ID"):
             Message.from_byte_array(bad)

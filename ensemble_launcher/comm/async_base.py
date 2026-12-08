@@ -117,8 +117,7 @@ class AsyncComm:
         entry = transport_registry.get(child_transport)
         if entry is None:
             raise ValueError(
-                f"Unknown transport: {child_transport!r}. "
-                f"Available: {transport_registry.available}"
+                f"Unknown transport: {child_transport!r}. Available: {transport_registry.available}"
             )
         transport_cls = entry["transport"]
         try:
@@ -207,9 +206,7 @@ class AsyncComm:
     async def create_child_pipe(
         self, child_id: str, child_secret_id: str
     ) -> Tuple[ClientConnection, ClientConnection]:
-        known_data_conns = set(
-            id(c) for c in self._data_transport.get_server_connections()
-        )
+        known_data_conns = set(id(c) for c in self._data_transport.get_server_connections())
         data_server, data_client = self._data_transport.create_child_pipe(
             self._node_info.node_id,
             self._node_info.secret_id,
@@ -294,8 +291,7 @@ class AsyncComm:
             if success:
                 return True
             self.logger.warning(
-                f"{self._node_info.node_id}: {description} failed attempt "
-                f"{attempt + 1}/{retries}"
+                f"{self._node_info.node_id}: {description} failed attempt {attempt + 1}/{retries}"
             )
         self.logger.error(
             f"{self._node_info.node_id}: {description} failed after {retries} retries"
@@ -323,7 +319,8 @@ class AsyncComm:
         # MP transport does not, so we guard with try/except).
         try:
             data_conn = self._data_transport.get_server_connection(
-                self._node_info.node_id, self._node_info.secret_id,
+                self._node_info.node_id,
+                self._node_info.secret_id,
                 req_res=self._req_res,
             )
             if not data_conn.is_open:
@@ -334,7 +331,9 @@ class AsyncComm:
         except NotImplementedError:
             pass
         # HB process (only for transports that support standalone server connections)
-        if not self._hb_process_started and (self._hb_transport.transport_type == "mp" or self._skip_hb):
+        if not self._hb_process_started and (
+            self._hb_transport.transport_type == "mp" or self._skip_hb
+        ):
             self.logger.warning(
                 f"{self._node_info.node_id}: MP transport does not support HB process, "
                 "setting all HB events as ready"
@@ -385,9 +384,7 @@ class AsyncComm:
             for _ in range(num_expected_addrs):
                 try:
                     msg = await asyncio.wait_for(
-                        loop.run_in_executor(
-                            None, self._hb_notify_queue.get, True, 10.0
-                        ),
+                        loop.run_in_executor(None, self._hb_notify_queue.get, True, 10.0),
                         timeout=15.0,
                     )
                     if msg[0] == "hb_address":
@@ -413,9 +410,7 @@ class AsyncComm:
         loop = asyncio.get_running_loop()
         while not self._stop_event.is_set():
             try:
-                msg = await loop.run_in_executor(
-                    None, self._hb_notify_queue.get, True, 0.5
-                )
+                msg = await loop.run_in_executor(None, self._hb_notify_queue.get, True, 0.5)
             except queue.Empty:
                 if self._hb_process is not None and not self._hb_process.is_alive():
                     self.logger.warning(
@@ -459,10 +454,7 @@ class AsyncComm:
                         f"{self._node_info.node_id}: No dead event for child {child_id}"
                     )
             elif kind == "ready_parent":
-                if (
-                    self._hb_parent_ready is not None
-                    and not self._hb_parent_ready.is_set()
-                ):
+                if self._hb_parent_ready is not None and not self._hb_parent_ready.is_set():
                     self._hb_parent_ready.set()
             elif kind == "dead_parent":
                 if self.parent_dead_event is not None:
@@ -471,9 +463,7 @@ class AsyncComm:
                 actual_addr = msg[1]
                 for conn in self._hb_transport.get_server_connections():
                     conn._address = actual_addr
-                self.logger.info(
-                    f"{self._node_info.node_id}: HB address updated to {actual_addr}"
-                )
+                self.logger.info(f"{self._node_info.node_id}: HB address updated to {actual_addr}")
 
     # ------------------------------------------------------------------ #
     # Sync heartbeat                                                     #
@@ -526,9 +516,7 @@ class AsyncComm:
 
     async def send_message_to_parent(self, msg: Message, retries: int = 1) -> bool:
         if self._node_info.parent_id is None:
-            self.logger.warning(
-                f"{self._node_info.node_id}: No parent connection available"
-            )
+            self.logger.warning(f"{self._node_info.node_id}: No parent connection available")
             return False
         try:
             self._assign_message_id(msg)
@@ -553,16 +541,9 @@ class AsyncComm:
             )
             return False
 
-    async def send_message_to_child(
-        self, child_id: str, msg: Message, retries: int = 1
-    ) -> bool:
-        if (
-            not child_id.startswith("client-")
-            and child_id not in self._node_info.children_ids
-        ):
-            self.logger.error(
-                f"{self._node_info.node_id}: No connection to child {child_id}"
-            )
+    async def send_message_to_child(self, child_id: str, msg: Message, retries: int = 1) -> bool:
+        if not child_id.startswith("client-") and child_id not in self._node_info.children_ids:
+            self.logger.error(f"{self._node_info.node_id}: No connection to child {child_id}")
             raise RuntimeError(f"No connection to child {child_id}")
         try:
             self._assign_message_id(msg)
@@ -607,16 +588,10 @@ class AsyncComm:
     def get_state(self) -> AsyncCommState:
         return AsyncCommState(
             node_info=self._node_info,
-            parent_transport_type=self._parent_conn.transport_type
-            if self._parent_conn
-            else None,
+            parent_transport_type=self._parent_conn.transport_type if self._parent_conn else None,
             child_transport_type=self._data_transport.transport_type,
-            parent_conn_state=self._parent_conn.get_state()
-            if self._parent_conn
-            else None,
-            hb_parent_conn_state=self._hb_parent_conn.get_state()
-            if self._hb_parent_conn
-            else None,
+            parent_conn_state=self._parent_conn.get_state() if self._parent_conn else None,
+            hb_parent_conn_state=self._hb_parent_conn.get_state() if self._hb_parent_conn else None,
             data_transport_state=self._data_transport.get_state(),
             hb_transport_state=self._hb_transport.get_state(),
             req_res=self._req_res,
@@ -632,15 +607,11 @@ class AsyncComm:
 
         if state.parent_transport_type and state.parent_conn_state is not None:
             parent_entry = transport_registry[state.parent_transport_type]
-            parent_conn = parent_entry["client_connection"].set_state(
-                state.parent_conn_state
-            )
+            parent_conn = parent_entry["client_connection"].set_state(state.parent_conn_state)
 
         if state.parent_transport_type and state.hb_parent_conn_state is not None:
             parent_entry = transport_registry[state.parent_transport_type]
-            hb_parent_conn = parent_entry["client_connection"].set_state(
-                state.hb_parent_conn_state
-            )
+            hb_parent_conn = parent_entry["client_connection"].set_state(state.hb_parent_conn_state)
 
         child_tt = state.child_transport_type
         child_entry = transport_registry[child_tt]
@@ -657,13 +628,9 @@ class AsyncComm:
             io_process=state.io_process,
         )
         if state.data_transport_state is not None:
-            ret._data_transport = child_entry["transport"].set_state(
-                state.data_transport_state
-            )
+            ret._data_transport = child_entry["transport"].set_state(state.data_transport_state)
         if state.hb_transport_state is not None:
-            ret._hb_transport = child_entry["transport"].set_state(
-                state.hb_transport_state
-            )
+            ret._hb_transport = child_entry["transport"].set_state(state.hb_transport_state)
         return ret
 
     # ------------------------------------------------------------------ #

@@ -548,8 +548,12 @@ async def test_queue_result_splits_a_mixed_batch_and_announces_new_clients_once(
     sched.queue_result(_results(uids[:3]))
     sched.queue_result(_results(uids[3:]))
 
-    assert sorted(u for p in _pieces(sched.client_outboxes["client-1"]) for u in p.uids()) == sorted(a.uids())
-    assert sorted(u for p in _pieces(sched.client_outboxes["client-2"]) for u in p.uids()) == sorted(b.uids())
+    assert sorted(
+        u for p in _pieces(sched.client_outboxes["client-1"]) for u in p.uids()
+    ) == sorted(a.uids())
+    assert sorted(
+        u for p in _pieces(sched.client_outboxes["client-2"]) for u in p.uids()
+    ) == sorted(b.uids())
     assert [u for p in _pieces(sched.parent_outbox) for u in p.uids()] == c.uids()
     announced = []
     while not sched.new_clients.empty():

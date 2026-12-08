@@ -216,7 +216,13 @@ class TestClients:
         assert store.has_clients()
         codes = store.clients(np.concatenate([a, b, c])).tolist()
         assert codes[:2] == [NO_CLIENT, NO_CLIENT] and codes[2] == codes[3] != codes[4]
-        assert [store.client_name(x) for x in codes] == [None, None, "client-1", "client-1", "client-2"]
+        assert [store.client_name(x) for x in codes] == [
+            None,
+            None,
+            "client-1",
+            "client-1",
+            "client-2",
+        ]
 
     def test_build_failed_results(self, make_store):
         store = make_store()

@@ -57,8 +57,10 @@ async def test_messages_before_the_node_update_are_kept_and_handled_first(cls):
 
     routed = []
     if cls is AsyncMaster:
+
         async def route(msg, client_id=None):
             routed.append(msg)
+
         n._route_tasks = route
     else:
         n._update_tasks = lambda msg, client_id=None: routed.append(msg)
