@@ -38,15 +38,15 @@ class MPIOProcess(IOProcess):
     async def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
-        msg_id: Optional[int] = None,
+        msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
     ) -> bool:
         """Send frames via multiprocessing pipe.
 
-        Sends: [identity_frame, msg_id(8B)?, *data_frames]
+        Sends: [identity_frame, msg_id(16B)?, *data_frames]
         """
         if msg_id is not None:
-            frames = [self._identity_frame, msg_id.to_bytes(8, "big")]
+            frames = [self._identity_frame, msg_id]
         else:
             frames = [self._identity_frame]
         # The pipe pickles the frames, and a memoryview (a zero-copy column) can't be pickled.
@@ -65,7 +65,7 @@ class MPIOProcess(IOProcess):
     async def _raw_recv(self) -> List[bytes]:
         """Receive frames via multiprocessing pipe.
 
-        Returns: [identity_frame, msg_id(8B)?, blob]
+        Returns: [identity_frame, msg_id(16B)?, blob]
         """
         loop = asyncio.get_running_loop()
         try:

@@ -15,6 +15,7 @@ from ensemble_launcher.comm import (
     NodeInfo,
     transport_registry,
 )
+from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm.messages import (
     Done,
     IResultBatch,
@@ -576,7 +577,12 @@ class AsyncWorker(Node):
                 if not get.done():
                     get.cancel()
                     raise RuntimeError(f"{self.node_id}: Parent died while waiting for NodeUpdate")
-                msg = get.result()
+                _, frames = get.result()
+                try:
+                    msg = Message.from_byte_array(frames[1:])  # frames[0]: the parent's identity
+                except Exception as e:
+                    self.logger.error(f"{self.node_id}: bad message from parent dropped: {e}")
+                    continue
                 if msg.MSG_TYPE_ID == NodeUpdate.MSG_TYPE_ID and msg.nodes:
                     break
                 self._early_from_parent.append(msg)
@@ -736,10 +742,16 @@ class AsyncWorker(Node):
         return (add_status, del_status)
 
     async def _client_request_handler(self) -> None:
-        """Cluster mode: the one consumer of messages from ClusterClients."""
+        """Cluster mode: the one consumer of ``comm.from_children``. A worker has no
+        children, so everything its server receives comes from ClusterClients."""
         while True:
-            client_id, msg = await self._comm.from_clients.get()
+            _, frames = await self._comm.from_children.get()
             try:
+                client_id, sender_id, _ = decode_identity(frames[0])
+                if not sender_id.startswith("client-"):
+                    self.logger.warning(f"{self.node_id}: dropping a message from {sender_id}")
+                    continue
+                msg = Message.from_byte_array(frames[1:])
                 match msg.MSG_TYPE_ID:
                     case TaskUpdate.MSG_TYPE_ID:
                         self._update_tasks(msg, client_id=client_id)
@@ -748,17 +760,18 @@ class AsyncWorker(Node):
                             f"{self.node_id}: unexpected {type(msg).__name__} from {client_id}"
                         )
             except Exception as e:
-                self.logger.error(f"Client message from {client_id} failed: {e}")
+                self.logger.error(f"{self.node_id}: client message failed: {e}")
 
     async def _parent_message_monitor(self) -> None:
-        """The one consumer of the parent's messages: first those the handshake kept, then
-        ``comm.from_parent``."""
+        """The one consumer of the parent's messages: first those the handshake kept (already
+        decoded), then ``comm.from_parent``, decoded here."""
         while True:
-            if self._early_from_parent:
-                msg = self._early_from_parent.pop(0)
-            else:
-                msg = await self._comm.from_parent.get()
+            msg = self._early_from_parent.pop(0) if self._early_from_parent else None
+            if msg is None:
+                _, frames = await self._comm.from_parent.get()
             try:
+                if msg is None:
+                    msg = Message.from_byte_array(frames[1:])  # frames[0]: the parent's identity
                 match msg.MSG_TYPE_ID:
                     case TaskUpdate.MSG_TYPE_ID:
                         self._update_tasks(msg)
@@ -776,7 +789,8 @@ class AsyncWorker(Node):
                         )
             except Exception as e:
                 self.logger.error(
-                    f"{self.node_id}: handling {type(msg).__name__} from parent failed: {e}",
+                    f"{self.node_id}: handling {type(msg).__name__ if msg else 'a message'} "
+                    f"from parent failed: {e}",
                     exc_info=True,
                 )
 

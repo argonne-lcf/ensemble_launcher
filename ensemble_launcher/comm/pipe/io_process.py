@@ -7,11 +7,16 @@ and the IOProcess each hold one end of a two-way queue; each end ``put_nowait``s
 end and ``get``s what the other end put:
 
     IOProcess -> front end  ("ready", address)       started; the actual bound address
-                            ("data", frames)         a received message, verified and ACKed
+                            ("data", frames)         a received message: verified, ACKed and,
+                                                     with req_res, not a resend of one already
+                                                     forwarded. frames[0] is the sender's
+                                                     identity ("id:secret")
                             ("sent", req_id, ok)     final result of one send
                             ("peer", alive)          the peer was reached / lost (optional,
                                                      see `IOProcess.provides_peer_liveness`)
-    front end -> IOProcess  ("send", req_id, target, timeout, frames)
+    front end -> IOProcess  ("send", req_id, target, timeout, key, frames)
+                                                     key: the wire msg id (16 bytes) a resend
+                                                     of the same message reuses; None = random
                             ("control", op, args)    "add_remote" / "remove_remote" / "close"
 
 Fast path: a queue end may be given ``routes={kind: asyncio.Queue}``; received items of a routed
@@ -30,6 +35,7 @@ the owner can no longer delay ACKs.
 from __future__ import annotations
 
 import asyncio
+import collections
 import importlib
 import json
 import logging
@@ -46,6 +52,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from pydantic import BaseModel
 
 _ACK = b"_ACK"
+_SEEN_MAX = 10000  # wire msg ids remembered per IOProcess, to drop resends
 
 
 def decode_identity(raw: bytes):
@@ -155,12 +162,13 @@ def _encode(item: tuple) -> List[Any]:
     if kind == "sent":
         return [b"sent", item[1].to_bytes(8, "big"), b"\x01" if item[2] else b"\x00"]
     if kind == "send":
-        _, req_id, target, timeout, frames = item
+        _, req_id, target, timeout, key, frames = item
         return [
             b"send",
             req_id.to_bytes(8, "big"),
             (target or "").encode(),
             struct.pack("!d", timeout),
+            key or b"",
             *frames,
         ]
     if kind == "ready":
@@ -185,7 +193,8 @@ def _decode(frames: List[bytes]) -> tuple:
             int.from_bytes(frames[1], "big"),
             target,
             struct.unpack("!d", frames[3])[0],
-            frames[4:],
+            bytes(frames[4]) or None,
+            frames[5:],
         )
     if kind == b"ready":
         return ("ready", frames[1].decode() or None)
@@ -574,7 +583,8 @@ class IOProcess(ABC):
         self._remote_identity = remote_identity
         self._remote_secret_id = remote_secret_id
         self.logger = logger or logging.getLogger(f"io-{identity}")
-        self._msg_counter = 0
+        # (sender id, wire msg id) of messages already forwarded, oldest first (req_res)
+        self._seen: collections.OrderedDict = collections.OrderedDict()
         self._ack_futures: Dict[int, asyncio.Future] = {}
         self._stop: Optional[asyncio.Event] = None
         self._send_tasks: set = set()
@@ -641,25 +651,29 @@ class IOProcess(ABC):
                     )
                     continue
                 if frames[-1] == _ACK:
-                    msg_id = int.from_bytes(frames[-2], "big")
+                    msg_id = bytes(frames[-2])
                     fut = self._ack_futures.pop(msg_id, None)
                     if fut is not None and not fut.done():
                         fut.set_result(True)
                     elif fut is None:
                         self.logger.warning(
-                            f"Received ACK for unknown msg_id={msg_id} from {sender_id}"
+                            f"Received ACK for unknown msg_id={msg_id.hex()} from {sender_id}"
                         )
                     continue
-                await self._raw_send(
-                    _ACK,
-                    msg_id=int.from_bytes(frames[1], "big"),
-                    target_id=frames[0].decode(),
-                )
+                msg_id = bytes(frames[1])
+                await self._raw_send(_ACK, msg_id=msg_id, target_id=frames[0].decode())
+                # A resend (its ACK was lost) is ACKed again but forwarded only once.
+                seen = (sender_id, msg_id)
+                if seen in self._seen:
+                    continue
+                self._seen[seen] = None
+                if len(self._seen) > _SEEN_MAX:
+                    self._seen.popitem(last=False)
                 q.put_nowait(("data", [frames[0]] + frames[2:]))
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                self.logger.warning(f"_recv_loop failed with exception {e}")
+                self.logger.warning(f"_recv_loop failed with exception {e!r}")
 
     async def _input_loop(self, q) -> None:
         """Serve send requests (each in its own task, so a slow ACK wait blocks nothing) and
@@ -692,8 +706,8 @@ class IOProcess(ABC):
 
     def _start_send(self, q, item: tuple) -> None:
         """One send in its own task, so a slow ACK wait blocks nothing."""
-        _, req_id, target, timeout, frames = item
-        task = asyncio.create_task(self._send(frames, target, timeout))
+        _, req_id, target, timeout, key, frames = item
+        task = asyncio.create_task(self._send(frames, target, timeout, key))
         self._send_tasks.add(task)
         task.add_done_callback(lambda t, rid=req_id: self._send_done(q, rid, t))
 
@@ -707,13 +721,18 @@ class IOProcess(ABC):
         q.put_nowait(("sent", req_id, ok))
 
     async def _send(
-        self, data: Union[bytes, List[bytes]], target_id: Optional[str], timeout: float
+        self,
+        data: Union[bytes, List[bytes]],
+        target_id: Optional[str],
+        timeout: float,
+        key: Optional[bytes] = None,
     ) -> bool:
-        """One send: with req_res, a msg id, the raw send, then wait for the peer's ACK."""
-        self._msg_counter += 1
+        """One send: with req_res, a msg id (``key``, so a resend of the same message gets the
+        same id and the peer forwards it once; else a random one), the raw send, then wait for
+        the peer's ACK."""
         if not self._req_res:
             return await self._raw_send(data, target_id=target_id)
-        msg_id = self._msg_counter
+        msg_id = key or os.urandom(16)
         fut = asyncio.get_running_loop().create_future()
         self._ack_futures[msg_id] = fut
         if not await self._raw_send(data, msg_id=msg_id, target_id=target_id):
@@ -724,7 +743,7 @@ class IOProcess(ABC):
             return await asyncio.wait_for(fut, timeout=timeout)
         except (TimeoutError, asyncio.TimeoutError):
             self._ack_futures.pop(msg_id, None)
-            self.logger.warning(f"ACK timeout for msg_id={msg_id} to {target_id}")
+            self.logger.warning(f"ACK timeout for msg_id={msg_id.hex()} to {target_id}")
             return False
 
     # ------------------------------ peer liveness ----------------------------- #
@@ -780,7 +799,7 @@ class IOProcess(ABC):
     async def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
-        msg_id: Optional[int] = None,
+        msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
     ) -> bool: ...
 

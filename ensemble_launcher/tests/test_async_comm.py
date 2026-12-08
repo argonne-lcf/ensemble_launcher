@@ -6,7 +6,8 @@ import secrets
 import pytest
 
 from ensemble_launcher.comm.async_base import AsyncComm
-from ensemble_launcher.comm.messages import Done, IResultBatch, Result
+from ensemble_launcher.comm.messages import Done, IResultBatch, Message, Result
+from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm.nodeinfo import NodeInfo
 
 pytestmark = pytest.mark.core
@@ -76,7 +77,8 @@ def _node_worker(
             await comm.sync_heartbeat_with_child(child_id)
             logger.info(f"Done waiting for child {depth}")
 
-            _, recv_result = await comm.from_children.get()
+            _, frames = await comm.from_children.get()
+            recv_result = Message.from_byte_array(frames[1:])
 
             send_result.data.extend(recv_result.data[0].data)
 
@@ -233,7 +235,8 @@ def _node_worker_req_res(
             p.start()
             await comm.sync_heartbeat_with_child(child_id)
 
-            _, recv_result = await comm.from_children.get()
+            _, frames = await comm.from_children.get()
+            recv_result = Message.from_byte_array(frames[1:])
 
             assert recv_result.message_id is not None, "req_res message should have a UUID"
             send_result.data.extend(recv_result.data[0].data)
@@ -302,32 +305,27 @@ async def test_req_res_dedup():
     await parent_comm.start_monitors()
     await child_comm.start_monitors()
 
-    msg1 = IResultBatch.from_results([Result(data="hello", task_id="t1")])
-    await child_comm.send_message_to_parent(msg1)
-    await asyncio.sleep(0.2)
+    def _take(item):
+        _, frames = item
+        sender, msg = decode_identity(frames[0])[1], Message.from_byte_array(frames[1:])
+        return sender, msg
 
-    sender, recv1 = await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0)
+    msg1 = IResultBatch.from_results([Result(data="hello", task_id="t1")])
+    assert await child_comm.send_message_to_parent(msg1)
+    sender, recv1 = _take(await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0))
     assert sender == "child"
-    assert recv1 is not None
     assert recv1.message_id is not None
     assert recv1.data[0].data == "hello"
 
-    # Simulate a duplicate by directly dispatching the same raw data again
-    saved_id = recv1.message_id
-    dup_msg = Done()
-    dup_msg.message_id = saved_id
-    assert parent_comm._is_duplicate(dup_msg) is True
-
-    # A new message should not be a duplicate
+    # A resend of the same message (its ACK lost) is ACKed again but not delivered twice:
+    # the connection drops it by its wire id, which is the message's message_id.
+    assert await child_comm.send_message_to_parent(msg1)
     msg2 = IResultBatch.from_results([Result(data="world", task_id="t2")])
-    await child_comm.send_message_to_parent(msg2)
-    await asyncio.sleep(0.2)
-
-    sender, recv2 = await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0)
-    assert sender == "child"
-    assert recv2 is not None
-    assert recv2.message_id != saved_id
+    assert await child_comm.send_message_to_parent(msg2)
+    sender, recv2 = _take(await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0))
+    assert recv2.message_id != recv1.message_id
     assert recv2.data[0].data == "world"
+    assert parent_comm.from_children.empty()
 
     await child_comm.close()
     await parent_comm.close()
@@ -372,9 +370,11 @@ class _FailingParentConn:
 
     def __init__(self):
         self.sent = []
+        self.keys = []
 
-    async def send(self, packed, timeout=None):
+    async def send(self, packed, timeout=None, key=None):
         self.sent.append(packed)
+        self.keys.append(key)
         return False
 
 
@@ -408,6 +408,7 @@ async def test_send_retries_reuse_message_id():
     # Every attempt is the same packed message, so the receiver can dedup on message_id.
     assert msg.message_id is not None
     assert all(packed is conn.sent[0] for packed in conn.sent)
+    assert conn.keys == [msg.message_id] * 3  # the same wire id: the peer forwards it once
 
 
 @pytest.mark.asyncio

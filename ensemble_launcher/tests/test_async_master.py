@@ -557,6 +557,11 @@ class _ChildInfo:
     secret_id = "s"
 
 
+def _item(sender, msg):
+    """``msg`` as the connection puts it on a comm queue: ``("data", [identity, *frames])``."""
+    return ("data", [f"{sender}:secret".encode(), *msg.to_byte_array()])
+
+
 class _RecoveryComm:
     """Just enough comm for recovery, teardown and child messages (``from_children``)."""
 
@@ -617,7 +622,7 @@ async def _close(m, sched):
 async def _survivor_finishes_and_stop_path_returns(m, sched, cid):
     """The surviving child finishes and sends Done; the stop path's wait must return."""
     sched.finish_tasks(sched.tasks.assigned_to(sched.state.children[cid].wid))
-    m._comm.from_children.put_nowait((cid, Done()))
+    m._comm.from_children.put_nowait(_item(cid, Done()))
     await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
 
@@ -691,7 +696,7 @@ async def test_done_while_holding_tasks_fails_them_and_stop_does_not_wait():
     held = {h for c in sched.state.children.values() for h in sched.tasks.assigned_to(c.wid).tolist()}
     assert held
     for cid in sched.state.children:
-        m._comm.from_children.put_nowait((cid, Done()))
+        m._comm.from_children.put_nowait(_item(cid, Done()))
     await asyncio.wait_for(m._wait_for_children_done(), timeout=5)
 
     assert all(
@@ -730,10 +735,10 @@ async def test_done_and_its_results_in_either_order(done_first):
     uids, batch = _results_of(sched, child)
     done = Done(nresults=len(uids))
     first, second = (done, batch) if done_first else (batch, done)
-    m._comm.from_children.put_nowait((cid, first))
+    m._comm.from_children.put_nowait(_item(cid, first))
     await asyncio.sleep(0.05)
     assert child.state is ChildState.RUNNING  # one of the two is still missing
-    m._comm.from_children.put_nowait((cid, second))
+    m._comm.from_children.put_nowait(_item(cid, second))
     await asyncio.sleep(0.05)
 
     assert child.state is ChildState.SUCCESS
@@ -749,7 +754,7 @@ async def test_done_whose_results_never_arrive_finishes_after_the_timeout():
     m, sched = await _recovery_master(restart=False, send_retries=1, send_timeout=0.1)
     cid, child = next(iter(sched.state.children.items()))
     held = set(sched.tasks.assigned_to(child.wid).tolist())
-    m._comm.from_children.put_nowait((cid, Done(nresults=3)))
+    m._comm.from_children.put_nowait(_item(cid, Done(nresults=3)))
     await asyncio.sleep(0.05)
     assert child.state is ChildState.RUNNING
     await asyncio.sleep(0.2)
@@ -769,12 +774,33 @@ async def test_queued_task_requests_count_once_with_the_latest():
     calls = []
     sched.request = lambda child_id, n: calls.append((child_id, n)) or 0
     for n in (1, 2, 3):
-        m._comm.from_children.put_nowait((cid, TaskRequest(ntasks=n)))
+        m._comm.from_children.put_nowait(_item(cid, TaskRequest(ntasks=n)))
     await asyncio.sleep(0.05)
     assert calls == [(cid, 3)]
-    m._comm.from_children.put_nowait((cid, TaskRequest(ntasks=7)))
+    m._comm.from_children.put_nowait(_item(cid, TaskRequest(ntasks=7)))
     await asyncio.sleep(0.05)
     assert calls == [(cid, 3), (cid, 7)]
+    await _close(m, sched)
+
+
+@pytest.mark.asyncio
+async def test_child_consumer_serves_clients_and_drops_unknown_senders():
+    """from_children carries everything the server receives: a ClusterClient's TaskUpdate
+    is routed with the client's full id; a sender that is neither a child nor a client is
+    dropped."""
+    m, sched = await _recovery_master(restart=False)
+    routed = []
+
+    async def route(update, client_id=None):
+        routed.append((update.ntasks, client_id))
+
+    m._route_tasks = route
+    update = TaskUpdate.from_tasks([Task(task_id="c0", nnodes=1, ppn=1, executable="echo")])
+    m._comm.from_children.put_nowait(_item("client-abc", update))
+    m._comm.from_children.put_nowait(_item("main.w9", Done(nresults=1)))  # not a child of ours
+    await asyncio.sleep(0.05)
+    assert routed == [(1, "client-abc:secret")]
+    assert all(c.state is ChildState.RUNNING for c in sched.state.children.values())
     await _close(m, sched)
 
 if __name__ == "__main__":

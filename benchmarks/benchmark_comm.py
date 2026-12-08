@@ -7,9 +7,11 @@ import os
 import statistics
 import time
 
+from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm import (
     AsyncComm,
     IResultBatch,
+    Message,
     NodeInfo,
     Result,
     Stop,
@@ -88,13 +90,15 @@ async def _child_async(
     while time.monotonic() < end:
         counter += 1
         await comm.send_message_to_parent(msg)
-        msg = await comm.from_parent.get()
+        _, frames = await comm.from_parent.get()
+        msg = Message.from_byte_array(frames[1:])
+        msg.message_id = None  # sent back as a new message, not a resend
         await asyncio.sleep(dt)
         if counter % 100 == 0:
             logger.info(f"[{child_id}] Sent/recv {counter} messages")
 
     logger.info(f"[{child_id}] Waiting for stop")
-    while not isinstance(await comm.from_parent.get(), Stop):
+    while not isinstance(Message.from_byte_array((await comm.from_parent.get())[1][1:]), Stop):
         pass
     logger.info(f"[{child_id}] Received stop")
     await comm.close()
@@ -274,7 +278,10 @@ async def main(
             tic = time.perf_counter()
             for _ in children_ids:  # one message per child, in arrival order
                 try:
-                    child_id, msg = await asyncio.wait_for(comm.from_children.get(), 2.0)
+                    _, frames = await asyncio.wait_for(comm.from_children.get(), 2.0)
+                    child_id = decode_identity(frames[0])[1]
+                    msg = Message.from_byte_array(frames[1:])
+                    msg.message_id = None  # echoed as a new message, not a resend
                 except asyncio.TimeoutError:
                     continue
                 await comm.send_message_to_child(child_id=child_id, msg=msg)

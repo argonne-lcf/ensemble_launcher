@@ -67,12 +67,16 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    **Connections are a front end plus an `IOProcess`, joined by one two-way queue.**
    `AsyncConnection` (and `ServerConnection` / `ClientConnection`, the ZMQ router/dealer and MP
    classes) is only the API: each side holds one end of the queue (`put_nowait` reaches the
-   other end's `get`); `send` puts `("send", req_id, target, timeout, frames)` and awaits
+   other end's `get`); `send(..., key=None)` puts `("send", req_id, target, timeout, key, frames)` and awaits
    `("sent", req_id, ok)`; `recv` reads `("data", frames)` the IOProcess put; `add/remove_expected_remote` and `set_unknown_sender_validator`
    become `("control", ...)` items. **All ACK handling lives in the `IOProcess`**
    (`comm/pipe/io_process.py`; the per-transport subclasses in `zmq/io_process.py` /
-   `mp/io_process.py` hold the socket code): its receive loop verifies the sender, ACKs at once and forwards; its
-   sends assign msg ids and wait for the peer's ACK with the timeout. The IOProcess runs on the
+   `mp/io_process.py` hold the socket code): its receive loop verifies the sender (the rules live on the front end and reach the
+   IOProcess at construction or as control items; only with `req_res`), ACKs at once and
+   forwards; its sends wait for the peer's ACK with the timeout. **Wire msg ids are 16
+   bytes**: the send's `key`, or random. A resend passes the same key (comm passes
+   `msg.message_id`), and the receiving IOProcess remembers `(sender, msg id)` (LRU, 10 000):
+   a resend is ACKed again but not forwarded. That is the only duplicate check. The IOProcess runs on the
    caller's loop (`LocalIOQueue.pair()`: two cross-wired `asyncio.Queue`s), or with
    `io_process=True` + `req_res=True` on a ZMQ connection, in its own spawned process
    (`SocketIOQueue(send_path, recv_path, bind)` on each side: one Unix stream socket per path,
@@ -84,7 +88,9 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    **Fast path:** every queue takes `routes={kind: asyncio.Queue}`; received items of a routed
    kind land in that queue already decoded and never reach `get()` (`SocketIOQueue` routes in
    `buffer_updated` by the kind frame, `LocalIOQueue` on the peer's put, `ZMQIOQueue` inside
-   `get()`). The front end routes `"data"` to `_msg_queue` (`recv()` returns `item[1]`), so
+   `get()`). The front end routes `"data"` to the queue given to `open(routes=...)`, by default its
+   own `_msg_queue` (`recv()` returns `item[1]`; a connection opened with a route is not read
+   with `recv()`), so
    `_listen` only sees `"sent"` / `"ready"` and IOProcess death; the IOProcess routes `"send"`
    to `IOProcess.send_requests` (its `_send_loop`), so `_input_loop` only sees `"control"`), so
    a busy event loop can't delay ACKs -- the 2048-node failure in #69. `LauncherConfig.comm_io_process`
@@ -236,14 +242,21 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    for `all_done` (every child terminal: SUCCESS on `Done`, or FAILED), so it never waits on
    a failed child.
 
-   **One queue per source, no reliance on order.** Comm puts every message on one of three
-   queues: `comm.from_children` (`(child_id, msg)`), `comm.from_parent` (`msg`) and
-   `comm.from_clients` (`(client id, msg)`). There is no per-type routing queue. Each has one
-   consumer per node, which matches on `msg.MSG_TYPE_ID`: the master's
+   **One queue per connection, no reliance on order.** Comm has two queues, and each is a
+   connection's `"data"` route: `comm.from_parent` (the parent connection) and
+   `comm.from_children` (the data server: children **and** ClusterClients). Comm has no
+   receive loop and decodes nothing: items are what the connection makes,
+   `("data", [sender identity, *message frames])`, verified and deduplicated (`req_res`).
+   A removed child is dropped from the server's expected remotes (`update_node_info`). Each
+   queue has one consumer per node, which decodes (`decode_identity(frames[0])`,
+   `Message.from_byte_array(frames[1:])`) and matches on `msg.MSG_TYPE_ID`: the master's
    `_child_message_monitor` (`IResultBatch` -> `queue_result`, `Status`, `Done`, work
    stealing's `TaskRequest`, of which only the latest queued counts: `_serve_task_request`
-   via `call_soon`), `_parent_message_monitor` on both nodes (`TaskUpdate`, `Stop` ->
-   `_parent_stop`, `NodeUpdate`), and the client monitors. **No message order is
+   via `call_soon`; a sender with no child record and the `client-` prefix is a
+   ClusterClient, whose `TaskUpdate` is routed with its full id; anyone else is dropped),
+   `_parent_message_monitor` on both nodes (`TaskUpdate`, `Stop` -> `_parent_stop`,
+   `NodeUpdate`), and the worker's `_client_request_handler` (cluster mode; a worker has no
+   children, so only `client-` senders). **No message order is
    guaranteed** (no ACKs without `req_res`; resends; windows > 1), so no consumer may rely
    on one:
    - `Done` carries `nresults`, the result rows the child sent up (counted by its parent
@@ -253,7 +266,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
      `send_retries * send_timeout` after the `Done`. Don't go back to "Done means SUCCESS":
      results still on the way had their tasks failed.
    - The handshake (`_sync_with_parent`, bin packing's `_receive_first_task_update`) takes
-     messages off `from_parent` until the one it needs and keeps the others on
+     messages off `from_parent` until the one it needs and keeps the others, decoded, on
      `_early_from_parent`, which the parent consumer handles first.
 
    **Child failure: one trigger, one handler.** Only the HB process declares a child dead:

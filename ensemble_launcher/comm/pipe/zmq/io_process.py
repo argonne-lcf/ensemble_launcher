@@ -95,19 +95,19 @@ class ZMQRouterIOProcess(IOProcess):
     async def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
-        msg_id: Optional[int] = None,
+        msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
     ) -> bool:
         """Send frames via ZMQ Router.
 
-        Sends: [target_id, identity_frame, msg_id(8B)?, *data_frames]
+        Sends: [target_id, identity_frame, msg_id(16B)?, *data_frames]
         """
         identity_frame = f"{self._identity}:{self._secret_id}".encode()
         if msg_id is not None:
             frames = [
                 target_id.encode(),
                 identity_frame,
-                msg_id.to_bytes(8, "big"),
+                msg_id,
             ]
         else:
             frames = [target_id.encode(), identity_frame]
@@ -126,7 +126,7 @@ class ZMQRouterIOProcess(IOProcess):
     async def _raw_recv(self) -> List[bytes]:
         """Receive frames via ZMQ Router.
 
-        Returns: [dealer_routing_id, msg_id(8B)?, *data_frames]
+        Returns: [dealer_routing_id, msg_id(16B)?, *data_frames]
         ZMQ prepends the dealer's routing id automatically.
         """
         return await self._socket.recv_multipart()
@@ -236,15 +236,15 @@ class ZMQDealerIOProcess(IOProcess):
     async def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
-        msg_id: Optional[int] = None,
+        msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
     ) -> bool:
         """Send frames via ZMQ Dealer.
 
-        Sends: [msg_id(8B)?, *data_frames]
+        Sends: [msg_id(16B)?, *data_frames]
         """
         if msg_id is not None:
-            frames = [msg_id.to_bytes(8, "big")]
+            frames = [msg_id]
         else:
             frames = []
         if isinstance(data, list):
@@ -257,7 +257,7 @@ class ZMQDealerIOProcess(IOProcess):
     async def _raw_recv(self) -> List[bytes]:
         """Receive frames via ZMQ Dealer.
 
-        Returns: [identity_frame, msg_id(8B)?, *data_frames]
+        Returns: [identity_frame, msg_id(16B)?, *data_frames]
         ZMQ strips the routing id; the first frame is the sender's identity.
         """
         return await self._socket.recv_multipart()

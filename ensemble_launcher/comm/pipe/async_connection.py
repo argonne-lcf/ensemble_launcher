@@ -27,8 +27,6 @@ from .io_process import (
     SenderRule,
     decode_identity,
     start_io_process,
-    verify_client_sender,
-    verify_server_sender,
 )
 
 T = TypeVar("T", bound="AsyncConnectionState")
@@ -85,6 +83,7 @@ class AsyncConnection(ABC):
         self._req_res = req_res
         self._io_process = io_process
         self._msg_queue: asyncio.Queue = None
+        self._data_route: Optional[asyncio.Queue] = None  # where ("data", frames) lands
         self._loop: asyncio.AbstractEventLoop = None
         self._loop_thread: threading.Thread = None
         self.logger = None
@@ -129,7 +128,10 @@ class AsyncConnection(ABC):
     #  Open / close                                                        #
     # ------------------------------------------------------------------ #
 
-    async def open(self) -> None:
+    async def open(self, routes: Optional[Dict[str, asyncio.Queue]] = None) -> None:
+        """Start the IOProcess. ``routes`` (default ``{"data": <this connection's queue>}``)
+        say where received items land: give your own queue to get ``("data", frames)``
+        items on it directly (``recv()`` then reads nothing)."""
         self._loop = asyncio.get_running_loop()
         self._msg_queue = asyncio.Queue()
         self._pending = {}
@@ -137,17 +139,19 @@ class AsyncConnection(ABC):
             name=f"connection-{self.identity}",
             subdir="connections",
         )
+        routes = routes or {"data": self._msg_queue}
+        self._data_route = routes["data"]
         io = self._make_io()
         self._peer_liveness = bool(io.provides_peer_liveness)
         self.peer_connected, self.peer_lost = asyncio.Event(), asyncio.Event()
         if self.out_of_process:
             self._proc, self._q, self._io_paths = await start_io_process(
-                io, routes={"data": self._msg_queue}  # data skips _listen
+                io, routes=routes  # data skips _listen
             )
         else:
             io.logger = self.logger
             self._q, io_q = LocalIOQueue.pair(
-                a_routes={"data": self._msg_queue},  # data skips _listen
+                a_routes=routes,  # data skips _listen
                 b_routes={"send": io.send_requests},  # sends skip _input_loop
             )
             await self._q.open()
@@ -230,7 +234,7 @@ class AsyncConnection(ABC):
 
     async def _listen(self) -> None:
         """Send results resolve their futures; out of process, also notice the IOProcess
-        dying. Received messages don't pass here: the queue routes them to ``_msg_queue``."""
+        dying. Received messages don't pass here: the queue routes them to the data route."""
         timeout = 1.0 if self._proc is not None else None
         while True:
             item = await self._q.get(timeout=timeout)
@@ -241,7 +245,7 @@ class AsyncConnection(ABC):
                 continue
             kind = item[0]
             if kind == "data":  # only from a queue that doesn't route data
-                self._msg_queue.put_nowait(item)
+                self._data_route.put_nowait(item)
             elif kind == "sent":
                 fut = self._pending.pop(item[1], None)
                 if fut is not None and not fut.done():
@@ -283,10 +287,16 @@ class AsyncConnection(ABC):
         return item[1]  # ("data", frames)
 
     async def send(
-        self, msg: Union[bytes, List[bytes]], target_id: Optional[str] = None, timeout: float = 5.0
+        self,
+        msg: Union[bytes, List[bytes]],
+        target_id: Optional[str] = None,
+        timeout: float = 5.0,
+        key: Optional[bytes] = None,
     ) -> bool:
         """Send ``msg``; with req_res, True once the peer ACKed it within ``timeout``. The
-        IOProcess does the send and the ACK wait; this only waits for its answer."""
+        IOProcess does the send and the ACK wait; this only waits for its answer. ``key``
+        (16 bytes) is the wire msg id: pass the same key when resending the same message, and
+        the peer forwards it only once."""
         if self._q is None or not self._is_open:
             if self.logger is not None:
                 self.logger.warning(f"{self.identity}: send on a closed connection")
@@ -296,7 +306,7 @@ class AsyncConnection(ABC):
         fut = self._loop.create_future()
         self._pending[req_id] = fut
         frames = msg if isinstance(msg, list) else [msg]
-        self._q.put_nowait(("send", req_id, target_id, timeout, frames))
+        self._q.put_nowait(("send", req_id, target_id, timeout, key, frames))
         return await fut
 
     def _control(self, op: str, *args) -> None:
@@ -342,10 +352,6 @@ class AsyncConnection(ABC):
     @classmethod
     @abstractmethod
     def set_state(cls, state: AsyncConnectionState) -> "AsyncConnection":
-        pass
-
-    @abstractmethod
-    def verify_sender(self, sender_id, sender_secret) -> bool:
         pass
 
 
@@ -399,13 +405,6 @@ class ServerConnection(AsyncConnection):
             else:
                 self._control("set_rule", validator)
 
-    def verify_sender(
-        self, sender_id: str, sender_secret: Optional[str] = None
-    ) -> bool:
-        return verify_server_sender(
-            self._expected_remotes, self._unknown_sender_validator, sender_id, sender_secret
-        )
-
 
 class ClientConnection(AsyncConnection):
     def __init__(
@@ -438,13 +437,6 @@ class ClientConnection(AsyncConnection):
     @property
     def remote_secret_id_value(self) -> Optional[str]:
         return self._remote_secret_id
-
-    def verify_sender(
-        self, sender_id: str, sender_secret: Optional[str] = None
-    ) -> bool:
-        return verify_client_sender(
-            self._remote_identity, self._remote_secret_id, sender_id, sender_secret
-        )
 
 
 __all__ = [

@@ -1,4 +1,5 @@
 import asyncio
+import os
 import multiprocessing as mp
 import uuid
 
@@ -624,6 +625,50 @@ async def test_expected_remotes_change_after_open(io_process):
     server.remove_expected_remote(cli_id)
     await asyncio.sleep(0.2)
     assert await client.send(b"after", timeout=0.3) is False
+    await _close_pair(server, client)
+
+
+@pytest.mark.asyncio
+async def test_a_resend_with_the_same_key_is_acked_but_forwarded_once(io_process):
+    """A sender resends when an ACK is lost: same key, same wire id. The receiving IOProcess
+    ACKs it again (so the sender's wait ends) but forwards it only once."""
+    server, client = await _open_zmq_pair(req_res=True, io_process=io_process)
+    key = os.urandom(16)
+    assert await client.send(b"once", timeout=5.0, key=key) is True
+    assert await client.send(b"once", timeout=5.0, key=key) is True  # ACKed again
+    assert await client.send(b"other", timeout=5.0, key=os.urandom(16)) is True
+    assert await client.send(b"no key", timeout=5.0) is True  # a random wire id
+    assert await client.send(b"no key", timeout=5.0) is True  # another one: not a resend
+    got = [(await server.recv(timeout=5.0))[-1] for _ in range(4)]
+    assert got == [b"once", b"other", b"no key", b"no key"]
+    with pytest.raises(asyncio.TimeoutError):
+        await server.recv(timeout=0.3)  # the resend was not forwarded
+    await _close_pair(server, client)
+
+
+@pytest.mark.asyncio
+async def test_open_with_a_route_delivers_items_there(io_process):
+    """``open(routes=...)``: received items land on the given queue, as the connection makes
+    them -- ("data", [sender identity, *frames]) -- and recv() gets nothing."""
+    srv_id, srv_secret, cli_id, cli_secret = _unique_ids()
+    inbox = asyncio.Queue()
+    server = AsyncZMQRouterConnection(
+        identity=srv_id, secret_id=srv_secret, address="127.0.0.1:0",
+        expected_remotes={cli_id: cli_secret}, req_res=True, io_process=io_process,
+    )  # fmt: skip
+    await server.open(routes={"data": inbox})
+    client = AsyncZMQDealerConnection(
+        identity=cli_id, secret_id=cli_secret, remote_address=server.address,
+        remote_identity=srv_id, remote_secret_id=srv_secret, req_res=True,
+    )  # fmt: skip
+    await client.open()
+    await asyncio.sleep(0.1)
+    assert await client.send([b"a", b"b"], timeout=5.0) is True
+    kind, frames = await asyncio.wait_for(inbox.get(), 5.0)
+    assert kind == "data" and bytes(frames[0]) == f"{cli_id}:{cli_secret}".encode()
+    assert [bytes(f) for f in frames[1:]] == [b"a", b"b"]
+    with pytest.raises(asyncio.TimeoutError):
+        await server.recv(timeout=0.2)
     await _close_pair(server, client)
 
 

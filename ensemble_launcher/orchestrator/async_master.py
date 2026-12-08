@@ -18,6 +18,7 @@ from ensemble_launcher.comm import (
     NodeInfo,
     transport_registry,
 )
+from ensemble_launcher.comm.pipe import decode_identity
 from ensemble_launcher.comm.messages import (
     Done,
     IResultBatch,
@@ -128,7 +129,6 @@ class AsyncMaster(Node):
         # it sent minus rows received. 0 means its Done and all its results are in.
         self._nresults_to_parent = 0
         self._results_owed: Dict[str, int] = defaultdict(int)
-        self._client_monitor_task: Optional[asyncio.Task] = None
         self._reporting_task: asyncio.Task = None
         self._stop_signal_received = asyncio.Event()
 
@@ -363,10 +363,6 @@ class AsyncMaster(Node):
         if self.parent:
             # Every sub-master takes its parent's messages (tasks, Stop), in every mode.
             self._task_update_task = asyncio.create_task(self._parent_message_monitor())
-        if self._config.cluster:
-            self._client_monitor_task = asyncio.create_task(
-                self._client_request_monitor()
-            )
         # Results go out as they arrive: one sender for the parent (the root keeps its
         # parent outbox as the run's results), and one per client as clients appear.
         if self.parent:
@@ -639,7 +635,12 @@ class AsyncMaster(Node):
                         f"{self.node_id}: Parent died while waiting for "
                         f"{[c.__name__ for c in classes]}"
                     )
-                msg = get.result()
+                _, frames = get.result()
+                try:
+                    msg = Message.from_byte_array(frames[1:])  # frames[0]: the parent's identity
+                except Exception as e:
+                    self.logger.error(f"{self.node_id}: bad message from parent dropped: {e}")
+                    continue
                 if msg.MSG_TYPE_ID in wanted:
                     return msg
                 self._early_from_parent.append(msg)
@@ -876,25 +877,6 @@ class AsyncMaster(Node):
                 self.logger.info(f"Checkpoint loop failed with error {e}")
                 await asyncio.sleep(0.1)
 
-    async def _client_request_monitor(self) -> None:
-        """Cluster mode: the one consumer of messages from ClusterClients."""
-        while True:
-            client_id, msg = await self._comm.from_clients.get()
-            try:
-                match msg.MSG_TYPE_ID:
-                    case TaskUpdate.MSG_TYPE_ID:
-                        self._total_received += msg.ntasks
-                        self.logger.info(
-                            f"Received TaskUpdate from client. Total tasks: {self._total_received}"
-                        )
-                        await self._route_tasks(msg, client_id=client_id)
-                    case _:
-                        self.logger.warning(
-                            f"{self.node_id}: unexpected {type(msg).__name__} from {client_id}"
-                        )
-            except Exception as e:
-                self.logger.error(f"Client message from {client_id} failed: {e}")
-
     def _send_result_batch(self, dest_id: str, msg: IResultBatch, retries: int = 1):
         """Return the send coroutine for an IResultBatch bound for `dest_id`."""
         if dest_id.startswith("client-"):
@@ -1017,14 +999,15 @@ class AsyncMaster(Node):
         return True
 
     async def _parent_message_monitor(self) -> None:
-        """The one consumer of the parent's messages: first those the handshake kept, then
-        ``comm.from_parent``."""
+        """The one consumer of the parent's messages: first those the handshake kept (already
+        decoded), then ``comm.from_parent``, decoded here."""
         while True:
-            if self._early_from_parent:
-                msg = self._early_from_parent.pop(0)
-            else:
-                msg = await self._comm.from_parent.get()
+            msg = self._early_from_parent.pop(0) if self._early_from_parent else None
+            if msg is None:
+                _, frames = await self._comm.from_parent.get()
             try:
+                if msg is None:
+                    msg = Message.from_byte_array(frames[1:])  # frames[0]: the parent's identity
                 match msg.MSG_TYPE_ID:
                     case TaskUpdate.MSG_TYPE_ID:
                         await self._route_tasks(msg)
@@ -1038,19 +1021,43 @@ class AsyncMaster(Node):
                         )
             except Exception as e:
                 self.logger.error(
-                    f"{self.node_id}: handling {type(msg).__name__} from parent failed: {e}",
+                    f"{self.node_id}: handling {type(msg).__name__ if msg else 'a message'} "
+                    f"from parent failed: {e}",
                     exc_info=True,
                 )
 
     async def _child_message_monitor(self) -> None:
-        """The one consumer of every message from every child, in arrival order. A child
-        sends Done only after all its results were delivered, so its results are always
-        handled before its Done."""
+        """The one consumer of ``comm.from_children``: everything this node's server
+        receives, from its children and from ClusterClients. Decodes each message and tells
+        them apart by sender. No order is relied on (see Done)."""
         while True:
-            child_id, msg = await self._comm.from_children.get()
+            _, frames = await self._comm.from_children.get()
+            try:
+                full_id, child_id, _ = decode_identity(frames[0])
+                msg = Message.from_byte_array(frames[1:])
+            except Exception as e:
+                self.logger.error(f"{self.node_id}: bad message from below dropped: {e}")
+                continue
             child = self._scheduler.state.children.get(child_id)
             if child is None:
-                self.logger.debug(f"{self.node_id}: dropping {type(msg).__name__} from removed {child_id}")
+                if child_id.startswith("client-"):  # a ClusterClient: it only submits tasks
+                    try:
+                        if msg.MSG_TYPE_ID == TaskUpdate.MSG_TYPE_ID:
+                            self._total_received += msg.ntasks
+                            self.logger.info(
+                                f"Received TaskUpdate from client. Total tasks: {self._total_received}"
+                            )
+                            await self._route_tasks(msg, client_id=full_id)
+                        else:
+                            self.logger.warning(
+                                f"{self.node_id}: unexpected {type(msg).__name__} from {child_id}"
+                            )
+                    except Exception as e:
+                        self.logger.error(f"Client message from {full_id} failed: {e}")
+                else:
+                    self.logger.debug(
+                        f"{self.node_id}: dropping {type(msg).__name__} from removed {child_id}"
+                    )
                 continue
             try:
                 match msg.MSG_TYPE_ID:
@@ -1323,14 +1330,6 @@ class AsyncMaster(Node):
                 await self._checkpoint_write
             except Exception:
                 pass
-
-        if self._client_monitor_task and not self._client_monitor_task.done():
-            self._client_monitor_task.cancel()
-            try:
-                await self._client_monitor_task
-            except asyncio.CancelledError:
-                pass
-            self.logger.info("Stopped client monitor task")
 
         if self._task_update_task:
             self._task_update_task.cancel()

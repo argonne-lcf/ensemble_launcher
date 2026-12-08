@@ -1,5 +1,4 @@
 import asyncio
-import collections
 import multiprocessing
 import queue
 import time
@@ -73,12 +72,6 @@ class AsyncCommState(BaseModel):
         return cls.model_validate(raw)
 
 
-def _decode_identity(raw: bytes) -> Tuple[str, str, Optional[str]]:
-    full_id = raw.decode()
-    parts = full_id.split(":", 1)
-    return full_id, parts[0], parts[1] if len(parts) > 1 else None
-
-
 def _encode_identity(node_id: str, secret_id: str) -> str:
     return f"{node_id}:{secret_id}"
 
@@ -120,8 +113,6 @@ class AsyncComm:
         # `retries`. Kept as the default callers opt into, and carried through checkpoints.
         self._send_retries = send_retries
         self._send_timeout = send_timeout
-        self._seen_message_ids: collections.OrderedDict = collections.OrderedDict()
-        self._seen_message_ids_max: int = 10000
 
         entry = transport_registry.get(child_transport)
         if entry is None:
@@ -139,19 +130,14 @@ class AsyncComm:
         except TypeError:
             self._hb_transport: AsyncTransport = transport_cls()
 
-        self._recv_queue: asyncio.Queue = asyncio.Queue()
-        self._recv_tasks: Dict[int, asyncio.Task] = {}
-
         self._stop_event = asyncio.Event()
-        # One queue per source, each read by one consumer. No order is guaranteed between
-        # messages (no ACKs without req_res; resends), so consumers never rely on one.
-        self.from_parent: asyncio.Queue = asyncio.Queue()  # msg
-        self.from_children: asyncio.Queue = asyncio.Queue()  # (child_id, msg)
-        self.from_clients: asyncio.Queue = asyncio.Queue()  # (full client id, msg)
-
-        self._parent_monitor_started = False
-        self._child_monitor_started = False
-        self._monitor_tasks: List[asyncio.Task] = []
+        # One queue per connection: each is that connection's route, so received items land
+        # on it as the connection makes them -- ("data", [sender identity, *message frames]),
+        # verified and, with req_res, not a resend -- and are decoded by their one consumer.
+        # from_children takes everything this node's server receives: children and clients.
+        # No order is guaranteed between messages, so consumers never rely on one.
+        self.from_parent: asyncio.Queue = asyncio.Queue()
+        self.from_children: asyncio.Queue = asyncio.Queue()
 
         self.parent_dead_event: Optional[asyncio.Event] = asyncio.Event()
         self._child_dead_events: Dict[str, asyncio.Event] = {}
@@ -232,12 +218,8 @@ class AsyncComm:
             req_res=self._req_res,
         )
         data_server.set_unknown_sender_validator(self._make_client_validator())
-        if id(data_server) not in known_data_conns:
-            if not data_server.is_open:
-                await data_server.open()
-            self._monitor_tasks.append(
-                asyncio.create_task(self._monitor_children_data_conn(data_server))
-            )
+        if id(data_server) not in known_data_conns and not data_server.is_open:
+            await data_server.open(routes={"data": self.from_children})
 
         known_hb_conns = set(id(c) for c in self._hb_transport.get_server_connections())
         hb_server, hb_client = self._hb_transport.create_child_pipe(
@@ -276,6 +258,9 @@ class AsyncComm:
         for child_id in child_ids:
             if child_id not in node_info.children_ids:
                 self._hb_child_ready.pop(child_id, None)
+                # Its data connection no longer expects it (req_res: its messages are dropped).
+                for conn in self._data_transport.get_server_connections():
+                    conn.remove_expected_remote(child_id)
                 self._child_dead_events.pop(child_id, None)
                 self._child_generation.pop(child_id, None)
                 if self._hb_control_queue is not None:
@@ -288,16 +273,6 @@ class AsyncComm:
     def _assign_message_id(self, msg: Message) -> None:
         if self._req_res and msg.message_id is None:
             msg.message_id = uuid.uuid4().bytes
-
-    def _is_duplicate(self, msg: Message) -> bool:
-        if not self._req_res or msg.message_id is None:
-            return False
-        if msg.message_id in self._seen_message_ids:
-            return True
-        self._seen_message_ids[msg.message_id] = None
-        if len(self._seen_message_ids) > self._seen_message_ids_max:
-            self._seen_message_ids.popitem(last=False)
-        return False
 
     async def _send_with_retry(
         self,
@@ -338,10 +313,7 @@ class AsyncComm:
     async def start_monitors(self, **kwargs):
 
         if self._parent_conn is not None and not self._parent_conn.is_open:
-            await self._parent_conn.open()
-            self._monitor_tasks.append(
-                asyncio.create_task(self._monitor_parent_data_conn())
-            )
+            await self._parent_conn.open(routes={"data": self.from_parent})
         if self._node_info.parent_id is not None:
             self.logger.info(
                 f"{self._node_info.node_id}: Connected to parent at {self.parent_address}"
@@ -355,12 +327,9 @@ class AsyncComm:
                 req_res=self._req_res,
             )
             if not data_conn.is_open:
-                await data_conn.open()
+                await data_conn.open(routes={"data": self.from_children})
                 self.logger.info(
                     f"{self._node_info.node_id}: Data server connection bound to {self.my_address}"
-                )
-                self._monitor_tasks.append(
-                    asyncio.create_task(self._monitor_children_data_conn(data_conn))
                 )
         except NotImplementedError:
             pass
@@ -552,90 +521,6 @@ class AsyncComm:
         return conns[0].address if conns else None
 
     # ------------------------------------------------------------------ #
-    # Deserialization + dispatch                                          #
-    # ------------------------------------------------------------------ #
-
-    async def _deserialize_and_dispatch_parent(
-        self, raw_data: list, loop: asyncio.AbstractEventLoop, parent_id: str
-    ) -> None:
-        try:
-            msg = Message.from_byte_array(raw_data[1:])
-            if self._is_duplicate(msg):
-                self.logger.debug(
-                    f"{self._node_info.node_id}: Dropping duplicate {msg.message_id} from parent"
-                )
-                return
-            self.from_parent.put_nowait(msg)
-        except Exception as e:
-            self.logger.warning(
-                f"{self._node_info.node_id}: Failed to deserialize message from parent: {e}"
-            )
-
-    async def _deserialize_and_dispatch_child(self, raw_data: list) -> None:
-        full_id, sender_id, _ = _decode_identity(raw_data[0])
-        try:
-            msg = Message.from_byte_array(raw_data[1:])
-            if self._is_duplicate(msg):
-                self.logger.debug(
-                    f"{self._node_info.node_id}: Dropping duplicate {msg.message_id} from child {sender_id}"
-                )
-                return
-            if sender_id.startswith("client-"):
-                self.from_clients.put_nowait((full_id, msg))
-                self.logger.debug(
-                    f"{self._node_info.node_id}: Queued client message from {full_id}: {type(msg).__name__}"
-                )
-                return
-            if sender_id not in self._hb_child_ready:  # not (or no longer) a child of ours
-                self.logger.debug(
-                    f"{self._node_info.node_id}: Dropping {type(msg).__name__} from unknown child {sender_id}"
-                )
-                return
-            self.from_children.put_nowait((sender_id, msg))
-        except Exception as e:
-            self.logger.warning(
-                f"{self._node_info.node_id}: Failed to deserialize message from child {sender_id}: {e}"
-            )
-
-    # ------------------------------------------------------------------ #
-    # Monitors                                                            #
-    # ------------------------------------------------------------------ #
-
-    async def _monitor_parent_data_conn(self) -> None:
-        if self._parent_conn is None:
-            return
-        self._parent_monitor_started = True
-        parent_id = self._node_info.parent_id
-        loop = asyncio.get_running_loop()
-        failures = 0
-        while not self._stop_event.is_set():
-            try:
-                raw_data = await self._parent_conn.recv()
-                failures = 0
-                asyncio.create_task(
-                    self._deserialize_and_dispatch_parent(raw_data, loop, parent_id)
-                )
-            except Exception as e:
-                failures += 1
-                self.logger.warning(
-                    f"{self._node_info.node_id}: Error receiving from parent failed {failures} times: {e}"
-                )
-                await asyncio.sleep(0.01)
-
-    async def _monitor_children_data_conn(self, conn: AsyncConnection) -> None:
-        self._child_monitor_started = True
-        while not self._stop_event.is_set():
-            try:
-                raw_data = await conn.recv()
-                asyncio.create_task(self._deserialize_and_dispatch_child(raw_data))
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                self.logger.warning(
-                    f"{self._node_info.node_id}: Error dispatching child message: {e}"
-                )
-
-    # ------------------------------------------------------------------ #
     # Send / recv                                                         #
     # ------------------------------------------------------------------ #
 
@@ -650,7 +535,9 @@ class AsyncComm:
             packed = msg.to_byte_array()
 
             async def _do_send():
-                return await self._parent_conn.send(packed, timeout=self._send_timeout)
+                return await self._parent_conn.send(
+                    packed, timeout=self._send_timeout, key=msg.message_id
+                )
 
             success = await self._send_with_retry(
                 _do_send, f"send {type(msg).__name__} to parent", retries=retries
@@ -693,7 +580,9 @@ class AsyncComm:
                 )
 
             async def _do_send():
-                return await conn.send(packed, target_id, timeout=self._send_timeout)
+                return await conn.send(
+                    packed, target_id, timeout=self._send_timeout, key=msg.message_id
+                )
 
             success = await self._send_with_retry(
                 _do_send,
@@ -783,20 +672,6 @@ class AsyncComm:
 
     async def close(self):
         self._stop_event.set()
-
-        for t in self._recv_tasks.values():
-            if not t.done():
-                t.cancel()
-        if self._recv_tasks:
-            await asyncio.gather(*self._recv_tasks.values(), return_exceptions=True)
-        self._recv_tasks.clear()
-
-        for t in self._monitor_tasks:
-            if not t.done():
-                t.cancel()
-        if self._monitor_tasks:
-            await asyncio.gather(*self._monitor_tasks, return_exceptions=True)
-        self._monitor_tasks.clear()
 
         if self._hb_watcher_task is not None and not self._hb_watcher_task.done():
             self._hb_watcher_task.cancel()
