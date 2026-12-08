@@ -11,7 +11,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The hooks in .pre-commit-config.yaml, so a commit made without `pre-commit install` is still
+  # checked. The tests start only if it passes.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: Install pre-commit
+        run: pip install pre-commit
+
+      - name: Run every hook on every file
+        run: pre-commit run --all-files --show-diff-on-failure
+
   core-tests:
+    needs: lint
     name: core-tests (py${{ matrix.python-version }}, io-process=${{ matrix.comm-io-process }})
     runs-on: ubuntu-latest
     strategy:
