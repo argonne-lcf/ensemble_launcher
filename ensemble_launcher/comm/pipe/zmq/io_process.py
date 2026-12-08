@@ -1,5 +1,6 @@
 """The ZMQ IOProcesses: ROUTER / DEALER sockets, their options and frame layouts."""
 
+import asyncio
 from typing import List, Optional, Union
 
 from ..io_process import IOProcess
@@ -88,36 +89,25 @@ class ZMQRouterIOProcess(IOProcess):
             self._context.term()
             self._context = None
 
-    async def _raw_send(
+    def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
         msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
-    ) -> bool:
-        """Send frames via ZMQ Router.
+    ) -> asyncio.Future:
+        """Send frames via ZMQ Router; pyzmq's future (it tries the send at once, so it is
+        usually already done).
 
         Sends: [target_id, identity_frame, msg_id(16B)?, *data_frames]
         """
-        identity_frame = f"{self._identity}:{self._secret_id}".encode()
+        frames = [target_id.encode(), f"{self._identity}:{self._secret_id}".encode()]
         if msg_id is not None:
-            frames = [
-                target_id.encode(),
-                identity_frame,
-                msg_id,
-            ]
-        else:
-            frames = [target_id.encode(), identity_frame]
+            frames.append(msg_id)
         if isinstance(data, list):
             frames.extend(data)
         else:
             frames.append(data)
-        try:
-            await self._socket.send_multipart(frames)
-        except Exception:
-            if self._lightweight:
-                return False
-            raise
-        return True
+        return self._socket.send_multipart(frames)
 
     async def _raw_recv(self) -> List[bytes]:
         """Receive frames via ZMQ Router.
@@ -227,26 +217,22 @@ class ZMQDealerIOProcess(IOProcess):
             self._context.term()
             self._context = None
 
-    async def _raw_send(
+    def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
         msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
-    ) -> bool:
-        """Send frames via ZMQ Dealer.
+    ) -> asyncio.Future:
+        """Send frames via ZMQ Dealer; pyzmq's future (see `ZMQRouterIOProcess._raw_send`).
 
         Sends: [msg_id(16B)?, *data_frames]
         """
-        if msg_id is not None:
-            frames = [msg_id]
-        else:
-            frames = []
+        frames = [msg_id] if msg_id is not None else []
         if isinstance(data, list):
             frames.extend(data)
         else:
             frames.append(data)
-        await self._socket.send_multipart(frames)
-        return True
+        return self._socket.send_multipart(frames)
 
     async def _raw_recv(self) -> List[bytes]:
         """Receive frames via ZMQ Dealer.

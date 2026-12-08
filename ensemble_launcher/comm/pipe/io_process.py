@@ -1,8 +1,8 @@
 """The socket half of a connection, joined to its front end by a queue.
 
 An `IOProcess` owns a connection's socket and everything that touches it: the receive loop,
-sender verification, the ACK protocol (sending ACKs for received messages, and waiting for the
-peer's ACK for our own sends, with the timeout) and msg ids. The front end (`AsyncConnection`)
+sender verification, the ACK protocol (sending ACKs for received messages; settling each of our
+own sends by the peer's ACK, or failing it when its timeout passes first) and msg ids. The front end (`AsyncConnection`)
 and the IOProcess each hold one end of a two-way queue; each end ``put_nowait``s to the other
 end and ``get``s what the other end put:
 
@@ -553,6 +553,14 @@ class IOProcess(ABC):
     `address`). ``server`` picks the sender check: servers use ``expected_remotes`` plus
     ``sender_rule``; clients use ``remote_identity`` / ``remote_secret_id``.
 
+    **Sends hold no task.** `_raw_send` starts a send and returns its future, the one the
+    transport's send already gives (pyzmq's ``send_multipart``, an executor's), usually
+    already done: a send costs no extra loop iteration, and one that has to wait (a full peer
+    queue) holds up only itself. A send waiting for its ACK is an entry ``msg_id -> (req_id,
+    timeout timer)`` in ``_acks`` (the timer is ``call_later``); the first of the ACK
+    (`_recv_loop`), the timer (`_ack_timeout`) or a failed raw send (`_raw_send_over`) to
+    remove the entry reports ``("sent", req_id, ok)``.
+
     **Peer liveness (optional).** Not every transport can tell that its peer is gone, so this
     is a capability: a transport that can sets `provides_peer_liveness` and implements
     `_raw_watch_peer`, calling `_peer_up` / `_peer_down` as it learns. The IOProcess reports
@@ -585,9 +593,10 @@ class IOProcess(ABC):
         self.logger = logger or logging.getLogger(f"io-{identity}")
         # (sender id, wire msg id) of messages already forwarded, oldest first (req_res)
         self._seen: collections.OrderedDict = collections.OrderedDict()
-        self._ack_futures: Dict[int, asyncio.Future] = {}
+        # wire msg id -> (req_id, ACK timeout timer) of each send waiting for its ACK
+        self._acks: Dict[bytes, Tuple[int, asyncio.TimerHandle]] = {}
         self._stop: Optional[asyncio.Event] = None
-        self._send_tasks: set = set()
+        self._send_futs: set = set()  # raw sends not finished yet
         self._q = None  # the queue to the front end, while running
         self._peer_alive: Optional[bool] = None  # last reported peer state
         # "send" items the queue routes here (the fast path) instead of to _input_loop
@@ -625,13 +634,12 @@ class IOProcess(ABC):
             if watch is not None:  # first, so our own close is never reported as the peer going
                 watch.cancel()
                 await asyncio.gather(watch, return_exceptions=True)
-            for t in (recv, inp, sends, *self._send_tasks):
+            for t in (recv, inp, sends, *self._send_futs):
                 t.cancel()
-            await asyncio.gather(recv, inp, sends, *self._send_tasks, return_exceptions=True)
-            for fut in self._ack_futures.values():
-                if not fut.done():
-                    fut.set_result(False)
-            self._ack_futures.clear()
+            await asyncio.gather(recv, inp, sends, *self._send_futs, return_exceptions=True)
+            for _, timer in self._acks.values():  # the front end fails its pending sends
+                timer.cancel()
+            self._acks.clear()
             await self._raw_close()
 
     async def _recv_loop(self, q) -> None:
@@ -652,10 +660,11 @@ class IOProcess(ABC):
                     continue
                 if frames[-1] == _ACK:
                     msg_id = bytes(frames[-2])
-                    fut = self._ack_futures.pop(msg_id, None)
-                    if fut is not None and not fut.done():
-                        fut.set_result(True)
-                    elif fut is None:
+                    entry = self._acks.pop(msg_id, None)
+                    if entry is not None:
+                        entry[1].cancel()
+                        q.put_nowait(("sent", entry[0], True))
+                    else:
                         self.logger.warning(
                             f"Received ACK for unknown msg_id={msg_id.hex()} from {sender_id}"
                         )
@@ -676,8 +685,8 @@ class IOProcess(ABC):
                 self.logger.warning(f"_recv_loop failed with exception {e!r}")
 
     async def _input_loop(self, q) -> None:
-        """Serve send requests (each in its own task, so a slow ACK wait blocks nothing) and
-        control requests."""
+        """Serve control requests, and send requests the queue didn't route to
+        `send_requests` (each send started at once; see the class docstring)."""
         while True:
             item = await q.get()
             if item is None:  # the queue is gone: the owner closed it or died
@@ -705,46 +714,62 @@ class IOProcess(ABC):
             self._start_send(q, await self.send_requests.get())
 
     def _start_send(self, q, item: tuple) -> None:
-        """One send in its own task, so a slow ACK wait blocks nothing."""
+        """One send. No task waits for it: the raw send's future reports a failure, and with
+        req_res the ACK (matched in `_recv_loop`) or the timeout timer reports the outcome.
+        With req_res the wire msg id is ``key`` (a resend of the same message gets the same id,
+        so the peer forwards it once), else a random one."""
         _, req_id, target, timeout, key, frames = item
-        task = asyncio.create_task(self._send(frames, target, timeout, key))
-        self._send_tasks.add(task)
-        task.add_done_callback(lambda t, rid=req_id: self._send_done(q, rid, t))
-
-    def _send_done(self, q, req_id: int, task: asyncio.Task) -> None:
-        self._send_tasks.discard(task)
-        if task.cancelled():
-            return
-        ok = False if task.exception() is not None else bool(task.result())
-        if task.exception() is not None:
-            self.logger.warning(f"Send failed: {task.exception()}")
-        q.put_nowait(("sent", req_id, ok))
-
-    async def _send(
-        self,
-        data: Union[bytes, List[bytes]],
-        target_id: Optional[str],
-        timeout: float,
-        key: Optional[bytes] = None,
-    ) -> bool:
-        """One send: with req_res, a msg id (``key``, so a resend of the same message gets the
-        same id and the peer forwards it once; else a random one), the raw send, then wait for
-        the peer's ACK."""
-        if not self._req_res:
-            return await self._raw_send(data, target_id=target_id)
-        msg_id = key or os.urandom(16)
-        fut = asyncio.get_running_loop().create_future()
-        self._ack_futures[msg_id] = fut
-        if not await self._raw_send(data, msg_id=msg_id, target_id=target_id):
-            self.logger.warning("Raw send failed")
-            self._ack_futures.pop(msg_id, None)
-            return False
+        msg_id = None
+        if self._req_res:
+            msg_id = key or os.urandom(16)
+            old = self._acks.pop(msg_id, None)  # the same key still waiting: that one loses
+            if old is not None:
+                old[1].cancel()
+                q.put_nowait(("sent", old[0], False))
+            loop = asyncio.get_running_loop()
+            timer = loop.call_later(timeout, self._ack_timeout, q, msg_id, target)
+            self._acks[msg_id] = (req_id, timer)
         try:
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except (TimeoutError, asyncio.TimeoutError):
-            self._ack_futures.pop(msg_id, None)
+            fut = self._raw_send(frames, msg_id=msg_id, target_id=target)
+        except Exception as e:
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_exception(e)
+        if fut.done():
+            self._raw_send_over(q, req_id, msg_id, fut)
+        else:  # it has to wait (e.g. a full peer queue): only this send waits
+            self._send_futs.add(fut)
+            fut.add_done_callback(lambda f: self._raw_send_over(q, req_id, msg_id, f))
+
+    def _raw_send_over(self, q, req_id: int, msg_id: Optional[bytes], fut) -> None:
+        """The raw send is over. Without req_res that is the outcome; with it, only a failure
+        is (no ACK will come); success waits for the ACK or the timeout."""
+        self._send_futs.discard(fut)
+        if fut.cancelled():  # closing: the front end fails what is pending
+            return
+        exc = fut.exception()
+        if exc is not None:
+            self.logger.warning(f"Send failed: {exc!r}")
+        ok = exc is None
+        if not self._req_res:
+            # No ACK will come: the raw send is the outcome.
+            q.put_nowait(("sent", req_id, ok))
+        elif ok:
+            # Sent: the ACK (`_recv_loop`) or the timeout (`_ack_timeout`) reports it.
+            return
+        else:
+            # Failed: no ACK can come, so fail it now (unless the timeout already did).
+            entry = self._acks.get(msg_id)
+            if entry is not None and entry[0] == req_id:
+                del self._acks[msg_id]
+                entry[1].cancel()
+                self.logger.warning("Raw send failed")
+                q.put_nowait(("sent", req_id, False))
+
+    def _ack_timeout(self, q, msg_id: bytes, target_id: Optional[str]) -> None:
+        entry = self._acks.pop(msg_id, None)
+        if entry is not None:
             self.logger.warning(f"ACK timeout for msg_id={msg_id.hex()} to {target_id}")
-            return False
+            q.put_nowait(("sent", entry[0], False))
 
     # ------------------------------ peer liveness ----------------------------- #
 
@@ -796,12 +821,16 @@ class IOProcess(ABC):
     async def _raw_close(self) -> None: ...
 
     @abstractmethod
-    async def _raw_send(
+    def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
         msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
-    ) -> bool: ...
+    ) -> asyncio.Future:
+        """Start sending ``data`` (with ``msg_id`` if given; ``target_id``: the peer, for a
+        server) and return the send's future, without awaiting it: done when the transport
+        has taken the frames, an exception if it failed. Return the future the transport's own
+        send gives (no task of your own), so a send that fits finishes at once."""
 
     @abstractmethod
     async def _raw_recv(self) -> List[bytes]: ...
@@ -879,4 +908,6 @@ def _io_main(class_path: str, kwargs: dict, send_path: str, recv_path: str, pare
                 watcher.cancel()
             await q.close(linger=1000)  # let the last results reach the owner
 
-    asyncio.run(main())
+    from ensemble_launcher.loop import run  # uvloop if installed, like the nodes
+
+    run(main())

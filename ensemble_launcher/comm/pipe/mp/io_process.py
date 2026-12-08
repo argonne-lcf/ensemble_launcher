@@ -35,26 +35,21 @@ class MPIOProcess(IOProcess):
         if not self._conn.closed:
             self._conn.close()
 
-    async def _raw_send(
+    def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
         msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
-    ) -> bool:
-        """Send frames via multiprocessing pipe.
+    ) -> asyncio.Future:
+        """Send frames via multiprocessing pipe; the executor's future for the blocking send.
 
         Sends: [identity_frame, msg_id(16B)?, *data_frames]
         """
-        if msg_id is not None:
-            frames = [self._identity_frame, msg_id]
-        else:
-            frames = [self._identity_frame]
+        frames = [self._identity_frame, msg_id] if msg_id is not None else [self._identity_frame]
         # The pipe pickles the frames, and a memoryview (a zero-copy column) can't be pickled.
         for f in data if isinstance(data, list) else [data]:
             frames.append(bytes(f) if isinstance(f, memoryview) else f)
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._conn.send, frames)
-        return True
+        return asyncio.get_running_loop().run_in_executor(None, self._conn.send, frames)
 
     def _poll_recv(self):
         while not self._stop_recv.is_set() and not self._conn.closed:
