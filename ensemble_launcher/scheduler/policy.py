@@ -506,7 +506,7 @@ class FIFOPolicy(Policy):
     never called. With ``strict_priority=False`` (the default) a head task that
     does not fit is skipped and keeps its place, letting smaller tasks backfill.
 
-    ``get_score`` is kept for the legacy sync ``WorkerScheduler``: the negative
+    ``get_score`` is used only on the heap path (e.g. a subclass): the negative
     pending-task count, so earlier-added tasks score higher.
     """
 

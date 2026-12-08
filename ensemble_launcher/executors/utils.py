@@ -1,10 +1,5 @@
-import base64
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
-
-import cloudpickle
-
-from ensemble_launcher.comm.queue import QueueProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -92,39 +87,6 @@ def run_cmd(
         return result.stdout
     else:
         return None
-
-
-def return_wrapper(
-    queue: QueueProtocol, fn: Callable, args: Tuple = (), kwargs: Dict = {}
-):
-    result = fn(*args, **kwargs)
-    queue.put(result)
-    return
-
-
-def serialize_callable(fn: Callable, args: Tuple, kwargs: Dict) -> str:
-    """serialize the function and args"""
-    fb = cloudpickle.dumps((fn, args, kwargs))
-    return base64.encodebytes(fb).decode("utf-8")
-
-
-def generate_python_exec_command(
-    fn: Callable, args: Tuple, kwargs: Dict, tmp_fname: str
-) -> str:
-    """
-    Generates a Python command string that deserializes and executes a given function with arguments.
-    The returned string can be run using `python -c "<command>"`.
-    """
-    with open(tmp_fname, "wb") as f:
-        cloudpickle.dump((fn, args, kwargs), f)
-    script = [
-        "import cloudpickle",
-        f"f = open('{tmp_fname}', 'rb')",
-        "fn, args, kwargs = cloudpickle.load(f)",
-        "f.close()",
-        "fn(*args, **kwargs)",
-    ]
-    return ";".join(script)
 
 
 """
@@ -218,15 +180,12 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
 class ExecutorRegistry:
     def __init__(self):
         self._available_executors: Dict = {}
-        self._sync_executors: List = []
         self._async_executors: List = []
 
-    def register(self, name: str, type: str = "sync"):
+    def register(self, name: str, type: str = "async"):
         def decorator(cls: Type[Any]):
             self._available_executors[name] = cls
-            if type == "sync":
-                self._sync_executors.append(name)
-            elif type == "async":
+            if type == "async":
                 self._async_executors.append(name)
             return cls
 
@@ -235,10 +194,6 @@ class ExecutorRegistry:
     @property
     def available_executors(self) -> List[str]:
         return list(self._available_executors.keys())
-
-    @property
-    def sync_executors(self) -> List[str]:
-        return self._sync_executors
 
     @property
     def async_executors(self) -> List[str]:

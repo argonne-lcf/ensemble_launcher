@@ -22,7 +22,6 @@ def test_EL():
             return_stdout=True, worker_logs=True, master_logs=True,
             task_flush_interval=0.5, result_flush_interval=0.5,
         ),
-        async_orchestrator=True,
     )
     res = el.run()
 

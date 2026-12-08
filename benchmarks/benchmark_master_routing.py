@@ -112,7 +112,7 @@ class Timer:
 
 
 class EncodingComm:
-    """Stands in for AsyncZMQComm: encodes what the master sends, then drops it.
+    """Stands in for AsyncComm: encodes what the master sends, then drops it.
 
     Encoding is the master's share of a send; delivery and the receiver's decode are not
     on this node's timeline, so they are left out.

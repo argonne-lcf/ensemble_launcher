@@ -42,7 +42,6 @@ def start(
     launcher_config_file: Optional[str] = None,
     nodes_str: Optional[str] = None,
     pin_resources: bool = True,
-    async_orchestrator: bool = True,
 ):
     """Launch an ensemble of tasks. In cluster mode, starts the launcher in the background and returns immediately."""
     system_config = _load_system_config(system_config_file)
@@ -55,7 +54,6 @@ def start(
         launcher_config=launcher_config,
         Nodes=nodes,
         pin_resources=pin_resources,
-        async_orchestrator=async_orchestrator,
     )
 
     if launcher_config is not None and launcher_config.cluster:

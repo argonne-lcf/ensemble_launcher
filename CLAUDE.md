@@ -53,11 +53,11 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
 1. **Executors** (`ensemble_launcher/executors/`) — launch subprocesses or coroutines. Registry pattern: `executor_registry.create_executor(name)`. Key executors:
    - `async_processpool` — `AsyncProcessPoolExecutor` (default for serial tasks)
    - `async_mpi` — `AsyncMPIExecutor` (MPI tasks)
-   - `multiprocessing`, `mpi`, `dragon` — legacy sync executors
+   - `async_threadpool`, `async_loky`, `async_pinned`, `async_mpi_processpool` (runs `executors/mpi_pool.py`)
 
 2. **Communication** (`ensemble_launcher/comm/`) — message passing between nodes.
-   `AsyncComm` (`comm/async_base.py`) is the base; `AsyncZMQComm` (`comm/async_zmq.py`) is
-   the ZMQ implementation. Below it, `comm/pipe/` holds the connection layer that both the
+   `AsyncComm` (`comm/async_base.py`) is the node's comm (its transport is chosen by name,
+   `zmq` or `mp`). Below it, `comm/pipe/` holds the connection layer that both the
    comm layer and the standalone endpoints (actors, policy) build on: the shared bases at the
    top (`async_connection.py` front ends, `io_process.py` IOProcess + queues,
    `async_transport.py`, `registry.py`), and one subpackage per transport, each with
@@ -124,8 +124,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
 
 3. **Scheduler** (`ensemble_launcher/scheduler/`) — assigns tasks to worker nodes.
    The live async path is `AsyncChildrenScheduler` / `AsyncTaskScheduler`
-   (`scheduler/async_scheduler.py`); `WorkerScheduler` (`scheduler/scheduler.py`) is the
-   legacy sync class, used only by `orchestrator/master.py`.
+   (`scheduler/async_scheduler.py`), on the `Scheduler` base (`scheduler/scheduler.py`).
    Two policy families, registered in separate namespaces by
    `policy_registry.register(name, type="policy"|"children_policy")`:
    - task policies (`Policy.get_score`) — `fifo_policy` (default), `large_resource_policy`
