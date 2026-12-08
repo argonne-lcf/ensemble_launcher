@@ -1,5 +1,3 @@
-import os
-
 import pytest
 
 from ensemble_launcher.ensemble import Task, TaskStatus
@@ -55,7 +53,7 @@ def _make_callable_task(**overrides):
 #  Message classes — to_bytes / from_bytes                          #
 # ================================================================== #
 
-from ensemble_launcher.comm.messages import (
+from ensemble_launcher.comm.messages import (  # noqa: E402
     Done,
     IResultBatch,
     Message,

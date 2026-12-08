@@ -53,4 +53,6 @@ __all__ = [
     "ZMQRouterIOProcess",
     "ZMQDealerIOProcess",
     "MPIOProcess",
+    "get_hsn_ip_cli",
+    "find_free_port",
 ]

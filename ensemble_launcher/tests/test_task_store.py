@@ -5,7 +5,6 @@ A future database-backed store gets these tests for free by being registered.
 
 import asyncio
 import gc
-import os
 
 import numpy as np
 import pytest

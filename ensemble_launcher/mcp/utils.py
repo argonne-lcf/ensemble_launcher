@@ -3,7 +3,6 @@ import paramiko
 import socket
 import os
 import logging
-import sys
 from typing import Optional, Tuple
 
 # --- Setup basic logging ---

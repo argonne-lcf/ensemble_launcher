@@ -20,7 +20,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 
 def test_resource():
-    import copy
 
     sys_info = NodeResourceList(cpus=list(range(10)), gpus=[])
     cluster_nodes = JobResource(
@@ -127,7 +126,6 @@ def test_fractional_no_oversubscription():
     cluster_nodes = JobResource(resources=[sys_info], nodes=["node:0"])
     cluster = LocalClusterResource(logger, nodes=cluster_nodes)
 
-    before = cluster.nodes.resources[0]
     allocated_jobs = []
     for _ in range(4):
         job = JobResource(resources=[NodeResourceCount(ncpus=1, ngpus=0.25)])
@@ -437,5 +435,4 @@ if __name__ == "__main__":
     test_request_builds_fractional_demand()
     test_fraction_never_spans_two_devices()
     test_fragmented_capacity_is_not_allocatable()
-    test_mixed_whole_and_fractional_request()
     test_task_fractional_requirements()

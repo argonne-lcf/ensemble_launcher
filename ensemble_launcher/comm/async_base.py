@@ -4,7 +4,7 @@ import queue
 import time
 import uuid
 from logging import Logger
-from typing import Callable, Dict, List, Optional, Tuple, Type, TypeVar
+from typing import Callable, Dict, Optional, Tuple, Type, TypeVar
 
 from pydantic import BaseModel, SerializeAsAny
 
@@ -13,7 +13,6 @@ from .hb import HeartBeatProcess
 from .messages import Message
 from .nodeinfo import NodeInfo
 from .pipe import (
-    AsyncConnection,
     AsyncTransport,
     AsyncTransportState,
     ClientConnection,

@@ -15,9 +15,10 @@ python3 -m pip install -e ".[dragonhpc]" # DragonHPC backend
 
 The CLI entry point is `el` (`ensemble_launcher/cli.py`).
 
-Formatting is `ruff format` (line length 100, `pyproject.toml`), run by pre-commit with a few
-whitespace / end-of-file fixes (`.pre-commit-config.yaml`). Run `pre-commit install` once per
-clone; `pre-commit run --all-files` formats everything. There is no lint hook yet.
+Pre-commit (`.pre-commit-config.yaml`) runs `ruff check --fix` and `ruff format` (line length
+100, settings in `pyproject.toml`) plus whitespace / end-of-file fixes. Run `pre-commit install`
+once per clone; `pre-commit run --all-files` checks everything. Package `__init__.py` files list
+their re-exports in `__all__` (else ruff flags them as unused imports).
 
 ## Running Tests
 

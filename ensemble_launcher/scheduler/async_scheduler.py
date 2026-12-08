@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 
-from ensemble_launcher.config import LauncherConfig, PolicyConfig
+from ensemble_launcher.config import LauncherConfig
 from ensemble_launcher.ensemble import Task, TaskStatus
 from ensemble_launcher.taskstore import NO_CLIENT, UNASSIGNED, TaskStore, create_task_store
 
@@ -21,7 +21,7 @@ from .scheduler import Scheduler
 from .state import Child, SchedulerState, TaskSchedulerState
 
 if TYPE_CHECKING:
-    from ensemble_launcher.comm.messages import Result, Status, TaskUpdate
+    from ensemble_launcher.comm.messages import TaskUpdate
 
 # self.logger = logging.getself.logger(__name__)
 

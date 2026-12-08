@@ -123,7 +123,7 @@ def gen_affinity_bash_script_1(num_gpus: int, num_ranks: int, gpu_selector: str)
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
         'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
-        f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
+        "rank_gpus=$(IFS=','; echo \"${my_free_gpus[@]:${start_idx}:${num_gpus_per_rank}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',
     ]
@@ -162,7 +162,7 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
         'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
-        f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
+        "rank_gpus=$(IFS=','; echo \"${my_free_gpus[@]:${start_idx}:${num_gpus_per_rank}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',
     ]

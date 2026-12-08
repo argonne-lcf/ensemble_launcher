@@ -3,7 +3,7 @@ import logging
 import pickle
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import cloudpickle
 import numpy as np

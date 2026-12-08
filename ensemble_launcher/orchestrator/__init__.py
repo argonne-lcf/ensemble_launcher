@@ -40,7 +40,7 @@ def load_external_policies():
     if policy_module:
         try:
             logger.info(f"Attempting to load external policy module: {policy_module}")
-            imported_module = __import__(policy_module)
+            __import__(policy_module)
 
             # Log what policies are now available
             from ensemble_launcher.scheduler.policy import policy_registry
@@ -66,3 +66,20 @@ def load_external_policies():
 
 # Load policies when module is imported (both on master and workers)
 load_external_policies()
+
+__all__ = [
+    "AsyncMaster",
+    "AsyncWorker",
+    "AsyncWorkStealingMaster",
+    "AsyncWorkStealingWorker",
+    "ClusterClient",
+    "NodeConnectionLost",
+    "PolicyEndpointInfo",
+    "discover_policy_nodes",
+    "read_policy_endpoint",
+    "Node",
+    "PolicyClient",
+    "PolicyGroupClient",
+    "PolicyStateError",
+    "PolicyEndpoint",
+]

@@ -13,7 +13,7 @@ import pytest
 # Imported for the side effect of registering the fixture policies in THIS process.
 # The spawned orchestrator children get them via the env vars set below.
 import policy_fixtures  # noqa: F401
-from policy_fixtures import TunableIndexPolicy, TunableScorePolicy
+from policy_fixtures import TunableScorePolicy
 from utils import echo
 
 from ensemble_launcher.config import (

@@ -47,7 +47,7 @@ def get_gpus() -> tuple[list[int | float], str]:
             output = check_output(["nvidia-smi", "-L"], stderr=DEVNULL).decode("utf-8").splitlines()
             gpus = list(range(len(output)))
         return gpus, "nvidia"
-    except:
+    except Exception:
         pass
 
     # Intel
@@ -75,7 +75,7 @@ def get_gpus() -> tuple[list[int | float], str]:
                     gpus.append(i + 0.0)
                     gpus.append(i + 0.1)
         return gpus, "intel"
-    except:
+    except Exception:
         pass
 
     return [], ""

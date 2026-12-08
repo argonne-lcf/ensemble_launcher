@@ -874,7 +874,7 @@ class FixedLeafNodePolicy(SimpleSplitChildrenPolicy):
     ):
         policy_config = policy_config or PolicyConfig()
         super().__init__(policy_config, node_id, logger)
-        self.logger.info(f"Using FixedLeadNodePolicy")
+        self.logger.info("Using FixedLeadNodePolicy")
 
     def get_children_resources(self, idx, nodes: JobResource, level: int) -> Dict[int, JobResource]:
         # Interpolate in log2 space to pick a number of workers for this level.

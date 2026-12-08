@@ -374,10 +374,16 @@ class ClusterResource(ABC):
         for req in reqs:
             if isinstance(req, NodeResourceCount):
                 ncpus, (whole, rem) = req.ncpus, _gpu_split(_request_units(req.ngpus))
-                fits = lambda node: node.fits_count(ncpus, whole, rem)
+
+                def fits(node):
+                    return node.fits_count(ncpus, whole, rem)
+
             else:
                 ncpus = req.cpu_count  # skip full nodes before resolving ids
-                fits = lambda node: node.ncpu_free >= ncpus and node.fits(req)
+
+                def fits(node):
+                    return node.ncpu_free >= ncpus and node.fits(req)
+
             for k in range(start, len(nodes)):
                 if fits(nodes[k]) and nodes[k].name not in self._excluded:
                     out.append((nodes[k], req))

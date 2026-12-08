@@ -8,14 +8,13 @@ import multiprocessing
 import os
 import socket
 import stat
-import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from ensemble_launcher.comm.hb import HeartBeatProcess
-from ensemble_launcher.comm.messages import Done, TaskUpdate
+from ensemble_launcher.comm.messages import TaskUpdate
 from ensemble_launcher.config import LauncherConfig, PolicyConfig, SystemConfig
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.orchestrator import AsyncMaster, node_check

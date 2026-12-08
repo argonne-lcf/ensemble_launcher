@@ -38,11 +38,9 @@ from ensemble_launcher.executors import (
 from ensemble_launcher.logging import setup_logger
 from ensemble_launcher.orchestrator.policy_endpoint import KIND_TASK, PolicyEndpoint
 from ensemble_launcher.scheduler import AsyncTaskScheduler
-from ensemble_launcher.scheduler.async_scheduler import make_task_store
 from ensemble_launcher.scheduler.resource import (
     JobResource,
     NodeResourceCount,
-    NodeResourceList,
 )
 
 from .node import Node

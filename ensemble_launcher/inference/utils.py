@@ -204,7 +204,6 @@ def call_llm(
         "gpu_memory_utilization": 0.90,
         "max_num_seqs": 1,
         "disable_custom_all_reduce": True,
-        "max_num_seqs": 1,
     }
     default_sampling_kwargs = {
         "temperature": 0.0,

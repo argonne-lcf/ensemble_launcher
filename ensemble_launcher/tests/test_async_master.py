@@ -4,7 +4,6 @@ import logging
 import socket
 import time
 import uuid
-from collections import deque
 
 import numpy as np
 import pytest
@@ -353,7 +352,7 @@ async def test_child_not_ready_does_not_hold_up_others():
 async def test_task_flush_default_window_is_one():
     gate = asyncio.Event()
     m = _make_flush_master({"A": _gated(gate)})
-    child = _start_sender(m, "A")
+    _start_sender(m, "A")
     _queue_tasks(m, "A", "t0")
     _queue_tasks(m, "A", "t1")
     await _wait_until(lambda: m._comm.active == 1)

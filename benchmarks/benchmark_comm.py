@@ -149,7 +149,7 @@ def child_main(
 async def busy_wait(duration):
     import cloudpickle
 
-    blob = cloudpickle.dumps(os.urandom(1_000_000_000))
+    cloudpickle.dumps(os.urandom(1_000_000_000))  # CPU load
     start = time.perf_counter()
     while time.perf_counter() - start < duration:
         # cloudpickle.loads(blob)
@@ -272,7 +272,6 @@ async def main(
 
         # busy_wait_task = asyncio.create_task(busy_wait(duration))
 
-        payload = _make_payload(payload_size)
         end = time.monotonic() + duration
         dt = 1.0 / mps
         times = []

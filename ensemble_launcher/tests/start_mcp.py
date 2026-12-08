@@ -1,5 +1,4 @@
 import atexit
-import os
 import signal
 import socket
 import uuid

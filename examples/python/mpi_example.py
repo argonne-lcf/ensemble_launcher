@@ -8,7 +8,7 @@ import mpi4py.rc
 
 mpi4py.rc.initialize = False
 mpi4py.rc.finalize = False
-from mpi4py import MPI
+from mpi4py import MPI  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,7 +37,6 @@ def main() -> None:
     comm = MPI.COMM_WORLD
     rank = comm.Get_rank()
     size = comm.Get_size()
-    rankl = int(os.getenv("PALS_LOCAL_RANKID"))
 
     # Parse command line arguments
     args = parse_args()

@@ -1,5 +1,6 @@
 import os
 import socket
+import uuid
 
 import pytest
 from utils import echo
@@ -52,8 +53,6 @@ def test_el_run():
 # ---------------------------------------------------------------------------
 # Cluster mode — start() + ClusterClient
 # ---------------------------------------------------------------------------
-
-import uuid
 
 
 def test_el_cluster_mode():

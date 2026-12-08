@@ -11,3 +11,17 @@ from .vllm_inference import (
     PrivateVLLMInference,
     VLLMInference,
 )
+
+__all__ = [
+    "copy_model",
+    "default_inference_launcher_config",
+    "OpenAIInference",
+    "MultiNodeOnlineVLLMInference",
+    "PrivateMultiNodeOnlineVLLMInference",
+    "MultiNodeVLLMInference",
+    "OnlineVLLMInference",
+    "PrivateMultiNodeVLLMInference",
+    "PrivateOnlineVLLMInference",
+    "PrivateVLLMInference",
+    "VLLMInference",
+]

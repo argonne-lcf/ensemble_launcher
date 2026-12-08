@@ -8,4 +8,5 @@ __all__ = [
     "NodeResourceList",
     "LocalClusterResource",
     "ClusterResource",
+    "AsyncLocalClusterResource",
 ]

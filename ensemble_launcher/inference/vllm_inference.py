@@ -1,17 +1,12 @@
 import asyncio
-import json
 import os
 import random
 import socket
-import subprocess
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from glob import glob
 from typing import Any, Dict, List, Optional, Union
-import queue
 
 import cloudpickle
 import multiprocessing as mp
@@ -633,7 +628,7 @@ async def _set_multinode_env(
     vllm_log_dir = get_log_dir("vllm")
     os.makedirs(vllm_log_dir, exist_ok=True)
     _setup_vllm_file_logging(f"{vllm_log_dir}/vllm_{name}_rank{rank}.log")
-    import vllm.envs as envs  # isort: skip
+    import vllm.envs as envs  # noqa: F401  # isort: skip  (read env vars set above)
     import torch  # isort: skip
 
     torch.xpu.set_device(local_rank)
@@ -1030,7 +1025,6 @@ class SPMDEngineCoreProc:
 
     def run_busy_loop(self):
         import torch
-        from torch import Tensor
         from vllm.distributed.parallel_state import get_world_group
         import cloudpickle
 

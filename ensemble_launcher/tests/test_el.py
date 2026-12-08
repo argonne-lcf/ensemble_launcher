@@ -3,7 +3,6 @@ import socket
 
 import pytest
 from ensemble_launcher import EnsembleLauncher
-from ensemble_launcher.comm.messages import ResultBatch
 
 pytestmark = pytest.mark.core
 
@@ -13,7 +12,7 @@ logging.basicConfig(
 
 
 def test_EL():
-    from ensemble_launcher.config import LauncherConfig, SystemConfig
+    from ensemble_launcher.config import LauncherConfig
 
     el = EnsembleLauncher(
         ensemble_file="ensembles.json",
