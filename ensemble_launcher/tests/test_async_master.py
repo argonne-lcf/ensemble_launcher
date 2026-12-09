@@ -349,36 +349,40 @@ async def test_child_not_ready_does_not_hold_up_others():
 
 
 @pytest.mark.asyncio
-async def test_task_flush_default_window_is_one():
+async def test_task_default_window_is_one_and_what_waits_merges():
     gate = asyncio.Event()
     m = _make_flush_master({"A": _gated(gate)})
     _start_sender(m, "A")
     _queue_tasks(m, "A", "t0")
-    _queue_tasks(m, "A", "t1")
     await _wait_until(lambda: m._comm.active == 1)
+    for i in range(1, 4):  # three placements pile up behind t0's ACK
+        _queue_tasks(m, "A", f"t{i}")
+    await asyncio.sleep(0.05)
+    assert m._task_senders["A"].inflight == 1
     gate.set()
     await _wait_until(lambda: len(m._comm.sent) == 2 and not m._task_senders["A"].inflight)
     assert m._comm.max_active == 1
-    assert [_names(m, msg.uids()) for _, msg in m._comm.sent] == [["t0"], ["t1"]]
+    assert [_names(m, msg.uids()) for _, msg in m._comm.sent] == [["t0"], ["t1", "t2", "t3"]]
     await _stop_senders(m)
 
 
 @pytest.mark.asyncio
-async def test_task_flush_window_cap():
+async def test_task_window_cap():
     gate = asyncio.Event()
-    m = _make_flush_master({"A": _gated(gate)}, max_inflight_task_sends=2)
+    m = _make_flush_master({"A": _gated(gate)}, max_inflight_sends=2)
     child = _start_sender(m, "A")
-    for i in range(5):
+    for i in range(2):  # one at a time, so each takes its own slot
         _queue_tasks(m, "A", f"t{i}")
-
-    await _wait_until(lambda: m._comm.active == 2)
+        await _wait_until(lambda n=i + 1: m._comm.active == n)
+    for i in range(2, 5):  # no slot left: these wait, and leave together
+        _queue_tasks(m, "A", f"t{i}")
     await asyncio.sleep(0.05)
     assert m._task_senders["A"].inflight == 2
 
     gate.set()
-    await _wait_until(lambda: len(m._comm.sent) == 5 and not m._task_senders["A"].inflight)
+    await _wait_until(lambda: len(m._comm.sent) == 3 and not m._task_senders["A"].inflight)
     assert m._comm.max_active == 2
-    assert [msg.ntasks for _, msg in m._comm.sent] == [1, 1, 1, 1, 1]  # items sent as is
+    assert [msg.ntasks for _, msg in m._comm.sent] == [1, 1, 3]
     assert sorted(m._scheduler.delivered_idx) == m._scheduler.tasks.assigned_to(child.wid).tolist()
     await _stop_senders(m)
 
@@ -386,10 +390,12 @@ async def test_task_flush_window_cap():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first", [False, RuntimeError("boom")], ids=["nack", "raise"])
 async def test_failed_task_update_resent_as_same_object(first):
-    m = _make_flush_master({"A": _fail_then_ok(first)}, send_timeout=0.05)
+    # Window 1: "before anything newer" only holds when the failed send holds the only slot.
+    m = _make_flush_master({"A": _fail_then_ok(first)}, send_timeout=0.05, max_inflight_sends=1)
     _start_sender(m, "A")
     _queue_tasks(m, "A", "t0", "t1")
-    _queue_tasks(m, "A", "t2")  # newer work queued behind the failing message
+    await _wait_until(lambda: m._comm.sent)  # the first send failed; its resend waits
+    _queue_tasks(m, "A", "t2")  # newer work: never merged into the message being resent
 
     await _wait_until(lambda: len(m._comm.sent) == 3 and not m._task_senders["A"].inflight)
 

@@ -7,11 +7,26 @@ child answers with the second. Then, for each batch size in ``--rows``, two one-
 keeping a window of sends in flight, as a Sender does: the master sends TaskUpdates of that
 many tasks, then the child sends IResultBatches of that many rows.
 
+The round-trip table also shows ``send->ACK``: how long the master's ``send()`` alone takes
+(with req_res it returns once the child's IOProcess ACKed), which is what a Sender waits per
+message before its slot frees.
+
+The bursts call comm directly; the last section drives the real `Sender`, as nodes do: for
+each batch size in ``--sender-rows`` and each window in ``--windows`` (the default,
+``max_inflight_sends``, is 1). Both merge (``merge=True``): one item arrives per loop
+iteration, so items queue up while a send waits for its ACK and leave together, and the table
+shows the rows per message that formed.
+
+- tasks, master -> child: queued items joined with ``TaskUpdate.concat`` (a master joins the
+  handle arrays and builds one update, `AsyncMaster._build_task_update`);
+- results, child -> master: joined with ``IResultBatch.concat`` (``_merge_results``).
+
     python benchmarks/benchmark_messages.py                  # req_res, in process
     python benchmarks/benchmark_messages.py --io-process     # comm_io_process
     python benchmarks/benchmark_messages.py --no-req-res
 
-Each side decodes what it takes off its comm queue the way a node's consumer does.
+Each side decodes what it takes off its comm queue the way a node's consumer does, and both
+run on uvloop (`ensemble_launcher.loop.run`), like the nodes.
 """
 
 import argparse
@@ -37,6 +52,8 @@ from ensemble_launcher.comm.messages import (
 )
 from ensemble_launcher.config import SystemConfig
 from ensemble_launcher.ensemble import Task
+from ensemble_launcher.loop import run  # uvloop if installed, like the nodes
+from ensemble_launcher.orchestrator.sender import Outgoing, Sender
 from ensemble_launcher.scheduler.resource import JobResource, NodeResourceList
 
 logging.basicConfig(level=logging.ERROR)
@@ -105,6 +122,38 @@ def _nbytes(msg: Message) -> int:
     return sum(len(memoryview(f).cast("B")) for f in msg.to_byte_array())
 
 
+def _sender_runs(args):
+    """(rows, window, items) for each Sender run, in the order both sides go through them."""
+    return [(r, w, _nmsgs(args, r)) for r in args.sender_rows for w in args.windows]
+
+
+def _merge_tasks(items) -> Outgoing:
+    """What a master's task build sends: everything queued as one TaskUpdate."""
+    if len(items) == 1:
+        return Outgoing(_fresh(items[0]))
+    return Outgoing(TaskUpdate.concat(items))
+
+
+def _task_sender(send, window: int, on_delivered) -> Sender:
+    return Sender(
+        "child", send=send, build=_merge_tasks, merge=True, window=window,
+        on_delivered=on_delivered, logger=logger,
+    )  # fmt: skip
+
+
+def _merge_results(items) -> Outgoing:
+    """A master's result build (`AsyncMaster._merge_results`)."""
+    if len(items) == 1:
+        return Outgoing(_fresh(items[0]))
+    return Outgoing(IResultBatch.concat(items))
+
+
+def _result_sender(send, window: int) -> Sender:
+    return Sender(
+        "parent", send=send, build=_merge_results, merge=True, window=window, logger=logger
+    )
+
+
 # --------------------------------------------------------------------------- #
 #  Child                                                                       #
 # --------------------------------------------------------------------------- #
@@ -132,12 +181,27 @@ async def _child(args, data_conn, hb_conn):
         await comm.send_message_to_parent(Done(nresults=ntasks))  # all tasks in
         _decode(await comm.from_parent.get())  # go
         await _burst(comm.send_message_to_parent, _results(rows), nmsgs)
+
+    for rows, window, nitems in _sender_runs(args):
+        ntasks = 0
+        while ntasks < nitems * rows:  # the master's task Sender
+            ntasks += _decode(await comm.from_parent.get()).ntasks
+        await comm.send_message_to_parent(Done(nresults=ntasks))  # all tasks in
+        _decode(await comm.from_parent.get())  # go
+        sender = _result_sender(comm.send_message_to_parent, window)
+        sender.start()
+        item = _results(rows)
+        for _ in range(nitems):  # results finish one per loop iteration
+            sender.outbox.put_nowait(item)
+            await asyncio.sleep(0)
+        await asyncio.wait_for(sender.outbox.join(), 120)
+        await sender.close()
     _decode(await comm.from_parent.get())  # the final Stop
     await comm.close()
 
 
 def child_main(args, data_conn, hb_conn):
-    asyncio.run(_child(args, data_conn, hb_conn))
+    run(_child(args, data_conn, hb_conn))
 
 
 # --------------------------------------------------------------------------- #
@@ -162,21 +226,25 @@ async def main(args):
             raise RuntimeError("child never came up")
         print(f"req_res={args.req_res} io_process={args.io_process} n={args.n}")
         print(
-            f"  {'pair':<14} {'down':<12} {'up':<12} {'bytes':>9} {'median':>9} {'p90':>9} {'mean':>9}"
+            f"  {'pair':<14} {'down':<12} {'up':<12} {'bytes':>9} {'median':>9} {'p90':>9}"
+            f" {'mean':>9} {'send->ACK':>10}"
         )
         for name, (down, up) in _pairs().items():
-            rtts = []
+            rtts, acks = [], []
             for i in range(WARMUP + args.n):
                 tic = time.perf_counter()
                 await comm.send_message_to_child("child", _fresh(down))
+                acked = time.perf_counter()
                 _decode(await comm.from_children.get())
                 if i >= WARMUP:
                     rtts.append(time.perf_counter() - tic)
+                    acks.append(acked - tic)
             rtts.sort()
             print(
                 f"  {name:<14} {type(down).__name__:<12} {type(up).__name__:<12} "
                 f"{_nbytes(down) + _nbytes(up):>9} {statistics.median(rtts) * 1e6:>7.0f}us "
                 f"{rtts[int(0.9 * len(rtts))] * 1e6:>7.0f}us {statistics.mean(rtts) * 1e6:>7.0f}us"
+                f" {statistics.median(acks) * 1e6:>8.0f}us"
             )
 
         print(f"  one-way bursts, window {WINDOW}")
@@ -203,6 +271,41 @@ async def main(args):
                 f"{nmsgs / dt_tasks:>13,.0f} {nmsgs * rows / dt_tasks:>12,.0f} "
                 f"{nmsgs / dt_results:>15,.0f} {nrows / dt_results:>12,.0f}"
             )
+
+        print("  through Sender (merge; one item per loop iteration)")
+        print(
+            f"  {'rows/item':>9} {'window':>6} {'items':>6}"
+            f" {'task msgs':>10} {'rows/msg':>9} {'tasks/s':>11}"
+            f" {'result msgs':>12} {'rows/msg':>9} {'results/s':>11}"
+        )
+        for rows, window, nitems in _sender_runs(args):
+            sent = []  # rows of each delivered TaskUpdate
+            sender = _task_sender(
+                to_child, window, lambda out, sent=sent: sent.append(out.msg.ntasks)
+            )
+            sender.start()
+            item = _tasks(rows)
+            tic = time.perf_counter()
+            for _ in range(nitems):  # placements arrive one per loop iteration
+                sender.outbox.put_nowait(item)
+                await asyncio.sleep(0)
+            _decode(await comm.from_children.get())  # the child's Done: all tasks in
+            dt_tasks = time.perf_counter() - tic
+            await asyncio.wait_for(sender.outbox.join(), 120)
+            await sender.close()
+
+            await comm.send_message_to_child("child", Stop())  # go
+            tic = time.perf_counter()
+            nrows = nmsgs = 0
+            while nrows < nitems * rows:
+                nrows += _decode(await comm.from_children.get()).nresults
+                nmsgs += 1
+            dt_results = time.perf_counter() - tic
+            print(
+                f"  {rows:>9} {window:>6} {nitems:>6}"
+                f" {len(sent):>10} {sum(sent) / len(sent):>9,.1f} {nitems * rows / dt_tasks:>11,.0f}"
+                f" {nmsgs:>12} {nrows / nmsgs:>9,.1f} {nrows / dt_results:>11,.0f}"
+            )
         await comm.send_message_to_child("child", Stop())
     finally:
         proc.join(timeout=30)
@@ -226,4 +329,9 @@ if __name__ == "__main__":
     p.add_argument(
         "--burst", type=int, default=200_000, help="rows per burst (20 to 2000 messages)"
     )
-    asyncio.run(main(p.parse_args()))
+    p.add_argument(
+        "--sender-rows", type=int, nargs="+", default=[1, 100],
+        help="tasks / result rows per outbox item in the Sender runs",
+    )  # fmt: skip
+    p.add_argument("--windows", type=int, nargs="+", default=[1, 8], help="Sender windows to run")
+    run(main(p.parse_args()))

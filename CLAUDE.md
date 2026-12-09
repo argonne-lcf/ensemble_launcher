@@ -226,8 +226,10 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    they are consumed (assigner: not `UNASSIGNED`; sender: not tagged with the child's wid). On
    the master, each child has a task `Sender` (`_start_task_sender`, see "Senders" below) on
    its outbox, started with `ready=child.ready` (tasks never go out before the child's
-   `NodeUpdate`), window `max_inflight_task_sends` (default 1), one `TaskUpdate` per item
-   (`_build_task_update`, `Outgoing(update, idx)`); delivery calls `delivered(idx)`, and a
+   `NodeUpdate`), window `max_inflight_sends` (default 1), `merge=True`: everything queued
+   leaves as one `TaskUpdate`, so placements that pile up behind an ACK go together
+   (`_build_task_update` joins the handle arrays, `Outgoing(update, idx)`). A built message is
+   fixed: a resend is the same object, never merged with newer work. Delivery calls `delivered(idx)`, and a
    failure is resent or dropped by the child's state (`_task_send_failed`). Teardown closes
    it and a reinstated child gets a new one, so an old resend never reaches the new process.
    No task-flush timer: `task_flush_interval` and `task_buffer_size` no longer affect masters. Recovery:
@@ -320,7 +322,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    submitting client's outbox (`client_outboxes`, made on first use and announced on the
    `new_clients` queue) or on the one `parent_outbox` (a node has one parent). Never call
    `finish_tasks` from the orchestrator. Per destination, a result `Sender`
-   (`_start_result_sender`, `merge=True`, window `max_inflight_flushes`, default 1) takes an
+   (`_start_result_sender`, `merge=True`, window `max_inflight_sends`, default 1) takes an
    item **and everything else already queued** and sends them as one `IResultBatch`. The
    root has no parent sender: its `parent_outbox` is the run's results, returned by `run()`.
    **Workers batch by lingering** (`result_flush_interval`): results finish one at a time

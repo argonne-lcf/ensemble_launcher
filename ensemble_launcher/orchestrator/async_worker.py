@@ -661,7 +661,7 @@ class AsyncWorker(Node):
                 build=self._build_results,
                 merge=True,
                 linger=self._config.result_flush_interval,
-                window=self._config.max_inflight_flushes,
+                window=self._config.max_inflight_sends,
                 retry_delay=self._config.send_timeout,
                 on_delivered=self._results_sent_up if client is None else None,
                 logger=self.logger,

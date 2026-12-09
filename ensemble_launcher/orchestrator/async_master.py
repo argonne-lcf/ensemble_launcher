@@ -881,7 +881,7 @@ class AsyncMaster(Node):
             build=self._merge_results,
             outbox=outbox,
             merge=True,
-            window=self._config.max_inflight_flushes,
+            window=self._config.max_inflight_sends,
             retry_delay=self._config.send_timeout,
             on_delivered=self._results_streamed
             if dest.startswith("client-")
@@ -925,17 +925,21 @@ class AsyncMaster(Node):
         await asyncio.gather(*(_one(d) for d in dests))
 
     def _start_task_sender(self, child_id: str) -> None:
-        """Start ``child_id``'s task sender: it sends the child's outbox, one TaskUpdate per
-        item, once the child is running (its NodeUpdate was delivered). A reinstated child
-        gets a new one, so a resend of the old process's message never reaches the new one."""
+        """Start ``child_id``'s task sender: it sends the child's outbox once the child is
+        running (its NodeUpdate was delivered), everything queued as one TaskUpdate, so
+        placements that pile up while a send waits for its ACK leave together. A message is
+        fixed once built: a resend is the same object, never merged with newer work. A
+        reinstated child gets a new sender, so a resend of the old process's message never
+        reaches the new one."""
         child = self._scheduler.state.children[child_id]
         sender = Sender(
             child_id,
             send=functools.partial(self._comm.send_message_to_child, child_id),
             build=functools.partial(self._build_task_update, child),
             outbox=child.outbox,
+            merge=True,
             ready=child.ready,
-            window=self._config.max_inflight_task_sends,
+            window=self._config.max_inflight_sends,
             retry_delay=self._config.send_timeout,
             on_delivered=functools.partial(self._task_update_delivered, child_id),
             on_failed=functools.partial(self._task_send_failed, child_id),
@@ -945,11 +949,11 @@ class AsyncMaster(Node):
         self._task_senders[child_id] = sender
 
     def _build_task_update(self, child: Child, items: List[np.ndarray]) -> Optional[Outgoing]:
-        """The task sender's build: one outbox item (a handle array) -> one TaskUpdate, with
-        its handles as the Outgoing's data. Handles no longer on this child (finished or
-        moved) are dropped; None if none are left."""
+        """The task sender's build: the outbox items taken together (handle arrays) -> one
+        TaskUpdate, with their handles as the Outgoing's data. Handles no longer on this child
+        (finished or moved) are dropped; None if none are left."""
         store = self._scheduler.tasks
-        idx = items[0]
+        idx = items[0] if len(items) == 1 else np.concatenate(items)
         idx = idx[store.assigned(idx) == child.wid]
         if not len(idx):
             return None
