@@ -1,5 +1,4 @@
 import asyncio
-import collections
 import logging
 import os
 import secrets
@@ -16,8 +15,6 @@ from ensemble_launcher.comm.messages import Message, Result, TaskUpdate
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.logging import setup_logger
 from ensemble_launcher.orchestrator.discovery import _resolve_node_id, _wait_for_path
-
-_SEEN_MAX = 10000  # message ids remembered to drop resends
 
 
 class NodeConnectionLost(ConnectionError):
@@ -138,9 +135,10 @@ class ClusterClient:
         self._lock = threading.Lock()
         self._pending: Dict[bytes, ConcurrentFuture] = {}  # task uid -> future
         self._sends: set = set()  # in-flight _send calls, waited for by teardown
-        self._buffer: Deque[Tuple[Task, ConcurrentFuture, Optional[List[ConcurrentFuture]]]] = deque()
+        self._buffer: Deque[Tuple[Task, ConcurrentFuture, Optional[List[ConcurrentFuture]]]] = (
+            deque()
+        )
         # Loop thread only.
-        self._seen: collections.OrderedDict = collections.OrderedDict()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._main_task: Optional[asyncio.Task] = None
         self._thread: Optional[threading.Thread] = None
@@ -215,12 +213,6 @@ class ClusterClient:
             frames = await self._conn.recv()
             try:
                 msg = Message.from_byte_array(frames[1:])  # frames[0]: the sender's identity
-                if self._req_res and msg.message_id is not None:
-                    if msg.message_id in self._seen:  # a resend after a lost ACK
-                        continue
-                    self._seen[msg.message_id] = None
-                    if len(self._seen) > _SEEN_MAX:
-                        self._seen.popitem(last=False)
                 results = msg.to_results()
             except Exception as e:
                 self.logger.error(f"Could not decode a result message: {e!r}")
@@ -249,11 +241,12 @@ class ClusterClient:
             await asyncio.sleep(self._task_flush_interval)
             self.flush()
 
-    async def _send(self, frames: List[bytes], uids: List[bytes]) -> None:
-        """Send one TaskUpdate; with req_res retry on ACK timeout, then fail its tasks."""
+    async def _send(self, frames: List[bytes], uids: List[bytes], key: Optional[bytes]) -> None:
+        """Send one TaskUpdate; with req_res retry on ACK timeout (same ``key``, so the node
+        takes it once), then fail its tasks."""
         attempts = self._send_retries if self._req_res else 1
         for attempt in range(attempts):
-            if await self._conn.send(frames, timeout=self._send_timeout):
+            if await self._conn.send(frames, timeout=self._send_timeout, key=key):
                 return
             if self._req_res:
                 self.logger.warning(f"Send failed, attempt {attempt + 1}/{attempts}")
@@ -316,11 +309,11 @@ class ClusterClient:
             self._buffer = waiting
         if not ready:
             return
-        msg = TaskUpdate.from_tasks(ready, sender=self._client_id)
+        msg = TaskUpdate.from_tasks(ready)
         if self._req_res:
-            msg.message_id = uuid.uuid4().hex
+            msg.message_id = uuid.uuid4().bytes
         sent = asyncio.run_coroutine_threadsafe(
-            self._send(msg.to_byte_array(), [t.uid for t in ready]), self._loop
+            self._send(msg.to_byte_array(), [t.uid for t in ready], msg.message_id), self._loop
         )
         with self._lock:
             self._sends.add(sent)
@@ -355,9 +348,7 @@ class ClusterClient:
                 kwargs=kwargs or {},
                 serialize_executable_by_value=serialize_executable_by_value,
             )
-        raise TypeError(
-            f"submit() expects a Task, callable, or str; got {type(task_or_callable)}"
-        )
+        raise TypeError(f"submit() expects a Task, callable, or str; got {type(task_or_callable)}")
 
     def submit(
         self,

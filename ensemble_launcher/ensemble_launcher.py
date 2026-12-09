@@ -4,8 +4,8 @@ import json
 import logging
 import multiprocessing
 import os
-from typing import Dict, List, Optional, Union
 import time
+from typing import Dict, List, Optional, Union
 
 from ensemble_launcher.orchestrator import (
     AsyncMaster,
@@ -51,13 +51,11 @@ class EnsembleLauncher:
         launcher_config: Optional[LauncherConfig] = None,
         Nodes: Optional[List[str]] = None,
         pin_resources: bool = True,
-        async_orchestrator: bool = True,
     ) -> None:
         self.ensemble_file = ensemble_file
         self.system_config = system_config
         self.launcher_config = launcher_config
         self.pin_resources = pin_resources
-        self.async_orchestrator = async_orchestrator
         if isinstance(self.ensemble_file, dict) and all(
             [isinstance(t, Task) for t in self.ensemble_file.values()]
         ):
@@ -85,44 +83,24 @@ class EnsembleLauncher:
             nnodes = len(self.nodes)
             if all([np == 1 for np in task_np]):
                 # all serial tasks
-                task_executor_name = (
-                    "multiprocessing"
-                    if async_orchestrator == False
-                    else "async_processpool"
-                )
+                task_executor_name = "async_processpool"
             else:
                 # some serial and some mpi
-                task_executor_name = (
-                    "mpi" if async_orchestrator == False else "async_mpi"
-                )
+                task_executor_name = "async_mpi"
 
+            comm_name = "async_zmq"
             if nnodes == 1:
-                comm_name = (
-                    "multiprocessing" if async_orchestrator == False else "async_zmq"
-                )
                 nlevels = 0  ##Just the worker would be good enough
             else:
                 # nnodes > 1
-                comm_name = "zmq" if async_orchestrator == False else "async_zmq"
                 if nnodes <= 64:
                     nlevels = 1
-                elif nnodes > 64 and nnodes <= 256:
-                    nlevels = 2
-                elif nnodes > 256 and nnodes <= 2048:
+                elif nnodes <= 2048:
                     nlevels = 2
                 else:
                     nlevels = 3
 
-            if nlevels == 0:
-                child_executor_name = (
-                    "multiprocessing"
-                    if async_orchestrator == False
-                    else "async_processpool"
-                )
-            else:
-                child_executor_name = (
-                    "mpi" if async_orchestrator == False else "async_mpi"
-                )
+            child_executor_name = "async_processpool" if nlevels == 0 else "async_mpi"
 
             self.launcher_config = LauncherConfig(
                 child_executor_name=child_executor_name,
@@ -134,9 +112,7 @@ class EnsembleLauncher:
                 worker_logs=True,
             )
 
-        os.environ["EL_LOGDIR"] = os.path.join(
-            os.getcwd(), self.launcher_config.log_dir
-        )
+        os.environ["EL_LOGDIR"] = os.path.join(os.getcwd(), self.launcher_config.log_dir)
 
         logger.info(f"LauncherConfig: {self.launcher_config}")
 
@@ -173,10 +149,7 @@ class EnsembleLauncher:
         launcher_args = ("main", self.launcher_config, nodes, self._tasks)
 
         if self.launcher_config.policy_config.nlevels == 0:
-            if self.async_orchestrator:
-                return AsyncWorker(*launcher_args)
-            else:
-                raise ValueError("Sync worker is no longer supported")
+            return AsyncWorker(*launcher_args)
         elif (
             self.launcher_config.policy_config.nlevels == 1
             and self.launcher_config.enable_workstealing
@@ -184,18 +157,14 @@ class EnsembleLauncher:
             logger.info("!!!!!!Using workstealing!!!!!!")
             return AsyncWorkStealingMaster(*launcher_args)
         else:
-            if self.async_orchestrator:
-                return AsyncMaster(*launcher_args)
-            else:
-                raise ValueError("Sync Master version is no longer supported")
+            return AsyncMaster(*launcher_args)
 
     def run(self):
         """Batch mode: block until every task is done and return the results. Cluster mode:
         serve until stopped (SIGTERM, e.g. from ``stop()``)."""
-        if not self.async_orchestrator:
-            raise RuntimeError("Sync orchestrator is deprecated")
         try:
             from ensemble_launcher.loop import run
+
             if self.launcher_config.cluster:
                 results = run(self._launcher.run())
             else:

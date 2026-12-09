@@ -2,9 +2,8 @@ import random
 import socket
 from typing import Optional, Tuple
 
-def find_free_port(
-    port_range: Tuple[int, int], host: str = "127.0.0.1"
-) -> Optional[int]:
+
+def find_free_port(port_range: Tuple[int, int], host: str = "127.0.0.1") -> Optional[int]:
     """
     Attempts to find a free port within the given range by binding to it.
     Checks ports in a random order to reduce collisions between concurrent startups.

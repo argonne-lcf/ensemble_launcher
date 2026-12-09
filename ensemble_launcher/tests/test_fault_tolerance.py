@@ -40,7 +40,10 @@ def _make_tasks(n: int):
 # ---------------------------------------------------------------------------
 
 
-def test_el_fault_tolerance():
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM], ids=["sigkill", "sigterm"])
+def test_el_fault_tolerance(sig):
+    """main.m0 dies mid-run -- SIGKILL, or SIGTERM, which a node with a parent takes as a
+    KILL -- and every task still comes back."""
     ckpt_dir = os.path.join("/tmp", f"ckpt_{str(uuid.uuid4())}")
     os.makedirs(ckpt_dir, exist_ok=True)
     tasks = _make_tasks(120)
@@ -80,7 +83,7 @@ def test_el_fault_tolerance():
         # Kill main.m0 node
         import json
 
-        time.sleep(random.randint(0,15))
+        time.sleep(random.randint(0, 15))
         fname = os.path.join(ckpt_dir, "main", "m0", "main.m0_meta.json")
         while True:
             if os.path.exists(fname):
@@ -92,7 +95,7 @@ def test_el_fault_tolerance():
             hostname = meta_data.get("hostname", None)
 
             if pid is not None and hostname in socket.gethostname():
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, sig)
 
         for task_id, fut in futures.items():
             r = fut.result(timeout=300.0)
@@ -104,5 +107,5 @@ def test_el_fault_tolerance():
 
 
 if __name__ == "__main__":
-    test_el_fault_tolerance()
+    test_el_fault_tolerance(signal.SIGKILL)
     print("All tests passed")

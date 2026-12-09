@@ -33,9 +33,7 @@ class PolicyConfig(BaseModel):
 
 
 def _reject_duplicates(field_name: str, ids: list) -> list:
-    dupes = sorted(
-        {str(i) for i, n in Counter(ids).items() if n > 1}, key=str
-    )
+    dupes = sorted({str(i) for i, n in Counter(ids).items() if n > 1}, key=str)
     if dupes:
         raise ValueError(
             f"SystemConfig.{field_name} contains duplicate ids: {dupes}. "
@@ -125,35 +123,61 @@ class LauncherConfig(BaseModel):
     ``run()`` too. Requires ``checkpoint_dir`` -- clients discover the endpoint from disk.
     Implied by ``cluster=True``.
     """
-    checkpoint_dir: Optional[str] = (
-        None  # Directory for checkpoints; None disables checkpointing
-    )
+    checkpoint_dir: Optional[str] = None  # Directory for checkpoints; None disables checkpointing
     checkpoint_interval: Optional[float] = (
         None  # Seconds between checkpoints; None follows report_interval
     )
     heartbeat_interval: float = 1.0  # heart beat interval
 
-    heartbeat_dead_threshold: float = (
-        30.0  # Seconds before HB process declares a peer dead.
-    )
+    heartbeat_dead_threshold: float = 30.0  # Seconds before HB process declares a peer dead.
 
     req_res: bool = True  # Enable ACK-based guaranteed delivery
-    send_retries: int = 10  # Retries on ACK timeout for one-shot control messages (Ready, Stop, NodeUpdate, Done); req_res=True only
-    max_inflight_flushes: int = 1  # Max result sends in flight per destination (masters and workers)
-    max_inflight_task_sends: int = 1  # Max TaskUpdates in flight per child; a failed send is resent in its slot
-    assign_chunk_size: int = 4096  # Masters place tasks this many at a time, yielding to the event loop between chunks
+    send_retries: int = 10  # Retries on ACK timeout for one-shot control messages (Stop, NodeUpdate, Done); req_res=True only
+    # Max sends in flight per peer, for every Sender: TaskUpdates to each child, result batches
+    # to each destination (masters and workers). A send takes everything queued, so while one
+    # waits for its ACK the next one grows: 1 sends fewer, bigger messages. A failed send is
+    # resent in its slot; with more than 1, newer sends can overtake a resend.
+    max_inflight_sends: int = 1
+    assign_chunk_size: int = (
+        4096  # Masters place tasks this many at a time, yielding to the event loop between chunks
+    )
     comm_io_process: bool = False  # Data connections (req_res) run their socket, ACKs and sends in a process of their own, so a busy event loop can't delay ACKs
     send_timeout: float = 1.0  # Per-attempt ACK timeout in seconds (req_res=True only)
 
     overload_orchestrator_core: bool = True  # Setting this to false reserves the first core of the head compute node for EL orchestrator
 
     restart_children_on_failure: bool = True
+    child_restart_retries: int = 3  # Relaunches of a dead child (in a row, before it reaches RUNNING again) before giving up on it
 
-    result_buffer_size: int = (
-        1000000  # Workers only: flush a destination's results early once this many are buffered
+    child_startup_timeout: float = (
+        120.0  # Seconds a launched child has to send its first heartbeat before it is declared dead
+    )
+    child_stop_timeout: float = 30.0  # Seconds a stopping master gives its child processes to exit after SIGTERM before killing them
+
+    # Head-node health check (opt in). When a child dies, its master checks the child's
+    # head node with one command (ssh by default):
+    # imports, a TCP connect back to this master, and free memory. A node that fails or
+    # does not answer within node_check_timeout is taken out of service for good.
+    # Off by default because the default command needs passwordless ssh between compute
+    # nodes, which not every site allows. Where ssh fails, every node looks bad (each dead
+    # child loses its head node, then is given up on), so turn this on only if it works,
+    # or set node_check_cmd.
+    node_health_check: bool = False
+    node_check_timeout: float = 15.0  # Seconds per node for the whole check (connect included)
+    node_check_cmd: Optional[List[str]] = (
+        None  # Template with {host}, {timeout}, {python}, {script}; None: ssh
+    )
+    node_check_max_concurrent: int = 32  # Nodes checked at once
+    node_check_slow_import: float = 10.0  # Imports slower than this mark the node slow (bad)
+    node_check_min_mem_frac: float = (
+        0.1  # Fail the node if less than this fraction of memory is available
     )
 
-    result_flush_interval: float = 5.0  # Workers only: flush buffered results this often. Masters forward results as they arrive
+    result_buffer_size: int = (
+        1000000  # No longer read: workers batch results by result_flush_interval only
+    )
+
+    result_flush_interval: float = 5.0  # Workers only: a result sender waits this long after taking a result, then sends everything queued. Masters forward results as they arrive
 
     task_buffer_size: int = 1000000  # no longer read by masters (one TaskUpdate per child per incoming update); kept so configs load
 
@@ -161,9 +185,7 @@ class LauncherConfig(BaseModel):
 
     task_flush_interval: float = 5.0  # no longer read by masters (tasks are sent as soon as they are placed); kept so configs load
 
-    task_request_size: Optional[int] = (
-        None  # size of the task request in work stealing mode
-    )
+    task_request_size: Optional[int] = None  # size of the task request in work stealing mode
 
     task_request_interval: float = (
         0.5  # Seconds between periodic task requests in workstealing mode
@@ -178,9 +200,7 @@ class LauncherConfig(BaseModel):
         flavor="mpich"
     )  ## Configuration to help build mpi options like -np, -ppn etc
 
-    executor_configs: Dict[str, SerializeAsAny[ExecutorConfig]] = Field(
-        default_factory=dict
-    )
+    executor_configs: Dict[str, SerializeAsAny[ExecutorConfig]] = Field(default_factory=dict)
     """Per-executor constructor arguments, keyed by the executor's registered name.
 
     The arguments an executor is built with are otherwise either derived at runtime by the
@@ -203,9 +223,7 @@ class LauncherConfig(BaseModel):
         """
         if not isinstance(value, dict):
             return value
-        return {
-            name: coerce_executor_config(name, entry) for name, entry in value.items()
-        }
+        return {name: coerce_executor_config(name, entry) for name, entry in value.items()}
 
     def executor_kwargs(self, name: str, **runtime: Any) -> Dict[str, Any]:
         """Constructor arguments for one executor.

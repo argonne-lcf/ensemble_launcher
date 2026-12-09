@@ -3,7 +3,7 @@
 The interesting failure modes are all on the wire. A ``LauncherConfig`` is serialised with
 ``model_dump_json``, embedded in a dict that is passed through ``json.dumps(..., default=str)``,
 written to a temp file, and rebuilt in a freshly-spawned child process with
-``model_validate_json`` (``AsyncMaster.asdict`` / ``_launch_child`` / ``AsyncMaster.fromdict``).
+``model_validate_json`` (``AsyncMaster.asdict`` / ``ChildManager._launch_children`` / ``AsyncMaster.fromdict``).
 Anything that survives an in-process round trip but not that one shows up as a wrong executor
 argument inside a worker, far from the config that caused it -- so every test here goes through
 :func:`_through_the_wire`.
@@ -54,9 +54,7 @@ def test_no_configs_is_the_identity():
 
 def test_unconfigured_executor_is_untouched():
     """Configuring one executor must not reach the others."""
-    config = _through_the_wire(
-        LauncherConfig(executor_configs={"async_loky": {"max_workers": 4}})
-    )
+    config = _through_the_wire(LauncherConfig(executor_configs={"async_loky": {"max_workers": 4}}))
     assert config.executor_kwargs("async_mpi", **RUNTIME) == RUNTIME
     assert config.executor_kwargs("async_loky", **RUNTIME)["max_workers"] == 4
 
@@ -72,9 +70,7 @@ def test_subclass_survives_the_wire():
     Without `SerializeAsAny` pydantic serialises to the declared base and drops every
     subclass field, so `timeout` would simply vanish between master and worker.
     """
-    config = _through_the_wire(
-        LauncherConfig(executor_configs={"async_loky": {"timeout": 60.0}})
-    )
+    config = _through_the_wire(LauncherConfig(executor_configs={"async_loky": {"timeout": 60.0}}))
     loky = config.executor_configs["async_loky"]
     assert isinstance(loky, AsyncLokyConfig)
     assert loky.timeout == 60.0
@@ -87,9 +83,7 @@ def test_unset_fields_do_not_clobber_runtime_values():
     with every field in `model_fields_set` on the far side and overwrites each runtime
     argument with `None`.
     """
-    config = _through_the_wire(
-        LauncherConfig(executor_configs={"async_loky": {"max_workers": 4}})
-    )
+    config = _through_the_wire(LauncherConfig(executor_configs={"async_loky": {"max_workers": 4}}))
     kwargs = config.executor_kwargs("async_loky", **RUNTIME)
     assert kwargs["max_workers"] == 4
     assert kwargs["gpu_selector"] == "ZE_AFFINITY_MASK"
@@ -113,25 +107,19 @@ def test_nested_model_stays_a_model():
     launch command, so a dict here is an `AttributeError` at the first submit in a worker.
     """
     config = _through_the_wire(
-        LauncherConfig(
-            executor_configs={"async_mpi": {"mpi_config": MPIConfig(flavor="openmpi")}}
-        )
+        LauncherConfig(executor_configs={"async_mpi": {"mpi_config": MPIConfig(flavor="openmpi")}})
     )
     mpi = config.executor_configs["async_mpi"]
     assert isinstance(mpi, AsyncMPIConfig)
     assert isinstance(mpi.mpi_config, MPIConfig)
     assert mpi.mpi_config.launcher == "mpirun"
     assert mpi.mpi_config.nprocesses_flag == "-np"
-    assert isinstance(
-        config.executor_kwargs("async_mpi", **RUNTIME)["mpi_config"], MPIConfig
-    )
+    assert isinstance(config.executor_kwargs("async_mpi", **RUNTIME)["mpi_config"], MPIConfig)
 
 
 def test_serialization_is_idempotent():
     """Two hops must produce the same bytes as one -- children launch children."""
-    config = LauncherConfig(
-        executor_configs={"async_loky": {"timeout": 60.0, "max_workers": 4}}
-    )
+    config = LauncherConfig(executor_configs={"async_loky": {"timeout": 60.0, "max_workers": 4}})
     once = _through_the_wire(config)
     twice = _through_the_wire(once)
     assert once.model_dump_json() == config.model_dump_json()
@@ -157,9 +145,7 @@ def test_config_beats_the_top_level_scalar():
 
 def test_unknown_executor_name_falls_back_to_the_base():
     """An externally-registered executor is configurable without a config class."""
-    config = _through_the_wire(
-        LauncherConfig(executor_configs={"some_plugin": {"whatever": 7}})
-    )
+    config = _through_the_wire(LauncherConfig(executor_configs={"some_plugin": {"whatever": 7}}))
     entry = config.executor_configs["some_plugin"]
     assert type(entry) is ExecutorConfig
     assert config.executor_kwargs("some_plugin", **RUNTIME)["whatever"] == 7
@@ -202,8 +188,6 @@ def test_cluster_secret_survives():
     from `model_fields_set`. Filtering unset fields at the `LauncherConfig` level would drop
     it and break cluster mode.
     """
-    config = LauncherConfig(
-        cluster=True, executor_configs={"async_loky": {"max_workers": 4}}
-    )
+    config = LauncherConfig(cluster=True, executor_configs={"async_loky": {"max_workers": 4}})
     assert config.cluster_secret is not None
     assert _through_the_wire(config).cluster_secret == config.cluster_secret

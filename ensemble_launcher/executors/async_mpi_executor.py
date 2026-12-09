@@ -118,21 +118,15 @@ class AsyncMPIExecutor(Executor):
                     for node in job_resource.nodes:
                         f.write(f"{node}\n")
                 launcher_cmd += [cfg.hostfile_flag, hostfile_path]
-                self.logger.info(
-                    f"Created hostfile with {nnodes} nodes at {hostfile_path}"
-                )
+                self.logger.info(f"Created hostfile with {nnodes} nodes at {hostfile_path}")
             else:
                 launcher_cmd += [cfg.hosts_flag, ",".join(job_resource.nodes)]
 
         # CPU affinity
         if isinstance(job_resource.resources[0], NodeResourceList):
-            common_cpus = set.intersection(
-                *[set(nr.cpus) for nr in job_resource.resources]
-            )
+            common_cpus = set.intersection(*[set(nr.cpus) for nr in job_resource.resources])
             if common_cpus != set(job_resource.resources[0].cpus):
-                self.logger.warning(
-                    "Can't use same CPUs on all nodes. Skipping cpu binding."
-                )
+                self.logger.warning("Can't use same CPUs on all nodes. Skipping cpu binding.")
             else:
                 cores = ":".join(map(str, job_resource.resources[0].cpus))
                 if cfg.cpu_bind_method == "list" and cfg.cpu_bind_flag:
@@ -155,10 +149,7 @@ class AsyncMPIExecutor(Executor):
                 ##defaults to Aurora (Level zero)
                 self.logger.info(f"Using {self.gpu_selector} for pinning GPUs")
                 common_gpus = set.intersection(
-                    *[
-                        set(node_resource.gpus)
-                        for node_resource in job_resource.resources
-                    ]
+                    *[set(node_resource.gpus) for node_resource in job_resource.resources]
                 )
                 use_common_gpus = common_gpus == set(job_resource.resources[0].gpus)
                 fname = os.path.join(self.tmp_dir, f"gpu_affinity_file_{task_id}.sh")
@@ -186,9 +177,7 @@ class AsyncMPIExecutor(Executor):
                             }
                         )
                 else:
-                    bash_script = gen_affinity_bash_script_2(
-                        num_gpu_ids, ppn, self.gpu_selector
-                    )
+                    bash_script = gen_affinity_bash_script_2(num_gpu_ids, ppn, self.gpu_selector)
                     setup_files[fname] = bash_script
                     launcher_cmd.append(fname)
                     ##Here you need to set the environment variables for each node
@@ -208,16 +197,22 @@ class AsyncMPIExecutor(Executor):
         job_resource: JobResource,
         task: Union[str, Callable, List],
         task_args: Tuple = (),
-        task_kwargs: Dict[str, Any] = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict[str, Any]] = None,
+        env: Optional[Dict[str, Any]] = None,
         mpi_args: Tuple = (),
-        mpi_kwargs: Dict[str, Any] = {},
+        mpi_kwargs: Optional[Dict[str, Any]] = None,
         serial_launch: bool = False,
         run_dir: str = os.getcwd(),
         stdout_file: Optional[str] = None,
         stderr_file: Optional[str] = None,
         **kwargs,
     ):
+        if mpi_kwargs is None:
+            mpi_kwargs = {}
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         task_id = str(uuid.uuid4())
         asyncio_task = asyncio.create_task(
             self.asubmit(
@@ -244,22 +239,28 @@ class AsyncMPIExecutor(Executor):
         job_resource: JobResource,
         task: Union[str, Callable, List],
         task_args: Tuple = (),
-        task_kwargs: Dict[str, Any] = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict[str, Any]] = None,
+        env: Optional[Dict[str, Any]] = None,
         mpi_args: Tuple = (),
-        mpi_kwargs: Dict[str, Any] = {},
+        mpi_kwargs: Optional[Dict[str, Any]] = None,
         serial_launch: bool = False,
         run_dir: str = os.getcwd(),
         stdout_file: Optional[str] = None,
         stderr_file: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> AsyncFuture:
+        if mpi_kwargs is None:
+            mpi_kwargs = {}
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if task_id is None:
             # task is a str command
             task_id = str(uuid.uuid4())
 
-        resource_pinning_cmd, resource_pinning_env, setup_files = (
-            self._build_resource_cmd(task_id, job_resource)
+        resource_pinning_cmd, resource_pinning_env, setup_files = self._build_resource_cmd(
+            task_id, job_resource
         )
 
         additional_mpi_opts = []
@@ -269,9 +270,9 @@ class AsyncMPIExecutor(Executor):
 
         if callable(task):
             tmp_fname = os.path.join(self.tmp_dir, f"callable_{task_id}.pkl")
-            task_str = base64.b64encode(
-                cloudpickle.dumps((task, task_args, task_kwargs))
-            ).decode("utf-8")
+            task_str = base64.b64encode(cloudpickle.dumps((task, task_args, task_kwargs))).decode(
+                "utf-8"
+            )
             if not await self.write_file_to_nodes(
                 tmp_fname, content=task_str, nodes=job_resource.nodes, encoded=True
             ):
@@ -368,17 +369,11 @@ class AsyncMPIExecutor(Executor):
         base_cmd = (
             [cfg.launcher]
             + [cfg.nprocesses_flag, str(len(nodes))]
-            + (
-                [cfg.processes_per_node_flag, "1"]
-                if cfg.processes_per_node_flag
-                else []
-            )
+            + ([cfg.processes_per_node_flag, "1"] if cfg.processes_per_node_flag else [])
         )
 
         if len(nodes) >= cfg.hostfile_threshold and cfg.hostfile_flag:
-            hostfile_path = os.path.join(
-                self.tmp_dir, f"hostfile_{str(uuid.uuid4())}.txt"
-            )
+            hostfile_path = os.path.join(self.tmp_dir, f"hostfile_{str(uuid.uuid4())}.txt")
             with open(hostfile_path, "w") as f:
                 for node in nodes:
                     f.write(f"{node}\n")
@@ -481,9 +476,7 @@ class AsyncMPIExecutor(Executor):
         stderr_file: Optional[str] = None,
     ):
         for fname, content in (setup_files or {}).items():
-            if not await self.write_file_to_nodes(
-                fname, content, nodes or [], executable=True
-            ):
+            if not await self.write_file_to_nodes(fname, content, nodes or [], executable=True):
                 self.logger.warning(f"Failed to write {fname} to the task's nodes")
         self.logger.info(f"executing: {' '.join(cmd)}")
 
@@ -548,14 +541,10 @@ class AsyncMPIExecutor(Executor):
                 err_str = std_err.decode() if std_err else ""
 
             if p.returncode != 0:
-                self.logger.error(
-                    f"Task {task_id} failed with return code {p.returncode}"
-                )
+                self.logger.error(f"Task {task_id} failed with return code {p.returncode}")
                 self.logger.error(f"stderr: {err_str}")
                 self.logger.error(f"stdout: {out_str}")
-                raise RuntimeError(
-                    f"Task {task_id} failed with return code {p.returncode}"
-                )
+                raise RuntimeError(f"Task {task_id} failed with return code {p.returncode}")
             return out_str + "," + err_str
 
         finally:
@@ -568,9 +557,7 @@ class AsyncMPIExecutor(Executor):
                 if proc._transport is not None:
                     proc._transport.close()
 
-    def _kill_process_group(
-        self, process: asyncio.subprocess.Process, force: bool
-    ) -> None:
+    def _kill_process_group(self, process: asyncio.subprocess.Process, force: bool) -> None:
         """Send signal to the entire process group so MPI worker children are also killed."""
         if process.returncode is not None:
             return
@@ -599,11 +586,24 @@ class AsyncMPIExecutor(Executor):
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
             self._owns_tmp_dir = False
 
-    async def ashutdown(self, wait: bool = False) -> None:
-        """Async shutdown: kill process groups and await all asyncio tasks."""
-        force = not wait
+    async def ashutdown(self, timeout: float = 5.0) -> None:
+        """SIGTERM every process group, give the processes ``timeout`` seconds to exit, then
+        SIGKILL what is left. A child node takes SIGTERM as its close path and removes its
+        own scratch files, which a SIGKILL would leave behind."""
+        processes = [p for p in self._processes.values() if p.returncode is None]
+        for process in processes:
+            self._kill_process_group(process, force=False)
+        if processes and timeout > 0:
+            waits = [asyncio.ensure_future(p.wait()) for p in processes]
+            _, pending = await asyncio.wait(waits, timeout=timeout)
+            for w in pending:
+                w.cancel()
+            if pending:
+                self.logger.warning(
+                    f"{len(pending)} process(es) still running {timeout}s after SIGTERM; killing"
+                )
         for process in list(self._processes.values()):
-            self._kill_process_group(process, force)
+            self._kill_process_group(process, force=True)
             if process._transport is not None:
                 process._transport.close()
         if self._tasks:

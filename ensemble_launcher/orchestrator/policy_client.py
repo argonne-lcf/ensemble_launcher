@@ -124,9 +124,7 @@ class PolicyClient:
                 fut.set_exception(PolicyStateError("client torn down"))
 
         if self._loop is not None:
-            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop).result(
-                timeout=10.0
-            )
+            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop).result(timeout=10.0)
             self._loop.call_soon_threadsafe(self._loop.stop)
         if self._thread is not None:
             self._thread.join(timeout=5.0)
@@ -193,8 +191,7 @@ class PolicyClient:
     def _request(self, op: str, params: Dict[str, Any]) -> ConcurrentFuture:
         if not self._started:
             raise RuntimeError(
-                "PolicyClient is not started; call start() or use it as a "
-                "context manager"
+                "PolicyClient is not started; call start() or use it as a context manager"
             )
         params = dict(params)
         params.setdefault("policy_kind", self._policy_kind)
@@ -265,9 +262,9 @@ class PolicyClient:
                 while applying it. In the latter case the node rolled back to its
                 previous state, so a failed call leaves nothing half-applied.
         """
-        return self._resolve(
-            self.set_state_async(state, merge=merge, rescore=rescore), timeout
-        )["state"]
+        return self._resolve(self.set_state_async(state, merge=merge, rescore=rescore), timeout)[
+            "state"
+        ]
 
     def get_state_async(self, keys: Optional[List[str]] = None) -> ConcurrentFuture:
         """Non-blocking :meth:`get_state`. The future resolves to the full reply dict
@@ -279,9 +276,7 @@ class PolicyClient:
     ) -> ConcurrentFuture:
         """Non-blocking :meth:`set_state`. Resolves to the full reply dict, whose
         ``rescored`` field reports how many tasks were re-prioritized."""
-        return self._request(
-            "set", {"state": state, "merge": merge, "rescore": rescore}
-        )
+        return self._request("set", {"state": state, "merge": merge, "rescore": rescore})
 
     @property
     def node_id(self) -> str:
@@ -322,9 +317,7 @@ class PolicyGroupClient:
                     f"No policy endpoints found under {checkpoint_dir}. Launch with "
                     "cluster=True or enable_policy_client=True."
                 )
-        self._clients = [
-            PolicyClient(checkpoint_dir, node_id=n, **kwargs) for n in node_ids
-        ]
+        self._clients = [PolicyClient(checkpoint_dir, node_id=n, **kwargs) for n in node_ids]
 
     def start(self) -> None:
         for c in self._clients:
@@ -367,8 +360,5 @@ class PolicyGroupClient:
         group is possible, and a caller that needs consistency should re-read with
         :meth:`get_state`.
         """
-        futs = [
-            (c, c.set_state_async(state, merge=merge, rescore=rescore))
-            for c in self._clients
-        ]
+        futs = [(c, c.set_state_async(state, merge=merge, rescore=rescore)) for c in self._clients]
         return {c.node_id: c._resolve(f, timeout)["state"] for c, f in futs}

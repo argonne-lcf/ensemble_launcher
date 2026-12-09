@@ -108,7 +108,7 @@ class TaskStore(Mapping):
         """A TaskUpdate carrying these tasks (with their uids), in this order."""
 
     @abstractmethod
-    def build_failed_results(self, idx, sender: str, reason: str) -> Tuple["IResultBatch", "np.ndarray"]:
+    def build_failed_results(self, idx, reason: str) -> Tuple["IResultBatch", "np.ndarray"]:
         """A failed result for each of these tasks that is still live, built from the store's
         own columns. Returns ``(batch, handles)``: row i of the batch is ``handles[i]``."""
 

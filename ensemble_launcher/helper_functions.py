@@ -1,17 +1,17 @@
+import json
 import os
 import socket
-from ensemble_launcher.comm import Result
-import json
-from subprocess import check_output, DEVNULL
+from subprocess import DEVNULL, check_output
 
+from ensemble_launcher.comm import Result
 
 
 def get_nodes():
-    
-    fname = os.getenv("PBS_NODEFILE","/dev/null")
+
+    fname = os.getenv("PBS_NODEFILE", "/dev/null")
     with open(fname) as f:
         lines = f.readlines()
-    
+
     if len(lines) > 0:
         return [line.split(".")[0] for line in lines]
     else:
@@ -36,8 +36,7 @@ def str_to_num(s: str) -> int | float:
 
 
 def get_gpus() -> tuple[list[int | float], str]:
-    """Get the list of GPUs available on the system node
-    """
+    """Get the list of GPUs available on the system node"""
     # NVIDIA
     try:
         mask = os.environ.get("CUDA_VISIBLE_DEVICES", "")
@@ -49,7 +48,7 @@ def get_gpus() -> tuple[list[int | float], str]:
             output = check_output(["nvidia-smi", "-L"], stderr=DEVNULL).decode("utf-8").splitlines()
             gpus = list(range(len(output)))
         return gpus, "nvidia"
-    except:
+    except Exception:
         pass
 
     # Intel
@@ -60,7 +59,9 @@ def get_gpus() -> tuple[list[int | float], str]:
             for gpu in mask.split(","):
                 gpus.append(str_to_num(gpu))
         else:
-            output = check_output(["xpu-smi", "discovery"], stderr=DEVNULL).decode("utf-8").splitlines()
+            output = (
+                check_output(["xpu-smi", "discovery"], stderr=DEVNULL).decode("utf-8").splitlines()
+            )
             gpu_card = 0
             for line in output:
                 if "SOC UUID:" in line:
@@ -75,7 +76,7 @@ def get_gpus() -> tuple[list[int | float], str]:
                     gpus.append(i + 0.0)
                     gpus.append(i + 0.1)
         return gpus, "intel"
-    except:
+    except Exception:
         pass
 
     return [], ""
@@ -86,15 +87,15 @@ def write_results_to_json(results: Result, fname: str = "./results.json"):
     results_dict = {}
     for r in results.data:
         if isinstance(r.data, bytes):
-            data = r.data.decode('utf-8')
+            data = r.data.decode("utf-8")
         else:
             data = r.data
-        
+
         # Handle newlines in the data
-        if isinstance(data, str) and '\n' in data:
-            results_dict[r.task_id] = data.split('\n')
+        if isinstance(data, str) and "\n" in data:
+            results_dict[r.task_id] = data.split("\n")
         else:
             results_dict[r.task_id] = data
-    
-    with open(fname,"w") as f:
-        json.dump(results_dict,f,indent=4)
+
+    with open(fname, "w") as f:
+        json.dump(results_dict, f, indent=4)

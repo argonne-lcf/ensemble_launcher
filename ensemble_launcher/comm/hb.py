@@ -30,6 +30,8 @@ class HeartBeatProcess:
         control_queue: MPQueue,
         notify_queue: MPQueue,
         initial_children: Optional[Dict[str, str]] = None,
+        child_startup_timeout: Optional[float] = None,
+        initial_generations: Optional[Dict[str, int]] = None,
     ):
         self.logger = None
         self._node_id = node_id
@@ -39,10 +41,18 @@ class HeartBeatProcess:
         self._hb_server_conns = list(hb_server_conns)
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat_dead_threshold = heartbeat_dead_threshold
+        # A child that never pings within this many seconds of being registered is dead
+        # (it failed to launch). None: wait for its first ping forever.
+        self._child_startup_timeout = child_startup_timeout
         self._control_queue = control_queue
         self._notify_queue = notify_queue
 
         self._children: Dict[str, Optional[float]] = {}
+        # When each child was registered (set in this process), for the startup deadline.
+        self._registered: Dict[str, float] = {}
+        # Which registration of a child this is: every report carries it, so the owner can
+        # drop a report about a child's previous process (removed and added again).
+        self._generation: Dict[str, int] = dict(initial_generations or {})
         self._children_secrets: Dict[str, str] = {}
         if initial_children:
             for child_id, child_secret in initial_children.items():
@@ -89,9 +99,7 @@ class HeartBeatProcess:
     async def _run(self):
         self._stop = asyncio.Event()
 
-        self.logger.info(
-            f"{self._node_id}: HB opening {len(self._hb_server_conns)} server conn(s)"
-        )
+        self.logger.info(f"{self._node_id}: HB opening {len(self._hb_server_conns)} server conn(s)")
         for conn in self._hb_server_conns:
             if not conn.is_open:
                 await conn.open()
@@ -115,6 +123,7 @@ class HeartBeatProcess:
             self._tasks.append(asyncio.create_task(self._hb_recv_loop(conn)))
 
         for child_id in self._children:
+            self._registered[child_id] = time.perf_counter()
             self._start_child_dispatch(child_id)
 
         self._tasks.append(asyncio.create_task(self._dead_check_loop()))
@@ -147,14 +156,10 @@ class HeartBeatProcess:
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
-                    self.logger.warning(
-                        f"{self._node_id}: HB send to parent error: {e}"
-                    )
+                    self.logger.warning(f"{self._node_id}: HB send to parent error: {e}")
 
                 try:
-                    raw = await asyncio.wait_for(
-                        conn.recv(), timeout=self._heartbeat_interval
-                    )
+                    raw = await asyncio.wait_for(conn.recv(), timeout=self._heartbeat_interval)
                     if raw is not None and len(raw) >= 2 and raw[1] == _HB_PING:
                         if not self._parent_ready_sent:
                             self._notify_queue.put(("ready_parent",))
@@ -165,9 +170,7 @@ class HeartBeatProcess:
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
-                    self.logger.warning(
-                        f"{self._node_id}: HB recv from parent error: {e}"
-                    )
+                    self.logger.warning(f"{self._node_id}: HB recv from parent error: {e}")
 
                 elapsed = time.time() - self._last_parent_hb_time
                 if elapsed > self._heartbeat_dead_threshold:
@@ -214,7 +217,9 @@ class HeartBeatProcess:
                         self.logger.info(
                             f"{self._node_id}: HB first ping from child {child_id}, sending ready_child"
                         )
-                        self._notify_queue.put(("ready_child", child_id))
+                        self._notify_queue.put(
+                            ("ready_child", child_id, self._generation.get(child_id, 0))
+                        )
 
                 except asyncio.CancelledError:
                     break
@@ -232,16 +237,36 @@ class HeartBeatProcess:
                 await asyncio.sleep(jitter)
                 now = time.perf_counter()
                 for child_id, last in list(self._children.items()):
-                    if last is not None:
+                    if last is None:
+                        self._check_startup_deadline(child_id, now)
+                    else:
                         elapsed = now - last
                         if elapsed > self._heartbeat_dead_threshold:
                             self.logger.warning(
                                 f"{self._node_id}: Child {child_id} HB dead "
                                 f"(last={elapsed:.1f}s ago, threshold={self._heartbeat_dead_threshold}s)"
                             )
-                            self._notify_queue.put(("dead_child", child_id))
+                            self._notify_queue.put(
+                                ("dead_child", child_id, self._generation.get(child_id, 0))
+                            )
         except asyncio.CancelledError:
             pass
+
+    def _check_startup_deadline(self, child_id: str, now: float) -> None:
+        """Declare a child that never pinged dead once its startup deadline passes (once)."""
+        if self._child_startup_timeout is None:
+            return
+        registered = self._registered.get(child_id)
+        if registered is None:
+            return
+        waited = now - registered
+        if waited > self._child_startup_timeout:
+            self.logger.warning(
+                f"{self._node_id}: Child {child_id} sent no heartbeat within "
+                f"{self._child_startup_timeout}s of launch; declaring it dead"
+            )
+            self._registered.pop(child_id, None)  # report once
+            self._notify_queue.put(("dead_child", child_id, self._generation.get(child_id, 0)))
 
     async def _parent_alive_check_loop(self):
         try:
@@ -263,9 +288,7 @@ class HeartBeatProcess:
         try:
             while not self._stop.is_set():
                 try:
-                    msg = await loop.run_in_executor(
-                        None, self._control_queue.get, True, 0.1
-                    )
+                    msg = await loop.run_in_executor(None, self._control_queue.get, True, 0.1)
                 except queue.Empty:
                     continue
                 except asyncio.CancelledError:
@@ -278,7 +301,9 @@ class HeartBeatProcess:
                     break
                 elif kind == "add_child":
                     child_id, child_secret = msg[1], msg[2]
+                    self._generation[child_id] = msg[3] if len(msg) > 3 else 0
                     self._children[child_id] = None
+                    self._registered[child_id] = time.perf_counter()
                     self._children_secrets[child_id] = child_secret
                     for conn in self._hb_server_conns:
                         conn.add_expected_remote(child_id, child_secret)
@@ -287,6 +312,8 @@ class HeartBeatProcess:
                 elif kind == "remove_child":
                     child_id = msg[1]
                     self._children.pop(child_id, None)
+                    self._registered.pop(child_id, None)
+                    self._generation.pop(child_id, None)
                     self._children_secrets.pop(child_id, None)
                     for conn in self._hb_server_conns:
                         conn.remove_expected_remote(child_id)
@@ -305,8 +332,6 @@ class HeartBeatProcess:
                     self._hb_server_conns.append(conn)
                     task = asyncio.create_task(self._hb_recv_loop(conn))
                     self._tasks.append(task)
-                    self.logger.info(
-                        f"{self._node_id}: HB added server conn {conn.address}"
-                    )
+                    self.logger.info(f"{self._node_id}: HB added server conn {conn.address}")
         except asyncio.CancelledError:
             pass

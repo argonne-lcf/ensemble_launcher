@@ -1,6 +1,5 @@
 import concurrent.futures
 import inspect
-import os
 import string as _string_stdlib
 import uuid
 import warnings
@@ -118,7 +117,7 @@ class ELFastMCP(FastMCP):
                     bound_args = new_sig.bind(*args, **kwargs)
                     bound_args.apply_defaults()
                 except TypeError as e:
-                    raise TypeError(f"Error binding arguments for ensemble: {e}")
+                    raise TypeError(f"Error binding arguments for ensemble: {e}") from e
 
                 list_arguments = bound_args.arguments
                 if not list_arguments:
@@ -165,9 +164,7 @@ class ELFastMCP(FastMCP):
 
         def _register_str(cmd_template: str):
             if not name:
-                raise ValueError(
-                    "name is required when registering a string command template"
-                )
+                raise ValueError("name is required when registering a string command template")
             if not description:
                 raise ValueError(
                     "description is required when registering a string command template"
@@ -322,9 +319,7 @@ class ELFastMCP(FastMCP):
 
         def _register_str(cmd_template: str):
             if not name:
-                raise ValueError(
-                    "name is required when registering a string command template"
-                )
+                raise ValueError("name is required when registering a string command template")
             if not description:
                 raise ValueError(
                     "description is required when registering a string command template"
@@ -341,9 +336,7 @@ class ELFastMCP(FastMCP):
             params = _parse_template_params(cmd_template)
             sig = inspect.Signature(
                 parameters=[
-                    inspect.Parameter(
-                        p, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Any
-                    )
+                    inspect.Parameter(p, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Any)
                     for p in params
                 ],
                 return_annotation=str,
@@ -399,9 +392,7 @@ class ELFastMCP(FastMCP):
 
     def init_client(self):
         if self._checkpoint_dir is not None:
-            self._client = ClusterClient(
-                checkpoint_dir=self._checkpoint_dir, node_id=self._node_id
-            )
+            self._client = ClusterClient(checkpoint_dir=self._checkpoint_dir, node_id=self._node_id)
             self._client.start()
 
     def run(self, transport: Literal["sse", "stdio", "streamable-http"] = "stdio"):

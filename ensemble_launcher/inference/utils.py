@@ -9,11 +9,12 @@ import tempfile
 import uuid
 from logging import Logger
 from pathlib import Path
+from time import perf_counter
 from types import ModuleType
 from typing import Any, Dict, Iterable, List, Optional, Type
-from time import perf_counter
 
 from ensemble_launcher.comm.pipe import find_free_port
+
 
 def _setup_vllm_file_logging(log_file: str):
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
@@ -35,16 +36,16 @@ def _setup_vllm_file_logging(log_file: str):
                 "filename": log_file,
             }
         },
-        "loggers": {
-            "vllm": {"handlers": ["vllm"], "level": "DEBUG", "propagate": False}
-        },
+        "loggers": {"vllm": {"handlers": ["vllm"], "level": "DEBUG", "propagate": False}},
     }
     cfg_path = os.path.join(tempfile.gettempdir(), f"vllm_log_cfg_{os.getpid()}.json")
     with open(cfg_path, "w") as f:
         json.dump(config, f)
     os.environ["VLLM_LOGGING_CONFIG_PATH"] = cfg_path
 
+
 setup_vllm_file_logging = _setup_vllm_file_logging
+
 
 def _build_model_cache(logger: Logger = None) -> int:
     """
@@ -113,10 +114,7 @@ def _build_model_cache(logger: Logger = None) -> int:
     modelinfo_dir = os.path.join(cache_root, "modelinfo")
     if os.path.isdir(modelinfo_dir):
         if logger is not None:
-            logger.info(
-                f"Found existing modelinfo cache at {modelinfo_dir}; "
-                "skipping build"
-            )
+            logger.info(f"Found existing modelinfo cache at {modelinfo_dir}; skipping build")
         return 0
 
     if logger is not None:
@@ -172,9 +170,7 @@ def _build_model_cache(logger: Logger = None) -> int:
             except Exception as e:
                 failed += 1
                 if logger is not None:
-                    logger.warning(
-                        f"[FAIL] {fqmod}:{cls_name} ({e.__class__.__name__})"
-                    )
+                    logger.warning(f"[FAIL] {fqmod}:{cls_name} ({e.__class__.__name__})")
                 continue
 
     if logger is not None:
@@ -187,6 +183,7 @@ def _build_model_cache(logger: Logger = None) -> int:
 
 
 build_model_cache = _build_model_cache
+
 
 def call_llm(
     model: str,
@@ -207,7 +204,6 @@ def call_llm(
         "gpu_memory_utilization": 0.90,
         "max_num_seqs": 1,
         "disable_custom_all_reduce": True,
-        "max_num_seqs": 1,
     }
     default_sampling_kwargs = {
         "temperature": 0.0,
@@ -232,7 +228,7 @@ def call_llm(
 
     if log_file_path is not None:
         setup_vllm_file_logging(log_file=log_file_path)
-        
+
     from vllm import LLM, SamplingParams
 
     sampling_params = SamplingParams(**sampling_kwargs)
@@ -249,7 +245,7 @@ def call_llm(
 
     return {
         "responses": outputs,
-        "total_time": tot_time, 
+        "total_time": tot_time,
         "initialization_time": init_time,
-        "inference_time": inf_time
+        "inference_time": inf_time,
     }

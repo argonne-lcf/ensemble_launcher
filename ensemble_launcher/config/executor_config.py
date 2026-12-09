@@ -53,11 +53,7 @@ class ExecutorConfig(BaseModel):
         every runtime argument with ``None``".  Dropping unset fields here keeps the set/unset
         distinction across the wire, and still lets a caller pass an explicit ``None``.
         """
-        return {
-            key: value
-            for key, value in handler(self).items()
-            if key in self.model_fields_set
-        }
+        return {key: value for key, value in handler(self).items() if key in self.model_fields_set}
 
     def overrides(self) -> Dict[str, Any]:
         """The explicitly-set fields, as keyword arguments for the executor's constructor.
@@ -182,15 +178,15 @@ def coerce_executor_config(name: str, value: Any) -> ExecutorConfig:
 
 
 __all__ = [
-    "ExecutorConfig",
-    "PoolExecutorConfig",
-    "AsyncProcessPoolConfig",
-    "AsyncThreadPoolConfig",
     "AsyncLokyConfig",
-    "AsyncPinnedConfig",
     "AsyncMPIConfig",
     "AsyncMPIPoolConfig",
-    "register_executor_config",
-    "get_executor_config_class",
+    "AsyncPinnedConfig",
+    "AsyncProcessPoolConfig",
+    "AsyncThreadPoolConfig",
+    "ExecutorConfig",
+    "PoolExecutorConfig",
     "coerce_executor_config",
+    "get_executor_config_class",
+    "register_executor_config",
 ]

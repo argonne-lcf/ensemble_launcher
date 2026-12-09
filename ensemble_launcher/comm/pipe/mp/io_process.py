@@ -35,27 +35,21 @@ class MPIOProcess(IOProcess):
         if not self._conn.closed:
             self._conn.close()
 
-    async def _raw_send(
+    def _raw_send(
         self,
         data: Union[bytes, List[bytes]],
-        msg_id: Optional[int] = None,
+        msg_id: Optional[bytes] = None,
         target_id: Optional[str] = None,
-    ) -> bool:
-        """Send frames via multiprocessing pipe.
+    ) -> asyncio.Future:
+        """Send frames via multiprocessing pipe; the executor's future for the blocking send.
 
-        Sends: [identity_frame, msg_id(8B)?, *data_frames]
+        Sends: [identity_frame, msg_id(16B)?, *data_frames]
         """
-        if msg_id is not None:
-            frames = [self._identity_frame, msg_id.to_bytes(8, "big")]
-        else:
-            frames = [self._identity_frame]
-        if isinstance(data, list):
-            frames.extend(data)
-        else:
-            frames.append(data)
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._conn.send, frames)
-        return True
+        frames = [self._identity_frame, msg_id] if msg_id is not None else [self._identity_frame]
+        # The pipe pickles the frames, and a memoryview (a zero-copy column) can't be pickled.
+        for f in data if isinstance(data, list) else [data]:
+            frames.append(bytes(f) if isinstance(f, memoryview) else f)
+        return asyncio.get_running_loop().run_in_executor(None, self._conn.send, frames)
 
     def _poll_recv(self):
         while not self._stop_recv.is_set() and not self._conn.closed:
@@ -66,7 +60,7 @@ class MPIOProcess(IOProcess):
     async def _raw_recv(self) -> List[bytes]:
         """Receive frames via multiprocessing pipe.
 
-        Returns: [identity_frame, msg_id(8B)?, blob]
+        Returns: [identity_frame, msg_id(16B)?, blob]
         """
         loop = asyncio.get_running_loop()
         try:
@@ -74,7 +68,6 @@ class MPIOProcess(IOProcess):
         except asyncio.CancelledError:
             self._stop_recv.set()
             raise
-
 
 
 __all__ = ["MPIOProcess"]

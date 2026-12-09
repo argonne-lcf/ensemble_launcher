@@ -94,15 +94,17 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         driver_only: bool = False,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if len(job_resource.nodes) > 1 and not driver_only:
-            raise ValueError(
-                "MultiProcessingExecutor can only execute single node tasks"
-            )
+            raise ValueError("MultiProcessingExecutor can only execute single node tasks")
 
         req = job_resource.resources[0]
         if isinstance(req, NodeResourceCount):
@@ -143,17 +145,35 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
 
         return asyncio.wrap_future(future)
 
-    def shutdown(self, wait=True, kill_workers=False, **kwargs):
-        """``kill_workers=True`` kills the pool's processes first, so a running task does not
-        hold up the shutdown (the worker passes it: it has already failed its running tasks).
-        Without it, running tasks are waited for -- the master's child executor runs each child
-        node as a task here, and killing it mid-stop would orphan that child's own pool."""
+    def shutdown(self, wait=True, kill_workers=False, timeout: float = 5.0, **kwargs):
+        """SIGTERM the pool's processes, wait up to ``timeout`` seconds for the running tasks
+        to finish, then kill the processes. A child node running here takes SIGTERM as its
+        close path and cleans up (its own pool included); once its task is done its process
+        is only an idle pool process, safe to kill. (Waiting for the process itself is not
+        enough: a SIGTERM that lands while the node is still stopping is taken by the node,
+        and the pool process outlives it.) ``kill_workers=True`` skips the wait: the worker
+        passes it, having already failed its running tasks."""
+        import time
+
         processes = dict(self._processes) if self._processes else {}
         kwargs.setdefault("cancel_futures", True)
-        if kill_workers:
-            for p in processes.values():
-                if p.is_alive():
-                    p.kill()
+        live = [p for p in processes.values() if p.is_alive()]
+        for p in live:
+            p.terminate()
+        deadline = time.monotonic() + (0.0 if kill_workers else timeout)
+        while time.monotonic() < deadline and any(p.is_alive() for p in live):
+            if not any(not w.future.done() for w in list(self._pending_work_items.values())):
+                break  # every task finished: what is left is idle
+            time.sleep(0.05)
+        stuck = [p for p in live if p.is_alive()]
+        if stuck and not kill_workers and time.monotonic() >= deadline:
+            self.logger.warning(
+                f"{len(stuck)} process(es) still running {timeout}s after SIGTERM; killing"
+            )
+        for p in stuck:
+            p.kill()
+        for p in stuck:
+            p.join(timeout=5.0)
         super().shutdown(wait=wait, **kwargs)
         for p in processes.values():
             if p.is_alive():
@@ -165,9 +185,7 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
 
 @executor_registry.register("async_threadpool", type="async")
 class AsyncThreadPoolExecutor(ThreadPoolExecutor):
-    def __init__(
-        self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs
-    ):
+    def __init__(self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs):
         self.logger = logger
         self._gpu_selector = gpu_selector
         self._return_stdout = False
@@ -186,10 +204,12 @@ class AsyncThreadPoolExecutor(ThreadPoolExecutor):
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = None,
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> AsyncFuture:
+        if task_kwargs is None:
+            task_kwargs = {}
         if env is None:
             env = {}
 
@@ -261,17 +281,13 @@ class AsyncThreadPoolExecutor(ThreadPoolExecutor):
 
 @executor_registry.register("async_loky", type="async")
 class AsyncLokyExecutor:
-    def __init__(
-        self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs
-    ):
+    def __init__(self, logger: Logger, gpu_selector: str = "ZE_AFFINITY_MASK", **kwargs):
         self.logger = logger
         self._gpu_selector = gpu_selector
         self._return_stdout = kwargs.pop("return_stdout", False)
         max_workers = kwargs.pop("max_workers", None)
         self._timeout = kwargs.pop("timeout", 300)
-        self._executor = loky.get_reusable_executor(
-            max_workers=max_workers, timeout=self._timeout
-        )
+        self._executor = loky.get_reusable_executor(max_workers=max_workers, timeout=self._timeout)
 
         for i in range(os.cpu_count()):
             f = self._executor.submit(dummy_task)
@@ -284,11 +300,15 @@ class AsyncLokyExecutor:
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         driver_only: bool = False,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if len(job_resource.nodes) > 1 and not driver_only:
             raise ValueError("AsyncLokyExecutor can only execute single node tasks")
 
@@ -331,7 +351,7 @@ class AsyncLokyExecutor:
 
         return asyncio.wrap_future(future)
 
-    def shutdown(self, wait: bool = True, kill_workers: bool = False):
+    def shutdown(self, wait: bool = True, kill_workers: bool = False, **kwargs):
         self._executor.shutdown(wait=wait, kill_workers=kill_workers)
 
 
@@ -413,18 +433,14 @@ class AsyncPinnedExecutor:
             per_pool = max_workers // npools + (1 if i < max_workers % npools else 0)
             env = {gpu_selector: str(self._gpus[i])} if self._gpus else {}
             self._pools.append(
-                loky.ProcessPoolExecutor(
-                    max_workers=per_pool, timeout=self._timeout, env=env
-                )
+                loky.ProcessPoolExecutor(max_workers=per_pool, timeout=self._timeout, env=env)
             )
 
         for pool in self._pools:
             f = pool.submit(dummy_task)
             f.result()
 
-        self._pool_of_gpu: Dict[GpuId, int] = {
-            gpu: i for i, gpu in enumerate(self._gpus)
-        }
+        self._pool_of_gpu: Dict[GpuId, int] = {gpu: i for i, gpu in enumerate(self._gpus)}
         self._next_pool = 0  # round-robin cursor for tasks that ask for no GPU
 
         self.logger.info(
@@ -475,11 +491,15 @@ class AsyncPinnedExecutor:
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         driver_only: bool = False,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         if len(job_resource.nodes) > 1 and not driver_only:
             raise ValueError("AsyncPinnedExecutor can only execute single node tasks")
 
@@ -517,6 +537,6 @@ class AsyncPinnedExecutor:
 
         return asyncio.wrap_future(future)
 
-    def shutdown(self, wait: bool = True, kill_workers: bool = False):
+    def shutdown(self, wait: bool = True, kill_workers: bool = False, **kwargs):
         for pool in self._pools:
             pool.shutdown(wait=wait, kill_workers=kill_workers)

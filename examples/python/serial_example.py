@@ -1,8 +1,10 @@
-from time import sleep
 import argparse
-import socket
 import os
+import socket
+from time import sleep
+
 import psutil
+
 
 def parse_args() -> argparse.Namespace:
     """
@@ -18,6 +20,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--debug", action="store_true", help="Debug mode")
     return parser.parse_args()
 
+
 def main() -> None:
     """
     A simple Python script which runs in serial and sleeps for a given time.
@@ -32,10 +35,14 @@ def main() -> None:
         p = psutil.Process()
         cpu_affinity = p.cpu_affinity()
         gpu_affinity = os.getenv("ZE_AFFINITY_MASK") or os.getenv("CUDA_VISIBLE_DEVICES")
-        print(f"Hello from node {hostname}, CPU cores {cpu_affinity} and GPU {gpu_affinity}", flush=True)
-        
+        print(
+            f"Hello from node {hostname}, CPU cores {cpu_affinity} and GPU {gpu_affinity}",
+            flush=True,
+        )
+
     # Sleep for the given time
     sleep(args.sleep_time)
+
 
 if __name__ == "__main__":
     main()

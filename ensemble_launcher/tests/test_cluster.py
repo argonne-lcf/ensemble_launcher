@@ -203,9 +203,7 @@ async def test_async_master_cluster_dependencies(
     futures = {}
     prev_future = None
     for task_id, task in tasks.items():
-        prev_future = client.submit(
-            task, dependencies=[prev_future] if prev_future else None
-        )
+        prev_future = client.submit(task, dependencies=[prev_future] if prev_future else None)
         futures[task_id] = prev_future
 
     results = {}
@@ -293,27 +291,19 @@ if __name__ == "__main__":
     print("Testing Async Master with ProcessPool Executor for 1 task per core")
     asyncio.run(test_async_master_cluster(task_executor="async_processpool"))
     print("Testing Async Master with ProcessPool Executor for 10 tasks per core")
-    asyncio.run(
-        test_async_master_cluster(task_executor="async_processpool", ntasks_per_core=10)
-    )
+    asyncio.run(test_async_master_cluster(task_executor="async_processpool", ntasks_per_core=10))
     print("Testing Async Master with MPI Executor")
     asyncio.run(
-        test_async_master_cluster(
-            task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout
-        )
+        test_async_master_cluster(task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout)
     )
     ###
     print("Testing Async Worker with ProcessPool Executor for 1 task per core")
     asyncio.run(test_async_worker_cluster(task_executor="async_processpool"))
     print("Testing Async Worker with ProcessPool Executor for 10 tasks per core")
-    asyncio.run(
-        test_async_worker_cluster(task_executor="async_processpool", ntasks_per_core=10)
-    )
+    asyncio.run(test_async_worker_cluster(task_executor="async_processpool", ntasks_per_core=10))
     print("Testing Async Worker with MPI Executor")
     asyncio.run(
-        test_async_worker_cluster(
-            task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout
-        )
+        test_async_worker_cluster(task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout)
     )
 
 

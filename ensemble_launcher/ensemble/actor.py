@@ -2,8 +2,8 @@ import asyncio
 import collections
 import inspect
 import os
-import shutil
 import secrets
+import shutil
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -23,8 +23,7 @@ from ensemble_launcher.comm.pipe import (
     decode_identity,
     transport_registry,
 )
-from ensemble_launcher.ensemble import Task
-from ensemble_launcher.ensemble.ensemble import TaskKwargs
+from ensemble_launcher.ensemble.ensemble import Task, TaskKwargs
 from ensemble_launcher.logging import setup_logger
 
 _READY_SENTINEL = b"__ACTOR_READY__"
@@ -160,9 +159,7 @@ class ActorHandle:
     async def _send_loop(self):
         while not self._stop_event.is_set():
             try:
-                first = await asyncio.wait_for(
-                    self._output_queue.get(), timeout=1.0
-                )
+                first = await asyncio.wait_for(self._output_queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 continue
             # key_index=2 is target_id in (priority, payload, target_id)
@@ -181,9 +178,7 @@ class ActorHandle:
                                 break
                     else:
                         for _ in range(self._send_retries):
-                            success = await self._conn.send(
-                                payloads, timeout=self._send_timeout
-                            )
+                            success = await self._conn.send(payloads, timeout=self._send_timeout)
                             if success:
                                 break
                     if not success:
@@ -233,9 +228,7 @@ class PrivateActorHandle:
             async def proxy(*args, actor_id: Optional[str] = None, **kwargs):
                 tid = actor_id or self._default_target_id
                 if tid is None:
-                    raise ValueError(
-                        f"actor_id required for {name}() (no default_target_id set)"
-                    )
+                    raise ValueError(f"actor_id required for {name}() (no default_target_id set)")
                 await self.send((name, args, kwargs), target_id=tid)
                 return await self.recv(name)
 
@@ -348,15 +341,11 @@ class PrivateActorHandle:
                             if success:
                                 break
                         if not success:
-                            self.logger.warning(
-                                f"Batch send failed to {target_id}. Requeuing"
-                            )
+                            self.logger.warning(f"Batch send failed to {target_id}. Requeuing")
                             for it in items:
                                 await self._output_queue.put(it)
                     except Exception as e:
-                        self.logger.error(
-                            f"PrivateActorHandle: failed to send to {target_id}: {e}"
-                        )
+                        self.logger.error(f"PrivateActorHandle: failed to send to {target_id}: {e}")
         except asyncio.CancelledError:
             pass
 
@@ -374,9 +363,7 @@ class PrivateActorHandle:
         # Define the core waiting logic
         async def _wait_for_condition():
             async with self._ready_condition:
-                await self._ready_condition.wait_for(
-                    lambda: len(self._ready_actors) >= expected
-                )
+                await self._ready_condition.wait_for(lambda: len(self._ready_actors) >= expected)
 
         if timeout is not None:
             try:
@@ -385,7 +372,7 @@ class PrivateActorHandle:
                 self.logger.error(
                     f"Only {len(self._ready_actors)}/{expected} ready after {timeout}s"
                 )
-                raise asyncio.TimeoutError
+                raise
         else:
             await _wait_for_condition()
 
@@ -493,14 +480,12 @@ class _ActorBase(ABC):
             except Exception:
                 self.logger.warning("Recv timed out")
                 continue
-                 
+
     async def _send(self):
         self.logger.info("Send loop started.")
         while not self._stop.is_set():
             try:
-                first = await asyncio.wait_for(
-                    self._output_queue.get(), timeout=1.0
-                )
+                first = await asyncio.wait_for(self._output_queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 continue
             # key_index=1 is target_id in (priority, target_id, payload)
@@ -518,9 +503,7 @@ class _ActorBase(ABC):
                                 break
                     else:
                         for _ in range(self._send_retries):
-                            success = await self._conn.send(
-                                payloads, timeout=self._send_timeout
-                            )
+                            success = await self._conn.send(payloads, timeout=self._send_timeout)
                             if success:
                                 break
                     if not success:
@@ -606,9 +589,7 @@ class _ActorBase(ABC):
                     )
                     self._send_counter += 1
             else:
-                self.logger.warning(
-                    "Actions only support either a tuple or list(tuple)"
-                )
+                self.logger.warning("Actions only support either a tuple or list(tuple)")
                 result = None
 
     def _task_done_callback(self, task: asyncio.Task):
@@ -623,9 +604,7 @@ class _ActorBase(ABC):
         self.logger.info("Main loop started.")
         while True:
             try:
-                target_id, msg = await asyncio.wait_for(
-                    self._input_queue.get(), timeout=1.0
-                )
+                target_id, msg = await asyncio.wait_for(self._input_queue.get(), timeout=1.0)
             except asyncio.TimeoutError:
                 continue
             task = asyncio.create_task(self._invoke(target_id, msg))
@@ -641,6 +620,7 @@ class _ActorBase(ABC):
 
     def __call__(self):
         from ensemble_launcher.loop import run
+
         run(self._run())
 
     def create_task(
@@ -715,9 +695,7 @@ class PublicActor(_ActorBase):
         if time.time() - start > timeout:
             return
 
-        state_cls: ServerConnectionState = self._transport_classes[
-            "server_connection_state"
-        ]
+        state_cls: ServerConnectionState = self._transport_classes["server_connection_state"]
         with open(fname, "r") as f:
             json_str = f.read()
         server_state = state_cls.deserialize(json_str)
@@ -834,7 +812,7 @@ class PrivateActor(_ActorBase):
         self._recv_task = asyncio.create_task(self._recv())
         self._send_task = asyncio.create_task(self._send())
         self._main_loop_task = asyncio.create_task(self._main_loop())
-        asyncio.create_task(self._signal_ready())
+        self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
 
         await self._stop.wait()
 

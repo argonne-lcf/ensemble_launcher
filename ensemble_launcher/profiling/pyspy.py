@@ -182,14 +182,12 @@ class PySpyProfiler:
         """Wait until every glob matches a checkpointed node, or until ``wait_timeout``."""
         deadline = time.monotonic() + self.wait_timeout
         while True:
-            procs = read_node_processes(self.checkpoint_dir) if os.path.isdir(
-                self.checkpoint_dir
-            ) else {}
-            unmatched = [
-                g
-                for g in self.globs
-                if not any(fnmatch.fnmatchcase(n, g) for n in procs)
-            ]
+            procs = (
+                read_node_processes(self.checkpoint_dir)
+                if os.path.isdir(self.checkpoint_dir)
+                else {}
+            )
+            unmatched = [g for g in self.globs if not any(fnmatch.fnmatchcase(n, g) for n in procs)]
             if not unmatched:
                 return select_nodes(procs.values(), self.globs)
             if time.monotonic() >= deadline:

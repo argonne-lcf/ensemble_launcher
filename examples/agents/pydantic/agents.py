@@ -92,9 +92,7 @@ class JokeSelectionAgent(Actor):
             )
         if self._generation_agent_handle is not None:
             await self._generation_agent_handle.open()
-            self._pydantic_agent.tool_plain(
-                self._generation_agent_handle.generate_jokes
-            )
+            self._pydantic_agent.tool_plain(self._generation_agent_handle.generate_jokes)
 
     @action
     async def invoke(self, prompt: str):

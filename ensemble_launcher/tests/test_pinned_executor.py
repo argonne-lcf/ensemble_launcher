@@ -37,9 +37,7 @@ def _job(cpus, gpus, host="node0"):
 
 def _run(executor, jobs):
     async def _gather():
-        return await asyncio.gather(
-            *[executor.submit(job, _probe) for job in jobs]
-        )
+        return await asyncio.gather(*[executor.submit(job, _probe) for job in jobs])
 
     return asyncio.run(_gather())
 
@@ -51,9 +49,7 @@ def logger():
 
 @pytest.fixture
 def executor(logger):
-    ex = AsyncPinnedExecutor(
-        logger=logger, gpu_selector=SELECTOR, gpus=[0, 1, 2, 3], timeout=30
-    )
+    ex = AsyncPinnedExecutor(logger=logger, gpu_selector=SELECTOR, gpus=[0, 1, 2, 3], timeout=30)
     yield ex
     ex.shutdown(wait=True, kill_workers=True)
 
@@ -67,7 +63,7 @@ def test_task_runs_on_the_gpu_it_was_granted(executor):
     """Each grant must land in the pool pinned to that device."""
     jobs = [_job(range(i * 8, i * 8 + 8), [i]) for i in range(4)]
     for job, expected in zip(jobs, "0123"):
-        (_, seen), = _run(executor, [job])
+        ((_, seen),) = _run(executor, [job])
         assert seen == expected
 
 
@@ -105,7 +101,7 @@ def test_fractional_gpu_grant_is_accepted(executor):
     req = NodeResourceList.request(cpus=(0, 1), gpus=(2,), gpu_fraction=0.25)
     job = JobResource(resources=[req], nodes=["node0"])
     assert req.gpu_count == 0.25
-    (_, seen), = _run(executor, [job])
+    ((_, seen),) = _run(executor, [job])
     assert seen == "2"
 
 
@@ -130,9 +126,7 @@ def test_one_worker_per_gpu_by_default(logger):
 
 def test_extra_workers_round_robin_over_the_pools(logger):
     """`max_workers > ngpus` spreads, remainder to the low-numbered pools."""
-    ex = AsyncPinnedExecutor(
-        logger=logger, gpu_selector=SELECTOR, gpus=[0, 1, 2, 3], max_workers=6
-    )
+    ex = AsyncPinnedExecutor(logger=logger, gpu_selector=SELECTOR, gpus=[0, 1, 2, 3], max_workers=6)
     try:
         assert [p._max_workers for p in ex._pools] == [2, 2, 1, 1]
     finally:
@@ -141,9 +135,7 @@ def test_extra_workers_round_robin_over_the_pools(logger):
 
 def test_max_workers_below_gpu_count_is_raised(logger):
     """Every GPU keeps at least one worker rather than an unusable empty pool."""
-    ex = AsyncPinnedExecutor(
-        logger=logger, gpu_selector=SELECTOR, gpus=[0, 1, 2, 3], max_workers=2
-    )
+    ex = AsyncPinnedExecutor(logger=logger, gpu_selector=SELECTOR, gpus=[0, 1, 2, 3], max_workers=2)
     try:
         assert [p._max_workers for p in ex._pools] == [1, 1, 1, 1]
     finally:
@@ -205,12 +197,10 @@ def test_string_gpu_ids_are_kept_and_matched(logger):
     `GpuId` is `Union[int, str]` throughout the scheduler, so an executor that normalised ids
     to one of the two would match no grant on the system that uses the other.
     """
-    ex = AsyncPinnedExecutor(
-        logger=logger, gpu_selector=SELECTOR, gpus=["0", "1", "2", "3"]
-    )
+    ex = AsyncPinnedExecutor(logger=logger, gpu_selector=SELECTOR, gpus=["0", "1", "2", "3"])
     try:
         assert ex._gpus == ["0", "1", "2", "3"]
-        (_, seen), = _run(ex, [_job([0], ["2"])])
+        ((_, seen),) = _run(ex, [_job([0], ["2"])])
         assert seen == "2"
     finally:
         ex.shutdown(wait=True, kill_workers=True)
@@ -221,7 +211,7 @@ def test_no_gpus_falls_back_to_one_unpinned_pool(logger):
     ex = AsyncPinnedExecutor(logger=logger, gpu_selector=SELECTOR, gpus=[])
     try:
         assert len(ex._pools) == 1
-        (_, seen), = _run(ex, [_job([0], [])])
+        ((_, seen),) = _run(ex, [_job([0], [])])
         assert seen is None
         with pytest.raises(ValueError, match="no pool for GPU"):
             _run(ex, [_job([0], [0])])
@@ -249,9 +239,7 @@ def test_built_from_a_launcher_config(logger):
 
     config = LauncherConfig(
         gpu_selector="ZE_AFFINITY_MASK",
-        executor_configs={
-            "async_pinned": {"gpus": [0, 1], "gpu_selector": SELECTOR}
-        },
+        executor_configs={"async_pinned": {"gpus": [0, 1], "gpu_selector": SELECTOR}},
     )
     config = LauncherConfig.model_validate_json(
         json.loads(json.dumps({"c": config.model_dump_json()}, default=str))["c"]
@@ -273,7 +261,7 @@ def test_built_from_a_launcher_config(logger):
         # as the ints they were written as -- polaris' spelling, not a stringified copy.
         assert ex._gpus == [0, 1]
         assert ex._gpu_selector == SELECTOR
-        (_, seen), = _run(ex, [_job([0], [1])])
+        ((_, seen),) = _run(ex, [_job([0], [1])])
         assert seen == "1"
     finally:
         ex.shutdown(wait=True, kill_workers=True)

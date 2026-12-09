@@ -6,8 +6,9 @@ import secrets
 import pytest
 
 from ensemble_launcher.comm.async_base import AsyncComm
-from ensemble_launcher.comm.messages import Result
+from ensemble_launcher.comm.messages import Done, IResultBatch, Message, Result
 from ensemble_launcher.comm.nodeinfo import NodeInfo
+from ensemble_launcher.comm.pipe import decode_identity
 
 pytestmark = pytest.mark.core
 
@@ -76,11 +77,10 @@ def _node_worker(
             await comm.sync_heartbeat_with_child(child_id)
             logger.info(f"Done waiting for child {depth}")
 
-            recv_result = await comm.recv_message_from_child(
-                Result, child_id=child_id, block=True, unpack=True
-            )
+            _, frames = await comm.from_children.get()
+            recv_result = Message.from_byte_array(frames[1:])
 
-            send_result.data.extend(recv_result.data)
+            send_result.data.extend(recv_result.data[0].data)
 
             p.join(timeout=1.0)
             if p.is_alive:
@@ -88,7 +88,7 @@ def _node_worker(
 
         if parent_id is not None:
             send_result.data.append(f"Message from {depth} to {depth - 1}")
-            await comm.send_message_to_parent(send_result)
+            await comm.send_message_to_parent(IResultBatch.from_results([send_result]))
 
         await comm.close()
         return send_result
@@ -106,7 +106,6 @@ def _node_worker(
     return result
 
 
-
 def test_mp_comm():
     max_depth = 3
     results = _node_worker(0, max_depth, None, None, "mp")
@@ -116,7 +115,6 @@ def test_mp_comm():
         assert result == f"Message from {i + 1} to {i}"
 
 
-
 def test_zmq_comm():
     max_depth = 2
     results = _node_worker(0, max_depth, None, None, "zmq")
@@ -124,7 +122,6 @@ def test_zmq_comm():
     data = results.data
     for i, result in enumerate(reversed(data)):
         assert result == f"Message from {i + 1} to {i}"
-
 
 
 @pytest.mark.asyncio
@@ -170,14 +167,8 @@ async def test_comm_state_roundtrip_zmq():
     assert isinstance(restored.data_transport_state, AsyncZMQTransportState)
     assert isinstance(restored.hb_transport_state, AsyncZMQTransportState)
 
-    assert (
-        restored.parent_conn_state.remote_address
-        == child_state.parent_conn_state.remote_address
-    )
-    assert (
-        restored.data_transport_state.hostname
-        == child_state.data_transport_state.hostname
-    )
+    assert restored.parent_conn_state.remote_address == child_state.parent_conn_state.remote_address
+    assert restored.data_transport_state.hostname == child_state.data_transport_state.hostname
 
     rebuilt = AsyncComm.set_state(restored)
     assert rebuilt._node_info.node_id == "child"
@@ -235,12 +226,11 @@ def _node_worker_req_res(
             p.start()
             await comm.sync_heartbeat_with_child(child_id)
 
-            recv_result = await comm.recv_message_from_child(
-                Result, child_id=child_id, block=True, unpack=True
-            )
+            _, frames = await comm.from_children.get()
+            recv_result = Message.from_byte_array(frames[1:])
 
             assert recv_result.message_id is not None, "req_res message should have a UUID"
-            send_result.data.extend(recv_result.data)
+            send_result.data.extend(recv_result.data[0].data)
 
             p.join(timeout=1.0)
             if p.is_alive:
@@ -248,15 +238,13 @@ def _node_worker_req_res(
 
         if parent_id is not None:
             send_result.data.append(f"Message from {depth} to {depth - 1}")
-            success = await comm.send_message_to_parent(send_result)
+            success = await comm.send_message_to_parent(IResultBatch.from_results([send_result]))
             assert success, "send_message_to_parent should return True with req_res"
 
         await comm.close()
         return send_result
 
-    return asyncio.run(
-        _run_node(depth, max_depth, parent_conn, parent_hb_conn, transport)
-    )
+    return asyncio.run(_run_node(depth, max_depth, parent_conn, parent_hb_conn, transport))
 
 
 def test_zmq_comm_req_res():
@@ -292,48 +280,47 @@ async def test_req_res_dedup():
     )
 
     parent_comm = AsyncComm(
-        logger, node_info=parent_info, req_res=True, skip_hb=True,
+        logger,
+        node_info=parent_info,
+        req_res=True,
+        skip_hb=True,
     )
     data_client, hb_client = await parent_comm.create_child_pipe(
         child_id="child", child_secret_id=child_secret
     )
     child_comm = AsyncComm(
-        logger, node_info=child_info,
-        parent_conn=data_client, hb_parent_conn=hb_client,
-        req_res=True, skip_hb=True,
+        logger,
+        node_info=child_info,
+        parent_conn=data_client,
+        hb_parent_conn=hb_client,
+        req_res=True,
+        skip_hb=True,
     )
 
     await parent_comm.start_monitors()
     await child_comm.start_monitors()
 
-    msg1 = Result(data="hello", task_id="t1")
-    await child_comm.send_message_to_parent(msg1)
-    await asyncio.sleep(0.2)
+    def _take(item):
+        _, frames = item
+        sender, msg = decode_identity(frames[0])[1], Message.from_byte_array(frames[1:])
+        return sender, msg
 
-    recv1 = await parent_comm.recv_message_from_child(
-        Result, child_id="child", block=True, timeout=5.0, unpack=True
-    )
-    assert recv1 is not None
+    msg1 = IResultBatch.from_results([Result(data="hello", task_id="t1")])
+    assert await child_comm.send_message_to_parent(msg1)
+    sender, recv1 = _take(await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0))
+    assert sender == "child"
     assert recv1.message_id is not None
-    assert recv1.data == "hello"
+    assert recv1.data[0].data == "hello"
 
-    # Simulate a duplicate by directly dispatching the same raw data again
-    saved_id = recv1.message_id
-    dup_msg = Result(data="hello", task_id="t1")
-    dup_msg.message_id = saved_id
-    assert parent_comm._is_duplicate(dup_msg) is True
-
-    # A new message should not be a duplicate
-    msg2 = Result(data="world", task_id="t2")
-    await child_comm.send_message_to_parent(msg2)
-    await asyncio.sleep(0.2)
-
-    recv2 = await parent_comm.recv_message_from_child(
-        Result, child_id="child", block=True, timeout=5.0, unpack=True
-    )
-    assert recv2 is not None
-    assert recv2.message_id != saved_id
-    assert recv2.data == "world"
+    # A resend of the same message (its ACK lost) is ACKed again but not delivered twice:
+    # the connection drops it by its wire id, which is the message's message_id.
+    assert await child_comm.send_message_to_parent(msg1)
+    msg2 = IResultBatch.from_results([Result(data="world", task_id="t2")])
+    assert await child_comm.send_message_to_parent(msg2)
+    sender, recv2 = _take(await asyncio.wait_for(parent_comm.from_children.get(), timeout=5.0))
+    assert recv2.message_id != recv1.message_id
+    assert recv2.data[0].data == "world"
+    assert parent_comm.from_children.empty()
 
     await child_comm.close()
     await parent_comm.close()
@@ -352,8 +339,11 @@ async def test_req_res_state_roundtrip():
     )
 
     comm = AsyncComm(
-        logger, node_info=parent_info,
-        req_res=True, send_retries=5, send_timeout=10.0,
+        logger,
+        node_info=parent_info,
+        req_res=True,
+        send_retries=5,
+        send_timeout=10.0,
     )
 
     state = comm.get_state()
@@ -378,9 +368,11 @@ class _FailingParentConn:
 
     def __init__(self):
         self.sent = []
+        self.keys = []
 
-    async def send(self, packed, timeout=None):
+    async def send(self, packed, timeout=None, key=None):
         self.sent.append(packed)
+        self.keys.append(key)
         return False
 
 
@@ -401,25 +393,26 @@ def _comm_with_failing_parent(req_res: bool) -> tuple:
 async def test_send_makes_one_attempt_by_default():
     """The comm layer no longer retries on its own; send_retries is only a default for callers."""
     comm, conn = _comm_with_failing_parent(req_res=True)
-    assert await comm.send_message_to_parent(Result(sender="child")) is False
+    assert await comm.send_message_to_parent(Done()) is False
     assert len(conn.sent) == 1
 
 
 @pytest.mark.asyncio
 async def test_send_retries_reuse_message_id():
     comm, conn = _comm_with_failing_parent(req_res=True)
-    msg = Result(sender="child")
+    msg = Done()
     assert await comm.send_message_to_parent(msg, retries=3) is False
     assert len(conn.sent) == 3
     # Every attempt is the same packed message, so the receiver can dedup on message_id.
     assert msg.message_id is not None
     assert all(packed is conn.sent[0] for packed in conn.sent)
+    assert conn.keys == [msg.message_id] * 3  # the same wire id: the peer forwards it once
 
 
 @pytest.mark.asyncio
 async def test_send_without_req_res_ignores_retries():
     comm, conn = _comm_with_failing_parent(req_res=False)
-    assert await comm.send_message_to_parent(Result(sender="child"), retries=3) is False
+    assert await comm.send_message_to_parent(Done(), retries=3) is False
     assert len(conn.sent) == 1
 
 

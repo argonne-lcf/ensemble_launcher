@@ -15,6 +15,12 @@ python3 -m pip install -e ".[dragonhpc]" # DragonHPC backend
 
 The CLI entry point is `el` (`ensemble_launcher/cli.py`).
 
+Pre-commit (`.pre-commit-config.yaml`) runs `ruff check --fix` and `ruff format` (line length
+100, settings in `pyproject.toml`) plus whitespace / end-of-file fixes. Run `pre-commit install`
+once per clone; `pre-commit run --all-files` checks everything. CI runs the same hooks as the
+first job of `.github/workflows/tests.yml`; the tests start only if it passes. Package `__init__.py` files list their re-exports in
+`__all__` (else ruff flags them as unused imports).
+
 ## Running Tests
 
 Tests live in `ensemble_launcher/tests/`. They must be run from that directory because several tests import from `utils.py` via a relative import:
@@ -53,11 +59,11 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
 1. **Executors** (`ensemble_launcher/executors/`) — launch subprocesses or coroutines. Registry pattern: `executor_registry.create_executor(name)`. Key executors:
    - `async_processpool` — `AsyncProcessPoolExecutor` (default for serial tasks)
    - `async_mpi` — `AsyncMPIExecutor` (MPI tasks)
-   - `multiprocessing`, `mpi`, `dragon` — legacy sync executors
+   - `async_threadpool`, `async_loky`, `async_pinned`, `async_mpi_processpool` (runs `executors/mpi_pool.py`)
 
 2. **Communication** (`ensemble_launcher/comm/`) — message passing between nodes.
-   `AsyncComm` (`comm/async_base.py`) is the base; `AsyncZMQComm` (`comm/async_zmq.py`) is
-   the ZMQ implementation. Below it, `comm/pipe/` holds the connection layer that both the
+   `AsyncComm` (`comm/async_base.py`) is the node's comm (its transport is chosen by name,
+   `zmq` or `mp`). Below it, `comm/pipe/` holds the connection layer that both the
    comm layer and the standalone endpoints (actors, policy) build on: the shared bases at the
    top (`async_connection.py` front ends, `io_process.py` IOProcess + queues,
    `async_transport.py`, `registry.py`), and one subpackage per transport, each with
@@ -67,12 +73,16 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    **Connections are a front end plus an `IOProcess`, joined by one two-way queue.**
    `AsyncConnection` (and `ServerConnection` / `ClientConnection`, the ZMQ router/dealer and MP
    classes) is only the API: each side holds one end of the queue (`put_nowait` reaches the
-   other end's `get`); `send` puts `("send", req_id, target, timeout, frames)` and awaits
+   other end's `get`); `send(..., key=None)` puts `("send", req_id, target, timeout, key, frames)` and awaits
    `("sent", req_id, ok)`; `recv` reads `("data", frames)` the IOProcess put; `add/remove_expected_remote` and `set_unknown_sender_validator`
    become `("control", ...)` items. **All ACK handling lives in the `IOProcess`**
    (`comm/pipe/io_process.py`; the per-transport subclasses in `zmq/io_process.py` /
-   `mp/io_process.py` hold the socket code): its receive loop verifies the sender, ACKs at once and forwards; its
-   sends assign msg ids and wait for the peer's ACK with the timeout. The IOProcess runs on the
+   `mp/io_process.py` hold the socket code): its receive loop verifies the sender (the rules live on the front end and reach the
+   IOProcess at construction or as control items; only with `req_res`), ACKs at once and
+   forwards; its sends wait for the peer's ACK with the timeout. **Wire msg ids are 16
+   bytes**: the send's `key`, or random. A resend passes the same key (comm passes
+   `msg.message_id`), and the receiving IOProcess remembers `(sender, msg id)` (LRU, 10 000):
+   a resend is ACKed again but not forwarded. That is the only duplicate check. The IOProcess runs on the
    caller's loop (`LocalIOQueue.pair()`: two cross-wired `asyncio.Queue`s), or with
    `io_process=True` + `req_res=True` on a ZMQ connection, in its own spawned process
    (`SocketIOQueue(send_path, recv_path, bind)` on each side: one Unix stream socket per path,
@@ -84,7 +94,9 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    **Fast path:** every queue takes `routes={kind: asyncio.Queue}`; received items of a routed
    kind land in that queue already decoded and never reach `get()` (`SocketIOQueue` routes in
    `buffer_updated` by the kind frame, `LocalIOQueue` on the peer's put, `ZMQIOQueue` inside
-   `get()`). The front end routes `"data"` to `_msg_queue` (`recv()` returns `item[1]`), so
+   `get()`). The front end routes `"data"` to the queue given to `open(routes=...)`, by default its
+   own `_msg_queue` (`recv()` returns `item[1]`; a connection opened with a route is not read
+   with `recv()`), so
    `_listen` only sees `"sent"` / `"ready"` and IOProcess death; the IOProcess routes `"send"`
    to `IOProcess.send_requests` (its `_send_loop`), so `_input_loop` only sees `"control"`), so
    a busy event loop can't delay ACKs -- the 2048-node failure in #69. `LauncherConfig.comm_io_process`
@@ -103,15 +115,22 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    (5 s / 15 s, run by libzmq's threads, so a busy loop can't cause a false alarm). The watcher
    is cancelled before the socket closes, so our own close is never reported. `AsyncComm` does
    not use it yet; `ClusterClient` does.
-   Messages are typed dataclasses in `comm/messages.py`: `Message`, `Status`, `Result`,
-   `ResultBatch`, `IResultBatch`, `TaskUpdate`, `NodeUpdate`, `Ready`, `Stop`, `Done`, `TaskRequest`,
+   Messages are typed dataclasses in `comm/messages.py`: `Message`, `Status`,
+   `ResultBatch`, `IResultBatch`, `TaskUpdate`, `NodeUpdate`, `Stop`, `Done`, `TaskRequest`,
    `NodeRequest`. (Heartbeats are not a message type — they live in `comm/hb.py` as
-   `HeartBeatProcess`.)
+   `HeartBeatProcess`.) **One wire format, nothing pickled on receipt:** frames are
+   `[header "!H16s" (type id, 16-byte message_id), record (the class's `_RECORD` struct of
+   scalar fields; strings fixed width, 32 B), *_COLUMNS, *_OBJECTS]`. Decoding is two struct
+   unpacks and attaching frames. `_OBJECTS` (`NodeUpdate.nodes`, `TaskRequest.free_resources`)
+   are pickled, rare messages only; result payloads stay cloudpickled per row and are decoded
+   only by `to_results()`. Messages carry no `sender` / `receiver` / `timestamp` (the
+   identity frame says who sent it). `Result` is not a message: it is what `to_results()`
+   builds. A transport that pickles frames (the MP pipe) must turn zero-copy `memoryview`
+   columns into bytes first.
 
 3. **Scheduler** (`ensemble_launcher/scheduler/`) — assigns tasks to worker nodes.
    The live async path is `AsyncChildrenScheduler` / `AsyncTaskScheduler`
-   (`scheduler/async_scheduler.py`); `WorkerScheduler` (`scheduler/scheduler.py`) is the
-   legacy sync class, used only by `orchestrator/master.py`.
+   (`scheduler/async_scheduler.py`), on the `Scheduler` base (`scheduler/scheduler.py`).
    Two policy families, registered in separate namespaces by
    `policy_registry.register(name, type="policy"|"children_policy")`:
    - task policies (`Policy.get_score`) — `fifo_policy` (default), `large_resource_policy`
@@ -205,11 +224,15 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    placed. Pull mode (work stealing) only pools, and `request(child_id, n)` places on demand.
    The assignment column is the source of truth: queues may hold stale handles, dropped where
    they are consumed (assigner: not `UNASSIGNED`; sender: not tagged with the child's wid). On
-   the master, `_child_sender` per child takes a window slot (`max_inflight_task_sends`,
-   default 1) *then* an outbox item and hands it straight to `_schedule_task_flush(child_id,
-   msg, idx)`; `_task_flush_done` frees the slot (and `delivered(idx)`), or resends the same
-   message object in the same slot (so the child can drop a duplicate). No task-flush timer:
-   `task_flush_interval` and `task_buffer_size` no longer affect masters. Recovery:
+   the master, each child has a task `Sender` (`_start_task_sender`, see "Senders" below) on
+   its outbox, started with `ready=child.ready` (tasks never go out before the child's
+   `NodeUpdate`), window `max_inflight_sends` (default 1), `merge=True`: everything queued
+   leaves as one `TaskUpdate`, so placements that pile up behind an ACK go together
+   (`_build_task_update` joins the handle arrays, `Outgoing(update, idx)`). A built message is
+   fixed: a resend is the same object, never merged with newer work. Delivery calls `delivered(idx)`, and a
+   failure is resent or dropped by the child's state (`_task_send_failed`). Teardown closes
+   it and a reinstated child gets a new one, so an old resend never reaches the new process.
+   No task-flush timer: `task_flush_interval` and `task_buffer_size` no longer affect masters. Recovery:
    `remove_child` frees the resources but **leaves its tasks tagged with its wid**;
    `reinstate_child` re-adds the child and refills its outbox with `assigned_to(wid)`, or, if
    the resources can't be re-allocated, `reassign(wid, UNASSIGNED)` + `requeue` places them on
@@ -222,9 +245,74 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    `requeue=True` places them on the other children and `requeue=False` puts them on
    `unplaced` (failed). SUCCESS is never refused: on `Done` the master moves the child to
    SUCCESS (no requeue), so tasks it still held (e.g. placed after it took `Stop`) are failed
-   instead of blocking the stop. Placement skips terminal children, and
-   `_wait_for_child_done` ends on `Done` *or* the child turning terminal, so the stop path
-   never waits on a failed child.
+   instead of blocking the stop. Placement skips terminal children, and the stop path waits
+   for `all_done` (every child terminal: SUCCESS on `Done`, or FAILED), so it never waits on
+   a failed child.
+
+   **One queue per connection, no reliance on order.** Comm has two queues, and each is a
+   connection's `"data"` route: `comm.from_parent` (the parent connection) and
+   `comm.from_children` (the data server: children **and** ClusterClients). Comm has no
+   receive loop and decodes nothing: items are what the connection makes,
+   `("data", [sender identity, *message frames])`, verified and deduplicated (`req_res`).
+   A removed child is dropped from the server's expected remotes (`update_node_info`). Each
+   queue has one consumer per node, which decodes (`decode_identity(frames[0])`,
+   `Message.from_byte_array(frames[1:])`) and matches on `msg.MSG_TYPE_ID`: the master's
+   `_child_message_monitor` (`IResultBatch` -> `queue_result`, `Status`, `Done`, work
+   stealing's `TaskRequest`, of which only the latest queued counts: `_serve_task_request`
+   via `call_soon`; a sender with no child record and the `client-` prefix is a
+   ClusterClient, whose `TaskUpdate` is routed with its full id; anyone else is dropped),
+   `_parent_message_monitor` on both nodes (`TaskUpdate`, `Stop` -> `_parent_stop`,
+   `NodeUpdate`), and the worker's `_client_request_handler` (cluster mode; a worker has no
+   children, so only `client-` senders). **No message order is
+   guaranteed** (no ACKs without `req_res`; resends; windows > 1), so no consumer may rely
+   on one:
+   - `Done` carries `nresults`, the result rows the child sent up (counted by its parent
+     result sender's `on_delivered`). The master keeps `_results_owed[child]` (Done's count
+     minus rows received; reset to 0 when a relaunch begins) and moves the child to SUCCESS
+     when it hits 0, in either order. If results never come (dropped), it does so
+     `send_retries * send_timeout` after the `Done`. Don't go back to "Done means SUCCESS":
+     results still on the way had their tasks failed.
+   - The handshake (`_sync_with_parent`, bin packing's `_receive_first_task_update`) takes
+     messages off `from_parent` until the one it needs and keeps the others, decoded, on
+     `_early_from_parent`, which the parent consumer handles first.
+
+   **Child failure: one trigger, one handler.** Only the HB process declares a child dead:
+   it stopped pinging (`heartbeat_dead_threshold`), or never pinged within
+   `child_startup_timeout` of being registered (a failed launch). Its reports carry the
+   child's registration generation, so a report about a previous process is dropped and
+   can't touch the relaunch's events. The master never sets the dead events itself
+   (`comm.child_dead_event(id)` is read only).
+   **Child processes are the `ChildManager`'s** (`orchestrator/child_manager.py`): it owns
+   the child executor and talks to the master only through two queues. The master puts
+   child `Node` objects on `launch_q` (a batch; a relaunch is a batch of one, with a fresh
+   object); the manager launches them (`_launch_children`: one submit each, or with
+   `async_mpi` one mpiexec per group, one rank per child, all reading one
+   `{host: [child dict, ...]}` file) and runs one `_up` task per process: wait for the first
+   heartbeat, deliver the `NodeUpdate`, report `ChildEvent(id, alive=True)`, then wait for
+   the dead event and report `alive=False` (both sync steps also end on the dead event, so a
+   child that never comes up is reported dead at its startup deadline; a launch error is
+   only logged). It never touches the scheduler or the master's `children`: the master
+   registers a child with the comm (`_init_child`, before the launch) and unregisters it
+   (`_teardown_child`). The master's one consumer, `_child_event_monitor`, moves an up child
+   to RUNNING and starts `_recover_child` (a task each) for a dead one -- the only code that
+   recovers a child, startup included. One call makes one attempt
+   (`scheduler.begin_recovery`, which counts `Child.restarts`, reset on RUNNING); the new
+   process is reported like any other. Past `child_restart_retries` the child is given up on.
+   `_lazy_init` does not wait for children to come up.
+   **Head-node health check** (`node_health_check`, off by default): a master checks only
+   its children's head nodes (each child checks its own children), with one command per
+   node, ssh by default (`orchestrator/node_health.py`, never mpiexec). The command runs
+   `orchestrator/node_check.py` (stdlib only, sent inline): imports, a TCP connect to
+   the master's HB address, free memory, all within `node_check_timeout`. It runs only
+   when a child dies (nothing is checked before the first launch: a bad head shows up as
+   a failed launch): `_recover_child` checks the head first, and a bad one is
+   excluded and the child relaunched on its
+   other nodes (same id, wid and tasks: `_recover_child` drops the head from the
+   removed record's `job_resource` before `reinstate_child`), or given up on if none is
+   left. Excluded nodes (`scheduler.exclude_nodes` ->
+   `ClusterResource.exclude_nodes`) are never placed again for the life of the process.
+   They are not checkpointed: a restarted master starts with none, so a node that failed
+   once gets a fresh chance.
 
    **Result routing is event driven on masters.** Every result batch -- streamed from a child,
    or made by `_fail_tasks` (`store.build_failed_results(idx, ...)`, which also returns the
@@ -233,20 +321,38 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    = `release`) and puts the batch, split by row per destination, on the
    submitting client's outbox (`client_outboxes`, made on first use and announced on the
    `new_clients` queue) or on the one `parent_outbox` (a node has one parent). Never call
-   `finish_tasks` from the orchestrator. Per destination, `_result_sender` takes a window slot
-   (`max_inflight_flushes`, default 1), then an item **and everything else already queued**,
-   and sends them as one `IResultBatch`; `_result_flush_done` marks the items done on delivery
-   (so `outbox.join()` means "delivered") or resends the same message in the same slot. The
+   `finish_tasks` from the orchestrator. Per destination, a result `Sender`
+   (`_start_result_sender`, `merge=True`, window `max_inflight_sends`, default 1) takes an
+   item **and everything else already queued** and sends them as one `IResultBatch`. The
    root has no parent sender: its `parent_outbox` is the run's results, returned by `run()`.
-   **Workers keep the timer** (`result_flush_interval`, `result_buffer_size`): results finish
-   one at a time there, and without it each would be its own message, landing on the masters.
-   Masters no longer read either setting.
+   **Workers batch by lingering** (`result_flush_interval`): results finish one at a time
+   there, and without batching each would be its own message, landing on the masters.
+   `_forward_result` puts each result on its destination's `Sender` (made on first use,
+   `linger=result_flush_interval`): after taking a result it waits that long, then sends
+   everything queued as one message. No flush timer, no per-destination buffer.
+   `result_buffer_size` is no longer read. Masters don't read the interval either.
+
+   **Senders.** Every queue-fed reliable send -- master -> child tasks, results from masters
+   and workers -- is one class, `Sender` (`orchestrator/sender.py`). It owns an outbox and a
+   loop: take a window slot, *then* an item (or, with `merge`, everything queued; with
+   `linger`, first wait that long so more can join), call
+   `build(items)`, which returns `Outgoing(msg, data)` (`data` is anything the owner needs
+   back, e.g. a TaskUpdate's handles; never sent) or None (nothing to send). A failed send is
+   resent as the **same message object** (same `message_id`, so the receiver drops a
+   duplicate) in the **same slot** (nothing newer overtakes it), always after `retry_delay`
+   (`send_timeout`); `on_failed` can drop it instead. Callbacks run synchronously in the send
+   task's done-callback. Items are marked done only on delivery (or drop), so
+   `outbox.join()` / `flush(timeout)` mean "delivered" (a flush does not linger). `close()` stops it for good (a resend
+   still on its timer does nothing); `unsent()` gives what was never delivered, for
+   `{node}_results.bin`. One-off sends (`NodeUpdate`, final `Status`, `Done`) don't
+   use it.
 
    **`Done`, not a final `ResultBatch`.** A node streams every result, and when it finishes it
-   delivers everything still queued (`_flush_results` / the worker's `_drain_results`), sends
-   its final `Status`, then `Done`. Results are buffered by type on the receiver, so when the
-   parent reads `Done` every result from that child is there; the parent then marks the child
-   SUCCESS (failing anything it still held). `ResultBatch` is only what `run()` returns and what the `{node}_results.bin`
+   delivers everything still queued (`_flush_results` / the worker's final `flush` of its
+   senders, bounded by `send_retries * send_timeout`), sends
+   its final `Status`, then `Done(nresults)`. The parent marks the child SUCCESS once it has
+   received that many results from it (they may arrive after `Done`), failing anything it
+   still held. `ResultBatch` is only what `run()` returns and what the `{node}_results.bin`
    fallback holds (results that could not be delivered; no `Done` is sent then).
 
    **One start path, one stop path.** Only the root is built with tasks (its first
@@ -256,10 +362,24 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
    task-update monitor. A sub-master whose children policy has `layout_needs_tasks` (bin
    packing) takes its parent's first `TaskUpdate` before laying out children. No node decides
    by itself that it is finished: every node stops on its parent's `Stop`, its stop signal
-   (SIGTERM or `request_stop()`), or its parent dying. A master's `_wait_for_finish` is the
-   whole stop path, in order: stop condition -> propagate `Stop` -> every child's `Done` ->
-   drain the forwarders -> `_fail_unfinished` (everything still in the store, from
-   `scheduler.unfinished()`, via `_fail_tasks`) -> `_flush_results` -> final status + `Done`.
+   (SIGTERM or `request_stop()`), or its parent dying. **The rule: any stop closes
+   everything; results and `Done` go up only when the parent asked (`Stop`).** The root has
+   no parent, so its stop signal is the graceful one. `_wait_for_stop_condition` returns
+   `graceful`. Graceful, a master's `_wait_for_finish` goes: `Stop` to the children -> every
+   child's `Done` -> `_fail_unfinished` (everything still in the
+   store, from `scheduler.unfinished()`, via `_fail_tasks`) -> `_flush_results` -> final
+   status + `Done` -> `stop()`. Otherwise (SIGTERM on a non-root node, parent dead) it sends
+   nothing, `stop()`s and exits 1; the parent resends its unfinished tasks to the relaunch.
+   Executor shutdown is one path too: SIGTERM, wait (`timeout`; a master passes
+   `child_stop_timeout`), then SIGKILL what is left -- so a child node closes itself and
+   removes its own scratch files. There is no `StopType`. A master stops recovering first (its
+   event consumer and recovery tasks), then `ChildManager.close()` shuts the executor down
+   and only then cancels futures, all **before** `_teardown_child`: cancelling an MPI
+   child's future closes its process transport, which kills it mid-stop (the old `.mpi_tmp`
+   leak). `loop.run` restores the
+   SIGTERM/SIGINT handlers when the loop ends -- uvloop leaves its own installed, so a pool
+   process that ran a node would ignore SIGTERM. `tests/test_cluster_stop.py` checks that
+   `el.stop()` leaves no process (HB, IO, pool included) and no scratch dir.
    Batch mode lives only in
    `ensemble_launcher.py`: `run_batch(node)` awaits `node.wait_drained()` then calls
    `request_stop()`. Tests that run a node directly use `run_batch` too.
@@ -307,6 +427,7 @@ interrupted run breaks the next collection with `import file mismatch`. Clear th
 
 4. **Orchestrator** (`ensemble_launcher/orchestrator/`) — the master/worker tree:
    - `AsyncMaster` — manages a layer of children (sub-masters or workers); the root is always named `"main"`.
+   - `ChildManager` — the master's child processes: child executor, launch, up/dead reports (see "Child failure").
    - `AsyncWorker` — leaf node that executes tasks using a task executor.
    - `AsyncWorkStealingMaster` / `AsyncWorkStealingWorker` — work-stealing variant (enabled via `LauncherConfig.enable_workstealing`).
    - `ClusterClient` — connects to a running cluster via checkpoint directory to submit tasks and retrieve `concurrent.futures.Future`s.

@@ -42,6 +42,7 @@ dev-core = [
     "pytest",
     "pytest-timeout",
     "pytest-asyncio",
+    "pre-commit",
     "ensemble_launcher[hpc]",
 ]
 dev-extensions = ["ensemble_launcher[dev-core,mcp,inference]"]
@@ -59,7 +60,19 @@ Issues = "https://github.com/argonne-lcf/ensemble_launcher/issues"
 [tool.setuptools.packages.find]
 include = ["ensemble_launcher*"]
 
+[tool.ruff]
+line-length = 100
+
 [tool.ruff.lint]
+extend-select = [
+    "I",  # sorted imports
+    "RUF022",  # sorted __all__
+    "B006",  # mutable argument default
+    "B023",  # closure reads a loop variable after the loop moved on
+    "B904",  # raise inside except without `from`
+    "RUF006",  # create_task result dropped (the task can be garbage-collected)
+    "SIM114",  # if/elif branches with the same body
+]
 # Allow typing.Dict / List / Tuple / Set / Optional / Union.
 ignore = [
     "UP006",  # use `dict` instead of `Dict`

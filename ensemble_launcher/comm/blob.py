@@ -39,6 +39,7 @@ def offsets_from_frame(frame) -> np.ndarray:
 def record(blob, off: np.ndarray, i: int) -> memoryview:
     return memoryview(blob)[int(off[i]) : int(off[i + 1])]
 
+
 # Average run length (bytes) from which `gather` copies run by run instead of byte by byte. A run
 # costs ~70-100 ns as a slice in ``b"".join``; the byte-indexed copy costs ~1-1.5 ns per byte plus
 # its index arrays. They cross at ~48-64 B per run (measured for 100-5000 runs).

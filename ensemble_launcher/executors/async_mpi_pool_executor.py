@@ -73,11 +73,7 @@ def _build_mpirun_cmd(
                 cmd += [cfg.hosts_flag, mpi_info["hosts"]]
 
         # CPU affinity
-        if (
-            "cpu_binding" in mpi_info
-            and cfg.cpu_bind_method != "none"
-            and cfg.cpu_bind_flag
-        ):
+        if "cpu_binding" in mpi_info and cfg.cpu_bind_method != "none" and cfg.cpu_bind_flag:
             cpu_str = mpi_info["cpu_binding"]
             if cfg.cpu_bind_method == "list":
                 # Intel MPI / MPICH / Cray / aprun:  --cpu-bind list:0:1:2:3
@@ -122,12 +118,12 @@ class AsyncMPIPoolExecutor:
         launch_env = os.environ.copy()
         cwd = os.getcwd()
         existing_pythonpath = launch_env.get("PYTHONPATH", "")
-        launch_env["PYTHONPATH"] = (
-            f"{cwd}:{existing_pythonpath}" if existing_pythonpath else cwd
-        )
+        launch_env["PYTHONPATH"] = f"{cwd}:{existing_pythonpath}" if existing_pythonpath else cwd
         self.logger.info(f"MPI pool mpi_info: {self._mpi_info}")
         cmd = _build_mpirun_cmd(
-            self._mpi_info, self._mpi_config, self._socket_base,
+            self._mpi_info,
+            self._mpi_config,
+            self._socket_base,
         )
         self.logger.info(f"MPI pool cmd: {' '.join(cmd)}")
         self._server_proc = subprocess.Popen(cmd, cwd=cwd, env=launch_env)
@@ -227,10 +223,14 @@ class AsyncMPIPoolExecutor:
         job_resource: JobResource,
         fn: Union[Callable, str],
         task_args: Tuple = (),
-        task_kwargs: Dict = {},
-        env: Dict[str, Any] = {},
+        task_kwargs: Optional[Dict] = None,
+        env: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> AsyncFuture:
+        if env is None:
+            env = {}
+        if task_kwargs is None:
+            task_kwargs = {}
         np = sum([res.cpu_count for res in job_resource.resources])
         if np > 1:
             raise ValueError("AsyncMPIPoolExecutor can only execute serial tasks")
@@ -242,9 +242,7 @@ class AsyncMPIPoolExecutor:
             cpu_id = req.cpus[0]
 
         if cpu_id is None:
-            raise ValueError(
-                "Not setting cpu affinity could cause deadlocks. Raising error....."
-            )
+            raise ValueError("Not setting cpu affinity could cause deadlocks. Raising error.....")
 
         if req.gpu_count > 0:
             if isinstance(req, NodeResourceCount):
@@ -287,7 +285,7 @@ class AsyncMPIPoolExecutor:
                 sock.close()
         self._ctx.term()
 
-    async def ashutdown(self, wait: bool = True):
+    async def ashutdown(self, wait: bool = True, **kwargs):
         self.logger.info("ashutdown: starting")
 
         async def _send_shutdown():
@@ -310,9 +308,7 @@ class AsyncMPIPoolExecutor:
                     "ashutdown: timed out waiting for MPI pool 'done'; forcing termination"
                 )
         else:
-            self.logger.warning(
-                "ashutdown: MPI pool never became ready, skipping shutdown command"
-            )
+            self.logger.warning("ashutdown: MPI pool never became ready, skipping shutdown command")
 
         for task in (self._result_recv_task, self._msg_recv_task, self._submitter_task):
             if task and not task.done():

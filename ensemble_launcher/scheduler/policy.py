@@ -62,7 +62,9 @@ def _shape_index(meta: np.ndarray) -> Tuple[List[tuple], np.ndarray]:
     return out, inv
 
 
-def _round_robin(n: int, order: List[int], counts: Dict[int, int], ntask: Optional[int]) -> np.ndarray:
+def _round_robin(
+    n: int, order: List[int], counts: Dict[int, int], ntask: Optional[int]
+) -> np.ndarray:
     """Children for ``n`` tasks dealt round robin over ``order`` (wids, in rotation order).
     With ``ntask``, a child takes at most ``ntask - counts[wid]`` more; tasks past the total
     capacity get -1. Updates ``counts``. Vectorized: no Python work per task."""
@@ -153,9 +155,7 @@ class PolicyStateMixin:
             return copy.deepcopy(state)
         return copy.deepcopy({k: state[k] for k in keys if k in state})
 
-    def set_policy_state(
-        self, state: Dict[str, Any], merge: bool = True
-    ) -> Dict[str, Any]:
+    def set_policy_state(self, state: Dict[str, Any], merge: bool = True) -> Dict[str, Any]:
         """Update the state and return a deep copy of the result.
 
         Args:
@@ -305,9 +305,7 @@ class ChildrenPolicy(PolicyStateMixin, ABC):
     # ``self.tasks.count(wid)``.
 
     @abstractmethod
-    def get_children_resources(
-        self, idx, nodes: JobResource, level: int
-    ) -> Dict[int, JobResource]:
+    def get_children_resources(self, idx, nodes: JobResource, level: int) -> Dict[int, JobResource]:
         """
         Decide how many child workers to create and what cluster resources each gets.
 
@@ -404,9 +402,7 @@ class PolicyRegistry:
 
         return decorator
 
-    def register_policy(
-        self, policy_name: str, policy_class: Type[Policy], type: str = "policy"
-    ):
+    def register_policy(self, policy_name: str, policy_class: Type[Policy], type: str = "policy"):
         """Programmatically register a policy class.
 
         Args:
@@ -420,7 +416,7 @@ class PolicyRegistry:
             self.available_policies[policy_name] = policy_class
 
     def create_policy(
-        self, policy_name: str, policy_args: Tuple = (), policy_kwargs: Dict = {}
+        self, policy_name: str, policy_args: Tuple = (), policy_kwargs: Optional[Dict] = None
     ) -> Policy:
         """Create a policy instance.
 
@@ -432,12 +428,12 @@ class PolicyRegistry:
         Returns:
             Policy instance with default configuration
         """
+        if policy_kwargs is None:
+            policy_kwargs = {}
         if policy_name in self.available_policies:
             return self.available_policies[policy_name](*policy_args, **policy_kwargs)
         elif policy_name in self.available_children_policies:
-            return self.available_children_policies[policy_name](
-                *policy_args, **policy_kwargs
-            )
+            return self.available_children_policies[policy_name](*policy_args, **policy_kwargs)
         else:
             logger.error(
                 f"{policy_name} not available. Available policy names {list(self.available_policies.keys()) + list(self.available_children_policies.keys())}"
@@ -468,20 +464,14 @@ class LargeResourcePolicy(Policy):
     gpu_weight: float = 2.0
     needs_scheduler_state: ClassVar[bool] = False
 
-    def __init__(
-        self, policy_config: PolicyConfig = PolicyConfig(), logger: Logger = None
-    ):
+    def __init__(self, policy_config: PolicyConfig = PolicyConfig(), logger: Logger = None):
         super().__init__(policy_config, logger)
 
     def get_score(
         self, handle: int, scheduler_state: Optional["TaskSchedulerState"] = None
     ) -> float:
         task = self.tasks[handle]
-        return (
-            task.nnodes
-            * task.ppn
-            * (task.ngpus_per_process * self.gpu_weight + self.cpu_weight)
-        )
+        return task.nnodes * task.ppn * (task.ngpus_per_process * self.gpu_weight + self.cpu_weight)
 
     def get_scores_columns(
         self,
@@ -506,7 +496,7 @@ class FIFOPolicy(Policy):
     never called. With ``strict_priority=False`` (the default) a head task that
     does not fit is skipped and keeps its place, letting smaller tasks backfill.
 
-    ``get_score`` is kept for the legacy sync ``WorkerScheduler``: the negative
+    ``get_score`` is used only on the heap path (e.g. a subclass): the negative
     pending-task count, so earlier-added tasks score higher.
     """
 
@@ -514,9 +504,7 @@ class FIFOPolicy(Policy):
     # the ones already pending, and ties break on sequence number, so order stays FIFO.
     needs_scheduler_state: ClassVar[bool] = False
 
-    def __init__(
-        self, policy_config: PolicyConfig = PolicyConfig(), logger: Logger = None
-    ):
+    def __init__(self, policy_config: PolicyConfig = PolicyConfig(), logger: Logger = None):
         super().__init__(policy_config, logger)
 
     def get_score(
@@ -557,13 +545,9 @@ class BinPackingChildrenPolicy(ChildrenPolicy):
         if nlevels is None:
             raise ValueError("nlevels must be specified for BinPackingChildrenPolicy")
         self.nlevels = nlevels
-        self.logger.info(
-            f"Initialized BinPackingChildrenPolicy with nlevels={self.nlevels}"
-        )
+        self.logger.info(f"Initialized BinPackingChildrenPolicy with nlevels={self.nlevels}")
 
-    def get_children_resources(
-        self, idx, nodes: JobResource, level: int
-    ) -> Dict[int, JobResource]:
+    def get_children_resources(self, idx, nodes: JobResource, level: int) -> Dict[int, JobResource]:
         """
         Determine the number of workers and distribute nodes among them.
 
@@ -609,9 +593,7 @@ class BinPackingChildrenPolicy(ChildrenPolicy):
         # Single-node case: all workers share the one available node.
         if len(node_names) == 1:
             return {
-                wid: JobResource(
-                    resources=[node_resources[node_names[0]]], nodes=node_names
-                )
+                wid: JobResource(resources=[node_resources[node_names[0]]], nodes=node_names)
                 for wid in range(nworkers)
             }
 
@@ -746,13 +728,9 @@ class SimpleSplitChildrenPolicy(ChildrenPolicy):
         if self.nchildren is None or self.nchildren <= 0:
             raise ValueError(f"nchildren must be positive, got {self.nchildren}")
         self.logger = logging.getLogger(__name__) if logger is None else logger
-        self.logger.info(
-            f"Initialized SimpleSplitChildrenPolicy with nchildren={self.nchildren}"
-        )
+        self.logger.info(f"Initialized SimpleSplitChildrenPolicy with nchildren={self.nchildren}")
 
-    def get_children_resources(
-        self, idx, nodes: JobResource, level: int
-    ) -> Dict[int, JobResource]:
+    def get_children_resources(self, idx, nodes: JobResource, level: int) -> Dict[int, JobResource]:
         """
         Split nodes evenly among ``nchildren`` workers.
 
@@ -777,9 +755,7 @@ class SimpleSplitChildrenPolicy(ChildrenPolicy):
                 start = end
         else:
             if nchildren % nnodes != 0:
-                raise ValueError(
-                    f"nchildren ({nchildren}) must be a multiple of nnodes ({nnodes})"
-                )
+                raise ValueError(f"nchildren ({nchildren}) must be a multiple of nnodes ({nnodes})")
             splits = nchildren // nnodes
             wid = 0
             for node_name, node_resource in zip(nodes.nodes, nodes.resources):
@@ -900,22 +876,20 @@ class FixedLeafNodePolicy(SimpleSplitChildrenPolicy):
     ):
         policy_config = policy_config or PolicyConfig()
         super().__init__(policy_config, node_id, logger)
-        self.logger.info(f"Using FixedLeadNodePolicy")
+        self.logger.info("Using FixedLeadNodePolicy")
 
-    def get_children_resources(
-        self, idx, nodes: JobResource, level: int
-    ) -> Dict[int, JobResource]:
+    def get_children_resources(self, idx, nodes: JobResource, level: int) -> Dict[int, JobResource]:
         # Interpolate in log2 space to pick a number of workers for this level.
         nlevels = self.policy_config.nlevels
         leaf_nodes = self.policy_config.leaf_nodes
 
         x_vals = [0.0, float(nlevels)]
         y_vals = [0.0, max(np.log2(leaf_nodes), 0)]
-        
+
         if level == 0:
             nchildren_parent_level = 0
         else:
-            nchildren_parent_level = 2 ** (int(np.interp([level-1], x_vals, y_vals)[0]))
+            nchildren_parent_level = 2 ** (int(np.interp([level - 1], x_vals, y_vals)[0]))
 
         if level == 0:
             nchildren_current_level = 1
@@ -926,7 +900,6 @@ class FixedLeafNodePolicy(SimpleSplitChildrenPolicy):
             nchildren_next_level = self.policy_config.leaf_nodes
         else:
             nchildren_next_level = 2 ** (int(np.interp([level + 1], x_vals, y_vals)[0]))
-
 
         if level > 0:
             my_local_id = int(self.node_id.split(".")[-1].replace("m", ""))

@@ -105,10 +105,7 @@ def test_mcp_async():
 
         ensemble_result = asyncio.run(call_async_ensemble_tools())
         assert all(
-            [
-                math.isclose(r, direct_result)
-                for r in ensemble_result.structuredContent["result"]
-            ]
+            [math.isclose(r, direct_result) for r in ensemble_result.structuredContent["result"]]
         )
         print("All async tests passed")
 
@@ -135,9 +132,7 @@ async def call_string_ensemble_tool(task_ids: list):
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            result = await session.call_tool(
-                "ensemble_py_echo", arguments={"task_id": task_ids}
-            )
+            result = await session.call_tool("ensemble_py_echo", arguments={"task_id": task_ids})
             return result
 
 
@@ -146,9 +141,7 @@ def test_mcp_string():
         task_id = "hello"
         result = asyncio.run(call_string_tool(task_id))
         stdout = result.content[0].text
-        assert f"Hello from task task-{task_id}" in stdout, (
-            f"Unexpected output: {stdout!r}"
-        )
+        assert f"Hello from task task-{task_id}" in stdout, f"Unexpected output: {stdout!r}"
 
         task_ids = ["a", "b", "c"]
         ensemble_result = asyncio.run(call_string_ensemble_tool(task_ids))

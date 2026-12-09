@@ -8,12 +8,11 @@ import time
 import uuid
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 
-import pytest
-
 # Imported for the side effect of registering the fixture policies in THIS process.
 # The spawned orchestrator children get them via the env vars set below.
 import policy_fixtures  # noqa: F401
-from policy_fixtures import TunableIndexPolicy, TunableScorePolicy
+import pytest
+from policy_fixtures import TunableScorePolicy
 from utils import echo
 
 from ensemble_launcher.config import (
@@ -158,9 +157,7 @@ def test_policy_endpoint_apply():
     assert ep.apply("set", {"state": {"y": 2}, "rescore": True})["rescored"] == 7
     assert rescored_calls == [1]
 
-    assert ep.apply("set", {"state": {"only": 1}, "merge": False})["state"] == {
-        "only": 1
-    }
+    assert ep.apply("set", {"state": {"only": 1}, "merge": False})["state"] == {"only": 1}
 
     with pytest.raises(ValueError):
         ep.apply("bogus", {})
@@ -282,9 +279,7 @@ def test_policy_client_master_roundtrip():
             checkpoint_dir=ckpt_dir,
             return_stdout=True,
             children_scheduler_policy="tunable_children_policy",
-            policy_config=PolicyConfig(
-                nlevels=2, nchildren=1, initial_state={"knob": 1}
-            ),
+            policy_config=PolicyConfig(nlevels=2, nchildren=1, initial_state={"knob": 1}),
             worker_logs=True,
             master_logs=True,
             mpi_config=MPIConfig(flavor="test"),
@@ -415,10 +410,7 @@ def test_poison_state_rolls_back_scheduler():
     """A tune that makes get_score raise must leave both state and heap untouched."""
     sched = _make_scheduler(
         logging.getLogger("t"),
-        {
-            t: Task(task_id=t, nnodes=1, ppn=1, executable=echo, args=(t,))
-            for t in ("a", "b", "c")
-        },
+        {t: Task(task_id=t, nnodes=1, ppn=1, executable=echo, args=(t,)) for t in ("a", "b", "c")},
         _job_resource(),
         policy="tunable_policy",
         policy_config=PolicyConfig(initial_state={"node_weight": 1.0}),
@@ -437,9 +429,7 @@ def test_poison_state_rolls_back_scheduler():
     assert sched.state.pending_tasks.task_ids() == set(sched.tasks)  # all three still queued
     assert len(sched.tasks) == 3
     # and the policy still works
-    assert ep.apply("set", {"state": {"node_weight": 3.0}, "rescore": True})[
-        "rescored"
-    ] == 3
+    assert ep.apply("set", {"state": {"node_weight": 3.0}, "rescore": True})["rescored"] == 3
 
 
 # ---------------------------------------------------------------------------
@@ -481,8 +471,7 @@ def test_policy_state_changes_dispatch_on_live_worker():
                 results = {k: f.result(timeout=60.0) for k, f in futs.items()}
 
             assert all(
-                r.split(",")[0].strip() == f"Hello from task {k}"
-                for k, r in results.items()
+                r.split(",")[0].strip() == f"Hello from task {k}" for k, r in results.items()
             )
     finally:
         _reap(process)
@@ -505,9 +494,12 @@ def test_rescore_while_queue_empty():
     try:
         with PolicyClient(ckpt_dir, node_id="test") as pc:
             time.sleep(1.0)  # let the monitor reach its idle wait
-            assert pc.set_state_async({"node_weight": 2.0}, rescore=True).result(
-                timeout=30.0
-            )["rescored"] == 0
+            assert (
+                pc.set_state_async({"node_weight": 2.0}, rescore=True).result(timeout=30.0)[
+                    "rescored"
+                ]
+                == 0
+            )
 
             with ClusterClient(node_id="test", checkpoint_dir=ckpt_dir) as cc:
                 fut = cc.submit(
@@ -533,9 +525,7 @@ def test_policy_state_persisted_to_checkpoint():
     ckpt_dir = _ckpt_dir()
     w = AsyncWorker(
         "test",
-        _worker_config(
-            ckpt_dir, "tunable_policy", {"node_weight": 1.0}, report_interval=0.5
-        ),
+        _worker_config(ckpt_dir, "tunable_policy", {"node_weight": 1.0}, report_interval=0.5),
         _job_resource(),
     )
     process = _spawn(w)
@@ -573,9 +563,7 @@ def test_policy_state_survives_restart():
     def make_worker():
         return AsyncWorker(
             "test",
-            _worker_config(
-                ckpt_dir, "tunable_policy", {"node_weight": 1.0}, report_interval=0.5
-            ),
+            _worker_config(ckpt_dir, "tunable_policy", {"node_weight": 1.0}, report_interval=0.5),
             _job_resource(),
         )
 
@@ -630,9 +618,7 @@ def test_discover_nodes_and_group_client():
             return_stdout=True,
             children_scheduler_policy="tunable_children_policy",
             task_scheduler_policy="tunable_policy",
-            policy_config=PolicyConfig(
-                nlevels=2, nchildren=2, initial_state={"knob": 1}
-            ),
+            policy_config=PolicyConfig(nlevels=2, nchildren=2, initial_state={"knob": 1}),
             worker_logs=True,
             master_logs=True,
             mpi_config=MPIConfig(flavor="test"),
@@ -660,9 +646,7 @@ def test_discover_nodes_and_group_client():
 
             updated = group.set_state({"fanned_out": True})
             assert all(s["fanned_out"] for s in updated.values())
-            assert all(
-                s["fanned_out"] for s in group.get_state(keys=["fanned_out"]).values()
-            )
+            assert all(s["fanned_out"] for s in group.get_state(keys=["fanned_out"]).values())
     finally:
         _reap(process)
 

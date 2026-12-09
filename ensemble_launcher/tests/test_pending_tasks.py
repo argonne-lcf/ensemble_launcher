@@ -186,7 +186,9 @@ def test_scheduler_default_policy_is_fifo():
 def test_scheduler_picks_container_by_policy_name():
     log = logging.getLogger("t")
     assert isinstance(
-        _make_scheduler(log, {}, _job_resource(), policy="large_resource_policy").state.pending_tasks,
+        _make_scheduler(
+            log, {}, _job_resource(), policy="large_resource_policy"
+        ).state.pending_tasks,
         PendingTaskHeap,
     )
 
@@ -244,9 +246,7 @@ async def _drain_in_order(sched: AsyncTaskScheduler, n: int):
 async def test_single_slot_dispatch_order(policy):
     """One CPU: dispatch order is exactly the container's pop order."""
     ids = [f"t{i}" for i in range(20)]
-    sched = _make_scheduler(
-        logging.getLogger("t"), {}, _job_resource(ncpus=1), policy=policy
-    )
+    sched = _make_scheduler(logging.getLogger("t"), {}, _job_resource(ncpus=1), policy=policy)
     for t in ids:
         sched.add_task(_task(t))
     sched.start_monitoring()
@@ -312,9 +312,7 @@ async def test_free_sets_resource_event_synchronously(policy):
     failed allocate never clears the event, so the next pass tested every pending
     task -- O(pending) per completion, which made throughput fall with batch size.
     """
-    sched = _make_scheduler(
-        logging.getLogger("t"), {}, _job_resource(ncpus=2), policy=policy
-    )
+    sched = _make_scheduler(logging.getLogger("t"), {}, _job_resource(ncpus=2), policy=policy)
     sched.cluster.set_event_loop(asyncio.get_running_loop())
     event = sched.cluster._resource_available
     for i in range(1000):
@@ -340,7 +338,10 @@ def test_state_counts_and_client_column():
     from ensemble_launcher.comm.messages import TaskUpdate
 
     accepted, rejected = sched.add_tasks(TaskUpdate.from_tasks([_task("c0")]), client_id="client-1")
-    assert not rejected and sched.tasks.client_name(int(sched.tasks.clients(accepted)[0])) == "client-1"
+    assert (
+        not rejected
+        and sched.tasks.client_name(int(sched.tasks.clients(accepted)[0])) == "client-1"
+    )
     sched.add_task(_task("p0"))
     assert sched._allocate_pending() == 2
     sched.free(_h(sched, "c0"), TaskStatus.SUCCESS)

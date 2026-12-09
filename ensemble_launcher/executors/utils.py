@@ -1,10 +1,5 @@
-import base64
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
-
-import cloudpickle
-
-from ensemble_launcher.comm.queue import QueueProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -12,15 +7,19 @@ logger = logging.getLogger(__name__)
 def run_callable_with_affinity(
     fn: Callable,
     args: Tuple = (),
-    kwargs: Dict = {},
+    kwargs: Optional[Dict] = None,
     cpu_id: Optional[List[int]] = None,
-    env: Dict[str, Any] = {},
+    env: Optional[Dict[str, Any]] = None,
 ):
     """
     Function to run a callable on specific cpus and reset affinity after execution.
     """
     import os
 
+    if env is None:
+        env = {}
+    if kwargs is None:
+        kwargs = {}
     original_affinity = None
     if cpu_id is not None and len(cpu_id) > 0:
         try:
@@ -51,14 +50,18 @@ def run_callable_with_affinity(
 def run_cmd(
     cmd: str,
     args: Tuple = (),
-    kwargs: Dict = {},
+    kwargs: Optional[Dict] = None,
     cpu_id: Optional[List[int]] = None,
-    env: Dict[str, Any] = {},
+    env: Optional[Dict[str, Any]] = None,
     return_stdout: bool = False,
 ):
     import os
     import subprocess
 
+    if env is None:
+        env = {}
+    if kwargs is None:
+        kwargs = {}
     cmd = [s.strip() for s in cmd.split()]
 
     original_affinity = None
@@ -94,39 +97,6 @@ def run_cmd(
         return None
 
 
-def return_wrapper(
-    queue: QueueProtocol, fn: Callable, args: Tuple = (), kwargs: Dict = {}
-):
-    result = fn(*args, **kwargs)
-    queue.put(result)
-    return
-
-
-def serialize_callable(fn: Callable, args: Tuple, kwargs: Dict) -> str:
-    """serialize the function and args"""
-    fb = cloudpickle.dumps((fn, args, kwargs))
-    return base64.encodebytes(fb).decode("utf-8")
-
-
-def generate_python_exec_command(
-    fn: Callable, args: Tuple, kwargs: Dict, tmp_fname: str
-) -> str:
-    """
-    Generates a Python command string that deserializes and executes a given function with arguments.
-    The returned string can be run using `python -c "<command>"`.
-    """
-    with open(tmp_fname, "wb") as f:
-        cloudpickle.dump((fn, args, kwargs), f)
-    script = [
-        "import cloudpickle",
-        f"f = open('{tmp_fname}', 'rb')",
-        "fn, args, kwargs = cloudpickle.load(f)",
-        "f.close()",
-        "fn(*args, **kwargs)",
-    ]
-    return ";".join(script)
-
-
 """
 this function generates a bash script that can be used to set the affinity mask for the GPUs
 when all ranks on various nodes use the same GPU
@@ -155,17 +125,13 @@ def gen_affinity_bash_script_1(num_gpus: int, num_ranks: int, gpu_selector: str)
         "   _MPI_RANKID=$PALS_LOCAL_RANKID",
         "fi",
         "unset EnableWalkerPartition",
-        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
-        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
+        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT" if gpu_selector == "ZE_AFFINITY_MASK" else "",
+        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1" if gpu_selector == "ZE_AFFINITY_MASK" else "",
         "# Calculate the GPUs assigned to this rank",
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
-        "if [ \"$num_gpus_per_rank\" -lt 1 ]; then num_gpus_per_rank=1; fi",
-        f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
+        'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
+        "rank_gpus=$(IFS=','; echo \"${my_free_gpus[@]:${start_idx}:${num_gpus_per_rank}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',
     ]
@@ -198,17 +164,13 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
         "   _MPI_RANKID=$PALS_LOCAL_RANKID",
         "fi",
         "unset EnableWalkerPartition",
-        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
-        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
+        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT" if gpu_selector == "ZE_AFFINITY_MASK" else "",
+        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1" if gpu_selector == "ZE_AFFINITY_MASK" else "",
         "# Calculate the GPUs assigned to this rank",
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
-        "if [ \"$num_gpus_per_rank\" -lt 1 ]; then num_gpus_per_rank=1; fi",
-        f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
+        'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
+        "rank_gpus=$(IFS=','; echo \"${my_free_gpus[@]:${start_idx}:${num_gpus_per_rank}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',
     ]
@@ -218,15 +180,12 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
 class ExecutorRegistry:
     def __init__(self):
         self._available_executors: Dict = {}
-        self._sync_executors: List = []
         self._async_executors: List = []
 
-    def register(self, name: str, type: str = "sync"):
+    def register(self, name: str, type: str = "async"):
         def decorator(cls: Type[Any]):
             self._available_executors[name] = cls
-            if type == "sync":
-                self._sync_executors.append(name)
-            elif type == "async":
+            if type == "async":
                 self._async_executors.append(name)
             return cls
 
@@ -237,14 +196,12 @@ class ExecutorRegistry:
         return list(self._available_executors.keys())
 
     @property
-    def sync_executors(self) -> List[str]:
-        return self._sync_executors
-
-    @property
     def async_executors(self) -> List[str]:
         return self._async_executors
 
-    def create_executor(self, name: str, args: Tuple = (), kwargs: Dict = {}):
+    def create_executor(self, name: str, args: Tuple = (), kwargs: Optional[Dict] = None):
+        if kwargs is None:
+            kwargs = {}
         try:
             return self._available_executors[name](*args, **kwargs)
         except KeyError:

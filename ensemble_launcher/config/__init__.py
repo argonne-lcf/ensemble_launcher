@@ -3,8 +3,8 @@ from .config import (
     PolicyConfig,
     SystemConfig,
     aurora_config,
-    polaris_config,
     get_system_config,
+    polaris_config,
 )
 from .executor_config import (
     AsyncLokyConfig,
@@ -21,21 +21,21 @@ from .executor_config import (
 from .mpi_config import MPIConfig
 
 __all__ = [
-    "LauncherConfig",
-    "PolicyConfig",
-    "SystemConfig",
-    "MPIConfig",
-    "ExecutorConfig",
-    "PoolExecutorConfig",
-    "AsyncProcessPoolConfig",
-    "AsyncThreadPoolConfig",
     "AsyncLokyConfig",
-    "AsyncPinnedConfig",
     "AsyncMPIConfig",
     "AsyncMPIPoolConfig",
-    "register_executor_config",
-    "get_executor_config_class",
+    "AsyncPinnedConfig",
+    "AsyncProcessPoolConfig",
+    "AsyncThreadPoolConfig",
+    "ExecutorConfig",
+    "LauncherConfig",
+    "MPIConfig",
+    "PolicyConfig",
+    "PoolExecutorConfig",
+    "SystemConfig",
     "aurora_config",
-    "polaris_config",
+    "get_executor_config_class",
     "get_system_config",
+    "polaris_config",
+    "register_executor_config",
 ]
