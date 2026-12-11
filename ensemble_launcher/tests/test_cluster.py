@@ -385,3 +385,25 @@ def test_cluster_client_fails_tasks_when_node_dies(io_process):
                 slow.result(timeout=30)
     finally:
         process.join(timeout=10.0)
+
+
+def test_send_give_up_raises_send_failed():
+    """A TaskUpdate no attempt could deliver fails its tasks with SendFailed (requeue-able),
+    not the plain Exception a task that ran and failed gets."""
+    import threading
+    from concurrent.futures import Future
+
+    from ensemble_launcher.orchestrator import SendFailed
+
+    class _DeadConn:
+        async def send(self, frames, timeout=None, key=None):
+            return False
+
+    c = object.__new__(ClusterClient)
+    c._conn, c._req_res, c._send_retries, c._send_timeout = _DeadConn(), True, 2, 0.01
+    c._lock, c.logger = threading.Lock(), logging.getLogger("test")
+    fut = Future()
+    c._pending = {b"u" * 16: fut}
+    asyncio.run(c._send([b""], [b"u" * 16], None))
+    with pytest.raises(SendFailed):
+        fut.result(timeout=0)

@@ -38,12 +38,14 @@ mcp = ["mcp", "paramiko"]
 inference = ["vllm", "uvloop", "uvicorn", "fastapi"]
 docs = ["mkdocs-material"]
 profiling = ["py-spy"]
+mailbox = ["redis>=5"]
 dev-core = [
     "pytest",
     "pytest-timeout",
     "pytest-asyncio",
     "pre-commit",
     "ensemble_launcher[hpc]",
+    "ensemble_launcher[mailbox]",
 ]
 dev-extensions = ["ensemble_launcher[dev-core,mcp,inference]"]
 all = ["ensemble_launcher[hpc,mcp,inference,profiling]"]

@@ -1,0 +1,165 @@
+"""The mailbox CLI: el submit / run / status / wait / result / ls / cancel against a local
+cluster and a bridge, and `el start` / `el stop` starting and stopping a bridge."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+import pytest
+from test_mailbox_bridge import _bridge, _Running, start_cluster_worker
+from typer.testing import CliRunner
+
+from ensemble_launcher.cli import el
+
+pytestmark = pytest.mark.core
+
+runner = CliRunner()
+
+
+@pytest.fixture(scope="module")
+def cluster():
+    ckpt = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
+    proc = start_cluster_worker(ckpt)
+    yield ckpt
+    proc.terminate()
+    proc.join(timeout=10)
+
+
+@pytest.fixture
+def served(redis_url, cluster, tmp_path, monkeypatch):
+    """A bridge on the cluster; the CLI finds the mailbox through EL_MAILBOX."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("EL_MAILBOX", redis_url)
+    running = _Running(_bridge(redis_url, cluster, "cli"))
+    yield redis_url
+    running.stop()
+
+
+def _el(*args):
+    return runner.invoke(el, list(args))
+
+
+def test_run_exit_codes_and_output(served):
+    r = _el("run", "--", "bash", "-c", "echo out; echo err >&2")
+    assert r.exit_code == 0, r.output
+    assert "out" in r.stdout and "err" in r.stderr
+
+    r = _el("run", "--", "false")
+    assert r.exit_code == 1
+    assert "return code 1" in r.stderr
+
+    r = _el("run", "--timeout", "0.5", "--", "sleep", "5")
+    assert r.exit_code == 124
+
+
+def test_run_env_and_cwd(served, tmp_path):
+    (tmp_path / "wd").mkdir()
+    r = _el("run", "--env", "FOO=bar", "--cwd", "wd", "--", "bash", "-c", "echo $FOO; pwd")
+    assert r.exit_code == 0, r.output
+    lines = r.stdout.split()
+    assert lines[0] == "bar"
+    assert os.path.realpath(lines[1]) == os.path.realpath(tmp_path / "wd")
+
+
+def test_submit_wait_result_status_ls(served):
+    r = _el("submit", "--name", "first", "--", "echo", "hello world")
+    assert r.exit_code == 0, r.output
+    a = r.stdout.strip()
+    b = _el("submit", "--after", a, "--", "echo", "second").stdout.strip()
+
+    r = _el("wait", a, b, "--timeout", "30")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.split() == [a, "done", b, "done"]
+
+    r = _el("result", a)
+    assert r.exit_code == 0 and r.stdout == "hello world\n"
+
+    r = _el("status", "--json", a, b)
+    rows = json.loads(r.stdout)
+    assert [x["name"] for x in rows] == ["first", b]
+    assert [x["state"] for x in rows] == ["done", "done"]
+    assert rows[1]["after"] == [a]
+
+    assert _el("status", "t-unknown").exit_code == 1
+
+    r = _el("ls", "--limit", "2")
+    assert r.exit_code == 0 and b in r.stdout and a in r.stdout
+
+
+def test_cancel(served):
+    s = _el("submit", "--", "sleep", "3").stdout.strip()
+    d = _el("submit", "--after", s, "--", "true").stdout.strip()
+    r = _el("cancel", d)
+    assert r.exit_code == 0 and "cancelled" in r.stdout
+    time.sleep(0.5)  # the bridge has taken s
+    assert _el("cancel", s).exit_code == 1
+    assert _el("wait", d, "--timeout", "5").exit_code == 1  # cancelled is not done
+
+
+def test_submit_rejects_unknown_dependency_and_bad_env(served):
+    assert _el("submit", "--after", "t-nope", "--", "true").exit_code == 2
+    assert _el("submit", "--env", "NOEQUALS", "--", "true").exit_code == 2
+    assert _el("submit").exit_code == 2  # no command
+
+
+def test_no_mailbox_configured(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("EL_MAILBOX", raising=False)
+    monkeypatch.delenv("EL_CHECKPOINT_DIR", raising=False)
+    assert _el("ls").exit_code == 2
+
+
+def _ps_alive(pid: int) -> bool:
+    out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return bool(out.stdout.strip()) and not out.stdout.strip().startswith("Z")
+
+
+def test_el_start_runs_bridge_and_el_stop_stops_it(redis_url, tmp_path):
+    """`el start` with a mailbox config starts a bridge that runs `el run`'s task; `el stop`
+    leaves neither the bridge nor the launcher running."""
+    ckpt = str(tmp_path / "ckpt")
+    (tmp_path / "cfg.json").write_text(json.dumps({
+        "cluster": True, "checkpoint_dir": ckpt, "result_flush_interval": 0.1,
+        "mailbox": {"url": redis_url, "heartbeat_s": 1, "dead_after_s": 3},
+    }))  # fmt: skip
+    (tmp_path / "sys.json").write_text(json.dumps({"name": "local", "ncpus": 2,
+                                                   "cpus": [1, 2]}))  # fmt: skip
+    (tmp_path / "ens.json").write_text(json.dumps({"ensembles": {"warm": {
+        "nnodes": 1, "ppn": 1, "relation": "one-to-one", "cmd_template": "echo {x}",
+        "x": [1]}}}))  # fmt: skip
+    el_cmd = [sys.executable, "-m", "ensemble_launcher.cli"]
+    # `el start` itself stays up while the launcher runs (it joins its child at exit)
+    start = subprocess.Popen(
+        el_cmd + ["start", "ens.json", "--system-config-file", "sys.json",
+                  "--launcher-config-file", "cfg.json"],  # fmt: skip
+        cwd=tmp_path, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    try:
+        bridges = tmp_path / ".el" / "bridges.pid"
+        deadline = time.monotonic() + 60
+        while not bridges.exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert bridges.exists(), "el start wrote no bridges.pid"
+        assert (tmp_path / ".el" / "mailbox.json").stat().st_mode & 0o777 == 0o600
+        assert json.loads((tmp_path / ckpt / "mailbox.json").read_text())["url"] == redis_url
+        (bridge_pid,) = [int(x) for x in bridges.read_text().split()]
+        launcher_pid = int((tmp_path / ".el" / "launcher.pid").read_text())
+
+        r = subprocess.run(el_cmd + ["run", "--timeout", "60", "--", "echo", "via-bridge"],
+                           cwd=tmp_path, capture_output=True, text=True)  # fmt: skip
+        assert r.returncode == 0, r.stderr
+        assert r.stdout == "via-bridge\n"
+
+        r = subprocess.run(el_cmd + ["stop"], cwd=tmp_path, capture_output=True, text=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+        deadline = time.monotonic() + 30
+        while (_ps_alive(bridge_pid) or _ps_alive(launcher_pid)) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert not _ps_alive(bridge_pid), "bridge still running after el stop"
+        assert not _ps_alive(launcher_pid), "launcher still running after el stop"
+        assert not bridges.exists()
+    finally:
+        start.wait(timeout=60)

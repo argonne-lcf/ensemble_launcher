@@ -54,7 +54,14 @@ def run_cmd(
     cpu_id: Optional[List[int]] = None,
     env: Optional[Dict[str, Any]] = None,
     return_stdout: bool = False,
+    run_dir: Optional[str] = None,
+    stdout_file: Optional[str] = None,
+    stderr_file: Optional[str] = None,
 ):
+    """Run a command task (split on whitespace, no shell) and return its stdout when
+    ``return_stdout``, else None. Runs in ``run_dir``; ``stdout_file`` / ``stderr_file``
+    (relative to ``run_dir``) take the output. A non-zero exit raises ``RuntimeError`` with
+    the return code, as `AsyncMPIExecutor` does."""
     import os
     import subprocess
 
@@ -62,7 +69,7 @@ def run_cmd(
         env = {}
     if kwargs is None:
         kwargs = {}
-    cmd = [s.strip() for s in cmd.split()]
+    argv = [s.strip() for s in cmd.split()]
 
     original_affinity = None
     if cpu_id is not None and len(cpu_id) > 0:
@@ -71,30 +78,57 @@ def run_cmd(
             os.sched_setaffinity(0, cpu_id)
         except Exception:
             pass
-            # print(f"Setting affinity failed with exception {e}")
     merged_env = os.environ.copy()
     merged_env.update(env)
     kwargs_list = []
     for k, v in kwargs.items():
         kwargs_list.extend([str(k), str(v)])
-    result = subprocess.run(
-        cmd + list(args) + kwargs_list,
-        capture_output=return_stdout,
-        text=True,
-        env=merged_env,
-    )
 
-    # Reset affinity
-    if cpu_id is not None and original_affinity is not None:
-        try:
-            os.sched_setaffinity(0, original_affinity)
-        except Exception:
-            pass
-            # print(f"Resetting affinity failed with exception {e}")
+    base_dir = run_dir or os.getcwd()
+
+    def _open(name: Optional[str]):
+        if not name:
+            return None, None
+        path = os.path.join(base_dir, name)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        return open(path, "w"), path
+
+    out_fh, out_path = _open(stdout_file)
+    err_fh, err_path = _open(stderr_file)
+    try:
+        result = subprocess.run(
+            argv + list(args) + kwargs_list,
+            stdout=out_fh if out_fh else (subprocess.PIPE if return_stdout else None),
+            stderr=err_fh if err_fh else (subprocess.PIPE if return_stdout else None),
+            text=True,
+            env=merged_env,
+            cwd=run_dir,
+        )
+    finally:
+        for fh in (out_fh, err_fh):
+            if fh is not None:
+                fh.close()
+        if cpu_id is not None and original_affinity is not None:
+            try:
+                os.sched_setaffinity(0, original_affinity)
+            except Exception:
+                pass
+
+    def _read(path: Optional[str], captured: Optional[str]) -> str:
+        if path is not None:
+            with open(path, "r", errors="replace") as f:
+                return f.read()
+        return captured or ""
+
+    if result.returncode != 0:
+        err = _read(err_path, result.stderr)[-2048:].strip()
+        raise RuntimeError(
+            f"Command failed with return code {result.returncode}: {cmd}"
+            + (f"\n{err}" if err else "")
+        )
     if return_stdout:
-        return result.stdout
-    else:
-        return None
+        return _read(out_path, result.stdout)
+    return None
 
 
 """

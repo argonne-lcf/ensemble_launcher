@@ -1,5 +1,6 @@
 from .config import (
     LauncherConfig,
+    MailboxConfig,
     PolicyConfig,
     SystemConfig,
     aurora_config,
@@ -30,6 +31,7 @@ __all__ = [
     "ExecutorConfig",
     "LauncherConfig",
     "MPIConfig",
+    "MailboxConfig",
     "PolicyConfig",
     "PoolExecutorConfig",
     "SystemConfig",

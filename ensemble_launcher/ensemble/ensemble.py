@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import os
 import pickle
 import struct
@@ -275,6 +276,25 @@ def build_task(uid: bytes, meta_values: tuple, deep: Dict[str, Any]) -> Task:
     fields.update(deep)
     fields["uid"] = uid
     return Task.model_construct(**fields)
+
+
+_BY_VALUE_INDEX = META_FIELDS.index("serialize_executable_by_value")
+
+# Names the layout of a task's wire record; changes whenever META_DTYPE does. Stored next to a
+# task kept outside a message (the mailbox), so a reader with another layout refuses it.
+TASK_FORMAT = "v1:" + hashlib.sha1(str(META_DTYPE.descr).encode()).hexdigest()[:12]
+
+
+def encode_task(task: Task) -> Tuple[bytes, bytes]:
+    """One task's wire record, as a `TaskUpdate` row holds it: ``(meta, deep)`` -- one
+    ``META_DTYPE`` record and the deep blob. The uid is not part of it."""
+    return encode_meta_array([task]).tobytes(), encode_deep(task)
+
+
+def decode_task(uid: bytes, meta: bytes, deep: bytes) -> Task:
+    """The Task of an `encode_task` record, with ``uid`` (what `TaskUpdate.task` does)."""
+    values = meta_row_values(decode_meta_array(meta), 0)
+    return build_task(uid, values, decode_deep(deep, values[_BY_VALUE_INDEX]))
 
 
 class TaskMeta:

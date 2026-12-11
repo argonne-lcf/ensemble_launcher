@@ -36,6 +36,12 @@ def _tracked(target: Callable, *args):
         _busy.clear()
 
 
+def _cmd_files(kwargs: Dict) -> Tuple:
+    """``run_dir``, ``stdout_file``, ``stderr_file`` from a submit's kwargs, in `run_cmd`'s
+    order (the worker passes them for every task)."""
+    return kwargs.get("run_dir"), kwargs.get("stdout_file"), kwargs.get("stderr_file")
+
+
 def _exit_with_owner(owner_pid: int, interval: float = 1.0) -> None:
     while os.getppid() == owner_pid:
         time.sleep(interval)
@@ -137,7 +143,15 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
             )
         elif isinstance(fn, str):
             future = super().submit(
-                _tracked, run_cmd, fn, task_args, task_kwargs, cpu_id, env, self._return_stdout
+                _tracked,
+                run_cmd,
+                fn,
+                task_args,
+                task_kwargs,
+                cpu_id,
+                env,
+                self._return_stdout,
+                *_cmd_files(kwargs),
             )
         else:
             self.logger.warning("Can only excute either a str or a callable")
@@ -271,6 +285,7 @@ class AsyncThreadPoolExecutor(ThreadPoolExecutor):
                 cpu_req,
                 task_env,
                 self._return_stdout,
+                *_cmd_files(kwargs),
             )
 
         else:
@@ -343,7 +358,9 @@ class AsyncLokyExecutor:
             )
         elif isinstance(fn, str):
             future = self._executor.submit(
-                run_cmd, *(fn, task_args, task_kwargs, cpu_id, env, self._return_stdout)
+                run_cmd,
+                *(fn, task_args, task_kwargs, cpu_id, env, self._return_stdout),
+                *_cmd_files(kwargs),
             )
         else:
             self.logger.warning("Can only execute either a str or a callable")
@@ -529,7 +546,9 @@ class AsyncPinnedExecutor:
             )
         elif isinstance(fn, str):
             future = pool.submit(
-                run_cmd, *(fn, task_args, task_kwargs, cpu_id, env, self._return_stdout)
+                run_cmd,
+                *(fn, task_args, task_kwargs, cpu_id, env, self._return_stdout),
+                *_cmd_files(kwargs),
             )
         else:
             self.logger.warning("Can only execute either a str or a callable")

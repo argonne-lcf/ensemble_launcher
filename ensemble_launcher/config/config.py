@@ -1,5 +1,6 @@
 import logging
 import multiprocessing as mp
+import os
 import secrets
 from collections import Counter
 from typing import Any, Dict, List, Literal, Optional, Union
@@ -10,6 +11,7 @@ from pydantic import (
     Field,
     SerializeAsAny,
     field_validator,
+    model_validator,
 )
 
 from .executor_config import ExecutorConfig, coerce_executor_config
@@ -87,6 +89,23 @@ def get_system_config(name="aurora"):
 
 aurora_config = get_system_config("aurora")
 polaris_config = get_system_config("polaris")
+
+
+class MailboxConfig(BaseModel):
+    """A persistent mailbox in front of the cluster (``ideas/04-mailbox.md``): ``el submit`` /
+    ``el run`` put tasks in it, and bridges started by ``el start`` run them."""
+
+    backend: Literal["redis"] = "redis"
+    # redis://[:password@]host:6379/0 -- one Redis (or Redis database) per mailbox. None: the
+    # mailbox `el mailbox start` runs (from `dir`), started by `el start` if it isn't running.
+    url: Optional[str] = None
+    dir: str = os.path.join(".el", "mailbox")  # data dir of the server `el start` uses / starts
+    result_ttl: float = 7 * 86400  # seconds a finished task's record and result are kept
+    max_inflight: int = 10000  # per bridge: tasks submitted and not yet finished
+    max_attempts: int = 3  # submits per task before it is "lost"
+    heartbeat_s: float = 10.0  # bridge liveness beat
+    dead_after_s: float = 30.0  # a bridge silent this long is dead; its tasks are rerun
+    bridge_node_ids: List[str] = Field(default_factory=lambda: ["global"])  # one bridge each
 
 
 class LauncherConfig(BaseModel):
@@ -200,6 +219,10 @@ class LauncherConfig(BaseModel):
         flavor="mpich"
     )  ## Configuration to help build mpi options like -np, -ppn etc
 
+    mailbox: Optional[MailboxConfig] = None
+    """Serve a persistent mailbox (``el submit`` / ``el run``): ``el start`` starts one bridge
+    per ``mailbox.bridge_node_ids``. Requires ``cluster`` and ``checkpoint_dir``."""
+
     executor_configs: Dict[str, SerializeAsAny[ExecutorConfig]] = Field(default_factory=dict)
     """Per-executor constructor arguments, keyed by the executor's registered name.
 
@@ -212,6 +235,12 @@ class LauncherConfig(BaseModel):
     ``SerializeAsAny`` is required: annotated as the base class alone, pydantic would serialize
     to :class:`ExecutorConfig` and silently drop every subclass field on the way to a worker.
     """
+
+    @model_validator(mode="after")
+    def _check_mailbox(self):
+        if self.mailbox is not None and not (self.cluster and self.checkpoint_dir):
+            raise ValueError("mailbox requires cluster=True and a checkpoint_dir")
+        return self
 
     @field_validator("executor_configs", mode="before")
     @classmethod

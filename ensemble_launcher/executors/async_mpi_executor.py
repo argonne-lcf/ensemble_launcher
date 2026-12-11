@@ -284,7 +284,10 @@ class AsyncMPIExecutor(Executor):
                 _generate_python_exec_command(tmp_fname),
             ]
         elif isinstance(task, str):
-            task_cmd = [s.strip() for s in task.split()]
+            # as `run_cmd`: the string split on whitespace, then args and "key value" kwargs
+            task_cmd = [s.strip() for s in task.split()] + [str(a) for a in task_args]
+            for k, v in (task_kwargs or {}).items():
+                task_cmd.extend([str(k), str(v)])
         elif isinstance(task, List):
             task_cmd = task
         else:

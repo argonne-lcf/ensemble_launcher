@@ -13,7 +13,8 @@ python3 -m pip install -e ".[mcp]"       # mcp + paramiko
 python3 -m pip install -e ".[dragonhpc]" # DragonHPC backend
 ```
 
-The CLI entry point is `el` (`ensemble_launcher/cli.py`).
+The CLI entry point is `el` (`ensemble_launcher/cli.py`): `start` / `stop` / `profile`, and
+the mailbox commands (see "Mailbox and the task CLI").
 
 Pre-commit (`.pre-commit-config.yaml`) runs `ruff check --fix` and `ruff format` (line length
 100, settings in `pyproject.toml`) plus whitespace / end-of-file fixes. Run `pre-commit install`
@@ -539,6 +540,38 @@ When `cluster=True`, the orchestrator runs as a background service. `ClusterClie
 - `@interface.tool` — single-task MCP tool
 - `@interface.ensemble_tool` — batch ensemble MCP tool
 SSH tunnel helpers for HPC login→compute node are in `ensemble_launcher/mcp/utils.py`.
+
+### Mailbox and the task CLI (`ensemble_launcher/mailbox/`)
+
+A persistent mailbox in front of `ClusterClient`, so short-lived commands can run tasks:
+`el submit / run / status / wait / result / ls / cancel` put and read tasks in the mailbox,
+and a `MailboxBridge` (`el bridge`, or started by `el start` when `LauncherConfig.mailbox`
+is set; `el stop` stops it first) takes them, submits them with its own `ClusterClient`, and
+writes results back. Design and the Redis layout, step by step: `ideas/04-mailbox.md`.
+- The mailbox itself lives on a server (Redis); processes reach it through a
+  `MailboxClient` (`client/base.py`, the contract). `RedisMailboxClient` (`client/redis.py`) is the only
+  backend, chosen by URL scheme (`create_mailbox_client`). redis-py is the `mailbox` extra.
+- **The server is EL's too, if wanted**: `el mailbox start / stop / status / url` run it from
+  a data dir (`./.el/mailbox`; tasks survive restarts) and it outlives clusters. `el start`
+  with a `MailboxConfig` without `url` uses it, starting it if needed; `el stop` leaves it.
+  Backends come in pairs under one registry name: a `MailboxClient` and, if EL can run its
+  server, a `MailboxServer` (`server/base.py`; Redis: `server/redis.py`). Shared types (states,
+  ids, records, claims) are in `schema.py`; `registry.py` and `bridge.py` sit at the top.
+- **Tasks and results are stored in their wire format**: `encode_task` / `decode_task`
+  (`ensemble.py`, one `META_DTYPE` row + the deep blob, plus `TASK_FORMAT`) and
+  `encode_result_row` / `decode_result_row` (`messages.py`). No separate spec for shell vs
+  callable. The bridge gives each attempt a fresh uid.
+- **Ack late, on purpose**: a taken stream entry stays on the bridge's pending list until
+  `complete` / `release` (each `XACK` is followed by `XDEL`). Takeover of a dead bridge's
+  tasks is by **heartbeat** (`bridge:{consumer}` key), never by task age (`XAUTOCLAIM`
+  would rerun long tasks). Delivery is at-least-once.
+- `take` claims atomically (Lua: `queued` -> `submitted`), so `cancel` can't hit a taken
+  task. Conditional steps (`cancel`, releasing a held task) are Lua; `put` with deps
+  `WATCH`es them.
+- The bridge does all mailbox I/O on its own thread; a future's done-callback only puts it
+  on a queue (never add Redis calls on `ClusterClient`'s loop).
+- Tests need `redis-server` (`tests/redis_fixture.py` starts one on a free port; skipped
+  without it). CI installs it.
 
 ### Checkpointing & Profiling
 

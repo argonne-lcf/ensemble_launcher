@@ -30,22 +30,27 @@ def _wait_for_path(path: str, timeout: float, poll_interval: float = 1.0) -> Non
         time.sleep(min(poll_interval, remaining))
 
 
-def _resolve_node_id(checkpoint_dir: str, node_id: str) -> str:
+def _resolve_node_id(checkpoint_dir: str, node_id: str, timeout: float = 0.0) -> str:
     """Resolve a symbolic node_id to a concrete node_id.
 
-    ``"global"`` resolves to the shortest node_id found in *checkpoint_dir*
-    (the global master always has the shortest name, e.g. ``"main"``).
-    Any other value is returned unchanged.
+    ``"global"`` resolves to the root node: the one node directory at the top of
+    *checkpoint_dir* (e.g. ``"main"``; files such as ``mailbox.json`` are skipped), waiting
+    up to ``timeout`` seconds for it to appear. Any other value is returned unchanged.
     """
     if node_id not in ["global", "local"]:
         return node_id
-    else:
-        if node_id == "global":
-            return os.listdir(checkpoint_dir)[0]
-        elif node_id == "local":
-            raise NotImplementedError("local connection is not implemented")
-        else:
-            raise ValueError(f"Unknown node_id {node_id}")
+    if node_id == "local":
+        raise NotImplementedError("local connection is not implemented")
+    deadline = time.monotonic() + timeout
+    while True:
+        dirs = sorted(
+            d for d in os.listdir(checkpoint_dir) if os.path.isdir(os.path.join(checkpoint_dir, d))
+        )
+        if dirs:
+            return dirs[0]
+        if time.monotonic() >= deadline:
+            raise FileNotFoundError(f"No node checkpoint in {checkpoint_dir}")
+        time.sleep(0.5)
 
 
 def node_dir(checkpoint_dir: str, node_id: str) -> str:

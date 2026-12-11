@@ -1,6 +1,8 @@
 import multiprocessing
 import os
 
+pytest_plugins = ("redis_fixture",)
+
 
 def pytest_configure(config):
     multiprocessing.set_start_method("spawn", force=True)

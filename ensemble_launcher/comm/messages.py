@@ -11,8 +11,8 @@ import numpy as np
 from ensemble_launcher.comm import blob
 from ensemble_launcher.ensemble import Task, TaskMeta
 from ensemble_launcher.ensemble.ensemble import (
+    _BY_VALUE_INDEX,
     META_DTYPE,
-    META_FIELDS,
     build_task,
     decode_deep,
     decode_meta_array,
@@ -215,6 +215,18 @@ class Result:
         }
 
 
+def encode_result_row(r: Result) -> Tuple[bool, bytes]:
+    """One result's row as `_ResultColumns` holds it: ``(success, payload)``, the payload being
+    ``cloudpickle((task_id, data, exception))``. The uid is not part of it."""
+    return r.success, cloudpickle.dumps((r.task_id, r.data, r.exception))
+
+
+def decode_result_row(success: bool, payload, uid: Optional[bytes] = None) -> Result:
+    """The `Result` of an `encode_result_row` row."""
+    task_id, data, exception = cloudpickle.loads(payload)
+    return Result(uid=uid, task_id=task_id, data=data, success=success, exception=exception)
+
+
 @dataclass
 class _ResultColumns(Message):
     """Results as columns: ``uids`` (16 B each), ``success`` (1 B each), and a payload record
@@ -242,7 +254,7 @@ class _ResultColumns(Message):
         msg._uids = b"".join(r.uid or zero for r in results)
         msg._success = bytes(1 if r.success else 0 for r in results)
         msg._payload, msg._payload_off = blob.encode_column(
-            cloudpickle.dumps((r.task_id, r.data, r.exception)) for r in results
+            encode_result_row(r)[1] for r in results
         )
         msg._decoded = list(results)
         return msg
@@ -262,11 +274,9 @@ class _ResultColumns(Message):
         if self._decoded is None:
             out = []
             for i, (uid, ok) in enumerate(self.rows()):
-                task_id, data, exception = cloudpickle.loads(
-                    blob.record(self._payload, self._payload_off, i)
+                out.append(
+                    decode_result_row(ok, blob.record(self._payload, self._payload_off, i), uid)
                 )
-                out.append(Result(uid=uid, task_id=task_id, data=data, success=ok,
-                                  exception=exception))  # fmt: skip
             self._decoded = out
         return self._decoded
 
@@ -388,9 +398,6 @@ class TaskUpdate(Message):
             msg._meta = np.concatenate([u._meta for u in updates])
         msg._deep, msg._deep_off = blob.concat([(u._deep, u._deep_off) for u in updates])
         return msg
-
-
-_BY_VALUE_INDEX = META_FIELDS.index("serialize_executable_by_value")
 
 
 @dataclass

@@ -51,10 +51,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install OpenMPI
+      - name: Install OpenMPI and Redis
         run: |
           sudo apt-get update
-          sudo apt-get install -y openmpi-bin libopenmpi-dev
+          sudo apt-get install -y openmpi-bin libopenmpi-dev redis-server
 
       - name: Install package
         run: pip install -e ".[dev-core]"

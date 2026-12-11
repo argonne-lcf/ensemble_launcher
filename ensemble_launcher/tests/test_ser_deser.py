@@ -387,3 +387,50 @@ class TestFromBytesDispatch:
 
     def test_result_is_not_a_message(self):
         assert Result not in _MSG_REGISTRY.values()
+
+
+# ------------------------------------------------------------------ #
+#  One task / one result outside a message (the mailbox's format)      #
+# ------------------------------------------------------------------ #
+
+_FIELDS = ("task_id", "nnodes", "ppn", "executable", "args", "kwargs", "env", "executor_name",
+           "tag", "run_dir", "stdout_file", "stderr_file")  # fmt: skip
+
+
+def test_encode_decode_task_shell():
+    from ensemble_launcher.ensemble.ensemble import decode_task, encode_task
+
+    t = _make_str_task()
+    meta, deep = encode_task(t)
+    back = decode_task(b"u" * 16, meta, deep)
+    assert back.uid == b"u" * 16
+    for f in _FIELDS:
+        assert getattr(back, f) == getattr(t, f), f
+
+
+def test_encode_decode_task_callable_by_value():
+    from ensemble_launcher.ensemble.ensemble import decode_task, encode_task
+
+    t = _make_callable_task()
+    back = decode_task(b"v" * 16, *encode_task(t))
+    assert back.executable(*back.args) == t.executable(*t.args)
+
+
+def test_encode_decode_task_callable_by_reference():
+    from ensemble_launcher.ensemble.ensemble import decode_task, encode_task
+
+    t = _make_callable_task(serialize_executable_by_value=False)
+    back = decode_task(b"w" * 16, *encode_task(t))
+    assert back.serialize_executable_by_value is False
+    assert back.executable is _my_fn
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_result_row_round_trip(ok):
+    from ensemble_launcher.comm.messages import Result, decode_result_row, encode_result_row
+
+    r = Result(uid=b"r" * 16, task_id="t", data={"a": 1} if ok else None, success=ok,
+               exception=None if ok else "boom")  # fmt: skip
+    back = decode_result_row(*encode_result_row(r), uid=r.uid)
+    assert (back.uid, back.task_id, back.data, back.success, back.exception) == (
+        r.uid, r.task_id, r.data, r.success, r.exception)  # fmt: skip

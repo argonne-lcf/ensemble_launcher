@@ -26,6 +26,40 @@ class NodeConnectionLost(ConnectionError):
         self.node_id = node_id
 
 
+class SendFailed(ConnectionError):
+    """A task never reached the node: every attempt to send it timed out without an ACK."""
+
+
+def make_task(
+    executable: Union[Task, Callable, str],
+    args: Tuple = (),
+    kwargs: Optional[Dict] = None,
+    nnodes: int = 1,
+    ppn: int = 1,
+    ngpus_per_process: Union[int, float] = 0,
+    serialize_executable_by_value: bool = True,
+    **task_fields,
+) -> Task:
+    """Wrap a callable or a command string in a Task with the given resource spec (a Task is
+    returned as is). ``task_fields`` are other `Task` fields (``task_id``, ``env``,
+    ``run_dir``, ``stdout_file``, ...); ``task_id`` defaults to a random 32-char hex."""
+    if isinstance(executable, Task):
+        return executable
+    if callable(executable) or isinstance(executable, str):
+        task_fields.setdefault("task_id", uuid.uuid4().hex)  # 32 chars: fits META_DTYPE
+        return Task(
+            nnodes=nnodes,
+            ppn=ppn,
+            ngpus_per_process=ngpus_per_process,
+            executable=executable,
+            args=args,
+            kwargs=kwargs or {},
+            serialize_executable_by_value=serialize_executable_by_value,
+            **task_fields,
+        )
+    raise TypeError(f"submit() expects a Task, callable, or str; got {type(executable)}")
+
+
 class ClusterClient:
     """Submit tasks to a running orchestrator node and get ``concurrent.futures.Future``s.
 
@@ -93,7 +127,7 @@ class ClusterClient:
             f"(timeout={checkpoint_timeout:.0f}s)"
         )
         _wait_for_path(checkpoint_dir, timeout=checkpoint_timeout)
-        self._node_id = _resolve_node_id(checkpoint_dir, node_id)
+        self._node_id = _resolve_node_id(checkpoint_dir, node_id, timeout=checkpoint_timeout)
         node_dir = os.path.join(checkpoint_dir, *self._node_id.split("."))
 
         comm_path = os.path.join(node_dir, f"{self._node_id}_comm.json")
@@ -252,8 +286,10 @@ class ClusterClient:
                 self.logger.warning(f"Send failed, attempt {attempt + 1}/{attempts}")
         self.logger.error(f"Send of {len(uids)} tasks failed after {attempts} attempt(s)")
         for uid in uids:
-            self._resolve(Result(uid=uid, success=False,
-                                 exception=f"Send failed after {attempts} attempt(s)"))  # fmt: skip
+            with self._lock:
+                fut = self._pending.pop(uid, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(SendFailed(f"Send failed after {attempts} attempt(s)"))
 
     def _send_done(self, sent: ConcurrentFuture) -> None:
         with self._lock:
@@ -335,20 +371,8 @@ class ClusterClient:
         serialize_executable_by_value: bool = True,
     ) -> Task:
         """Wrap a callable or shell string in a Task with the given resource spec."""
-        if isinstance(task_or_callable, Task):
-            return task_or_callable
-        if callable(task_or_callable) or isinstance(task_or_callable, str):
-            return Task(
-                task_id=uuid.uuid4().hex,  # 32 chars: fits META_DTYPE
-                nnodes=nnodes,
-                ppn=ppn,
-                ngpus_per_process=ngpus_per_process,
-                executable=task_or_callable,
-                args=args,
-                kwargs=kwargs or {},
-                serialize_executable_by_value=serialize_executable_by_value,
-            )
-        raise TypeError(f"submit() expects a Task, callable, or str; got {type(task_or_callable)}")
+        return make_task(task_or_callable, args, kwargs, nnodes, ppn, ngpus_per_process,
+                         serialize_executable_by_value)  # fmt: skip
 
     def submit(
         self,
