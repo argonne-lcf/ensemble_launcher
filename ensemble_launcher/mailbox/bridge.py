@@ -46,8 +46,11 @@ class MailboxBridge:
         heartbeat_s / dead_after_s: liveness beat period, and how long after the last beat
                         other bridges count this one dead and take its tasks.
         max_attempts:   submits per task before it is ``lost``.
-        block_s:        how long one `take` waits for work.
-        client_kwargs:  passed to `ClusterClient`.
+        block_s:        how long one `take` waits for work while nothing is in flight.
+        poll_s:         while tasks are in flight, how often to look for new ones (it
+                        waits on finished results meanwhile, so those go out at once).
+        client_kwargs:  passed to `ClusterClient` (``task_flush_interval`` defaults to 0:
+                        each batch is sent as it is submitted).
     """
 
     def __init__(
@@ -62,6 +65,7 @@ class MailboxBridge:
         dead_after_s: float = 30.0,
         max_attempts: int = 3,
         block_s: float = 1.0,
+        poll_s: float = 0.01,
         **client_kwargs,
     ):
         if heartbeat_s >= dead_after_s:
@@ -77,7 +81,9 @@ class MailboxBridge:
         self.dead_after_s = dead_after_s
         self.max_attempts = max_attempts
         self.block_s = block_s
-        self._client_kwargs = client_kwargs
+        self.poll_s = poll_s
+        # The bridge submits whole batches, so the client's buffer only adds latency.
+        self._client_kwargs = {"task_flush_interval": 0.0, **client_kwargs}
 
         self._client = None
         self._stop = threading.Event()
@@ -116,15 +122,22 @@ class MailboxBridge:
                     if now >= next_reclaim:
                         self._submit(self.mailbox_client.reclaim(self.consumer))
                         next_reclaim = now + self.dead_after_s
-                    self._drain()
-                    self._flush()
+                    # Get work, wait at most once, then write what finished.
                     room = self.max_inflight - len(self._inflight)
+                    busy = bool(self._inflight)
                     if room > 0:
-                        self._submit(self.mailbox_client.take(self.consumer, min(self.batch, room),
-                                                       self.block_s))  # fmt: skip
+                        # Idle: block in Redis (a new task wakes it at once). Busy: don't --
+                        # a result would wait out the block, and a BLOCK timeout returns
+                        # only on Redis's 100 ms timer tick. Wait on our own result queue
+                        # instead, which wakes on a result; look for new tasks every poll_s.
+                        claims = self.mailbox_client.take(
+                            self.consumer, min(self.batch, room), 0.0 if busy else self.block_s
+                        )
+                        self._submit(claims)
+                        wait = self.poll_s if busy and not claims else 0.0
                     else:
-                        self._drain(block=self.block_s)
-                    self._drain()
+                        wait = self.block_s  # full: only a result can make room
+                    self._drain(block=wait)
                     self._flush()
                     backoff = 0.5
                 except Exception as e:
@@ -204,7 +217,6 @@ class MailboxBridge:
             for c, t, f in zip(runnable, tasks, futures):
                 self._inflight[t.uid] = c
                 f.add_done_callback(partial(self._on_done, self._gen, t.uid))
-        self._flush()
 
     def _on_done(self, gen: int, uid: bytes, fut: Future) -> None:
         self._outcomes.put((gen, uid, fut))  # client thread: nothing else here

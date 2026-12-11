@@ -112,7 +112,9 @@ class ClusterClient:
             task_buffer_size:    Flush the task buffer when it reaches this many tasks
                                  (default 10000).
             task_flush_interval: Seconds between periodic flushes of the task buffer
-                                 (default 0.5).
+                                 (default 0.5). 0: no buffering -- ``submit`` sends at
+                                 once (a batch as one message), and a task with
+                                 dependencies goes out when its last one finishes.
             io_process:          Run the connection's IOProcess in its own process. None
                                  (default) follows the cluster's ``comm_io_process``. Only
                                  takes effect when the cluster uses ``req_res``.
@@ -206,8 +208,12 @@ class ClusterClient:
             self._ready.set()
             return
         self._ready.set()
+        if self._task_flush_interval <= 0:
+            self.flush()  # anything submitted before the loop ran (no timer will)
         try:
-            loops = [self._recv_loop(), self._flush_loop()]
+            loops = [self._recv_loop()]
+            if self._task_flush_interval > 0:
+                loops.append(self._flush_loop())
             if self._conn.peer_liveness:
                 loops.append(self._peer_loop())
             await asyncio.gather(*loops)
@@ -323,8 +329,15 @@ class ClusterClient:
                 self._buffer.append((task, fut, d))
                 futures.append(fut)
             full = len(self._buffer) >= self._task_buffer_size
-        if full:
+        unbuffered = self._task_flush_interval <= 0
+        if full or unbuffered:
             self.flush()
+        if unbuffered:
+            # No timer: a task held back by its dependencies is sent when one finishes
+            # (flush sends only those whose dependencies are all done).
+            for d in deps:
+                for dep in d or ():
+                    dep.add_done_callback(lambda _f: self.flush())
         return futures
 
     def flush(self) -> None:

@@ -345,8 +345,10 @@ class RedisMailboxClient(MailboxClient):
         return claims
 
     def take(self, consumer: str, n: int, block_s: float) -> List[Claim]:
-        resp = self.r.xreadgroup(_GROUP, consumer, {self._q: ">"}, count=n,
-                                 block=max(1, int(block_s * 1000)))  # fmt: skip
+        # block_s <= 0: don't block. A BLOCK that times out returns only on Redis's timer tick
+        # (``hz``, 10/s by default), so even "BLOCK 1" can take 100 ms.
+        block = max(1, int(block_s * 1000)) if block_s > 0 else None
+        resp = self.r.xreadgroup(_GROUP, consumer, {self._q: ">"}, count=n, block=block)
         entries = []
         for _stream, items in resp or []:
             for entry, fields in items:
