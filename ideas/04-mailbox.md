@@ -543,6 +543,7 @@ The mailbox outlives clusters: tasks can be queued with no cluster running, and 
 | Command | Does | Exit code |
 |---|---|---|
 | `el submit [opts] -- CMD WORDS...` (opts: `--nnodes --ppn --ngpus --env K=V... --cwd --name --tag --executor --after ID... --stdout --stderr`) | build `Task`, `encode_task`, `put`, print id | 0; 2 on bad options |
+| `el submit / run / submit-batch --call MODULE:FUNCTION [opts] -- ARGS...` | a Python function call instead of a command: `ARGS` are its arguments (`NAME=VALUE`: keyword; each value JSON if it parses, else text; `{NAME}` filled in a batch). Imported in the CLI and pickled by reference, so it must be importable on the cluster too (an installed package or a module on its `PYTHONPATH`); one that can't be pickled by name (a lambda, a nested function) is refused. `run` / `result` print its return value | 2 on a bad spec / not importable / `--stdout` given |
 | `el submit -f ensemble.json` | the existing ensemble file format (the loader `EnsembleLauncher` uses), one id per line | |
 | `el run [same opts] [--timeout S] -- CMD WORDS...` | `put` + `wait` + print the task's stdout/stderr files, or the exception | 0 done; 1 failed / lost / cancelled; 124 timeout |
 | `el status ID... [--json]` | id, task_id, state, attempts, nnodes×ppn, age (from meta) | 1 if an id is unknown |

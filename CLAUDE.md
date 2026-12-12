@@ -582,6 +582,10 @@ writes results back. Design and the Redis layout, step by step: `ideas/04-mailbo
   puts it as one batch: ids `{batch}-{i}` (no id list stored), `b:{batch}` per-state counts
   moved by `_MOVE`, `b:{batch}:w` rung when the last task finishes. `status / wait / ls /
   cancel --batch`.
+- `--call MODULE:FUNCTION` (`submit`, `run`, `submit-batch`) runs a function instead of a
+  command, its arguments after `--`. Pickled **by reference** (`serialize_executable_by_value
+  =False`): it must be importable on the cluster, because the default executor's process
+  pool (stdlib `ProcessPoolExecutor`) ships functions with plain `pickle`.
 - Tests need `redis-server` (`tests/redis_fixture.py` starts one on a free port; skipped
   without it). CI installs it.
 

@@ -4,7 +4,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import typer
 
@@ -313,44 +313,123 @@ def _parse_env(env: List[str]) -> dict:
     return out
 
 
-def _command_task(tid: str, cmd: List[str], nnodes: int, ppn: int, ngpus: float, env: dict,
-                  cwd: Optional[str], name: str, tag: Optional[str], executor: Optional[str],
-                  stdout: Optional[str], stderr: Optional[str]):  # fmt: skip
-    """The Task for a command: run in ``cwd`` (default here), output to ``stdout`` /
-    ``stderr`` (default ``./.el/out/{tid}.out|err``), all paths made absolute."""
+def _load_callable(spec: str):
+    """The function ``--call`` names, ``module:function`` (``function`` may be dotted, e.g.
+    ``Class.method``), imported here with this directory on the path. It is pickled by
+    reference (module and name), so it must be importable where the task runs too: an
+    installed package, or a module on the cluster's ``PYTHONPATH``. Checked here: a function
+    that can't be pickled by reference (a lambda, a nested function) is refused."""
+    import importlib
+    import pickle
+
+    module_name, sep, attr = spec.partition(":")
+    if not sep or not module_name or not attr:
+        print(f"--call expects MODULE:FUNCTION, got {spec!r}", file=sys.stderr)
+        raise typer.Exit(2)
+    if os.getcwd() not in sys.path:
+        sys.path.insert(0, os.getcwd())
+    try:
+        fn = importlib.import_module(module_name)
+        for part in attr.split("."):
+            fn = getattr(fn, part)
+    except (ImportError, AttributeError, SyntaxError) as e:
+        print(f"--call {spec}: {e}", file=sys.stderr)
+        raise typer.Exit(2) from None
+    if not callable(fn):
+        print(f"--call {spec}: not callable", file=sys.stderr)
+        raise typer.Exit(2)
+    try:
+        pickle.dumps(fn)
+    except (pickle.PicklingError, AttributeError, TypeError) as e:
+        print(f"--call {spec}: can't be imported by name where it runs: {e}", file=sys.stderr)
+        raise typer.Exit(2) from None
+    return fn
+
+
+def _call_value(text: str):
+    """One --call argument: JSON if it parses (``3``, ``0.5``, ``[1, 2]``, ``"a"``), else
+    the text itself."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _call_arguments(words: List[str]) -> Tuple[tuple, dict]:
+    """``3 y=2 [1,2]`` -> ``((3, [1, 2]), {"y": 2})``: ``NAME=VALUE`` (NAME an identifier)
+    is a keyword argument, anything else positional."""
+    args, kwargs = [], {}
+    for w in words:
+        k, sep, v = w.partition("=")
+        if sep and k.isidentifier():
+            kwargs[k] = _call_value(v)
+        else:
+            args.append(_call_value(w))
+    return tuple(args), kwargs
+
+
+def _build_task(tid: str, fn, words: List[str], nnodes: int, ppn: int, ngpus: float,
+                env: dict, cwd: Optional[str], name: str, tag: Optional[str],
+                executor: Optional[str], stdout: Optional[str], stderr: Optional[str]):  # fmt: skip
+    """The Task: ``fn(*args, **kwargs)`` from ``words`` when ``fn`` is given (--call), else
+    the command ``words``. Runs in ``cwd`` (default here); a command's output goes to
+    ``stdout`` / ``stderr`` (default ``./.el/out/{tid}.out|err``); paths made absolute."""
     from ensemble_launcher.orchestrator.cluster_client import make_task
 
-    out_dir = os.path.abspath(os.path.join(_EL_DIR, "out"))
-    return make_task(
-        cmd[0],
-        args=tuple(cmd[1:]),  # kept as given: `run_cmd` splits only the first word
+    common = dict(
         nnodes=nnodes,
         ppn=ppn,
         ngpus_per_process=int(ngpus) if float(ngpus).is_integer() else ngpus,
         task_id=name,
         env=env,
         run_dir=os.path.abspath(cwd or os.getcwd()),
-        stdout_file=os.path.abspath(stdout) if stdout else os.path.join(out_dir, f"{tid}.out"),
-        stderr_file=os.path.abspath(stderr) if stderr else os.path.join(out_dir, f"{tid}.err"),
         tag=tag,
         executor_name=executor,
     )
+    if fn is not None:
+        args, kwargs = _call_arguments(words)
+        # by reference: the cluster imports it (`_load_callable`)
+        return make_task(fn, args=args, kwargs=kwargs, serialize_executable_by_value=False,
+                         **common)  # fmt: skip
+    out_dir = os.path.abspath(os.path.join(_EL_DIR, "out"))
+    return make_task(
+        words[0],
+        args=tuple(words[1:]),  # kept as given: `run_cmd` splits only the first word
+        stdout_file=os.path.abspath(stdout) if stdout else os.path.join(out_dir, f"{tid}.out"),
+        stderr_file=os.path.abspath(stderr) if stderr else os.path.join(out_dir, f"{tid}.err"),
+        **common,
+    )
 
 
-def _put_command(mb, cmd: List[str], nnodes: int, ppn: int, ngpus: float, env: List[str],
-                 cwd: Optional[str], name: Optional[str], tag: Optional[str],
-                 executor: Optional[str], after: List[str], stdout: Optional[str],
-                 stderr: Optional[str]) -> str:  # fmt: skip
-    """Build the command's Task, put it, return its id."""
+def _load_call_or_check_command(call: Optional[str], words: Optional[List[str]],
+                                stdout: Optional[str], stderr: Optional[str], usage: str):  # fmt: skip
+    """The --call function (None for a command); exits 2 on a missing command or on output
+    files given for a function (its result is its return value)."""
+    if call is None:
+        if not words:
+            print(f"No command given: {usage}", file=sys.stderr)
+            raise typer.Exit(2)
+        return None
+    if stdout or stderr:
+        print("--stdout / --stderr are for commands; a --call task returns its result",
+              file=sys.stderr)  # fmt: skip
+        raise typer.Exit(2)
+    return _load_callable(call)
+
+
+def _put_task(mb, call: Optional[str], words: List[str], nnodes: int, ppn: int,
+              ngpus: float, env: List[str], cwd: Optional[str], name: Optional[str],
+              tag: Optional[str], executor: Optional[str], after: List[str],
+              stdout: Optional[str], stderr: Optional[str]) -> str:  # fmt: skip
+    """Build the task (a command, or ``--call``'s function), put it, return its id."""
     from ensemble_launcher.ensemble.ensemble import encode_task
     from ensemble_launcher.mailbox import new_task_id
 
-    if not cmd:
-        print("No command given: el submit [options] -- CMD ARGS...", file=sys.stderr)
-        raise typer.Exit(2)
+    fn = _load_call_or_check_command(call, words, stdout, stderr,
+                                     "el submit [options] -- CMD ARGS...")  # fmt: skip
     tid = new_task_id()
-    task = _command_task(tid, cmd, nnodes, ppn, ngpus, _parse_env(env), cwd, name or tid, tag,
-                         executor, stdout, stderr)  # fmt: skip
+    task = _build_task(tid, fn, words or [], nnodes, ppn, ngpus, _parse_env(env), cwd,
+                       name or tid, tag, executor, stdout, stderr)  # fmt: skip
     try:
         (tid,) = mb.put([encode_task(task)], after=[after or []], ids=[tid])
     except KeyError as e:
@@ -359,9 +438,18 @@ def _put_command(mb, cmd: List[str], nnodes: int, ppn: int, ngpus: float, env: L
     return tid
 
 
+_CALL_OPT = typer.Option(
+    None, "--call",
+    help="Run a Python function instead of a command: MODULE:FUNCTION, importable here and "
+         "on the cluster; the words after -- are its arguments (NAME=VALUE: keyword; JSON "
+         "values)",
+)  # fmt: skip
+
+
 @el.command(context_settings={"allow_interspersed_args": False})
 def submit(
-    cmd: Optional[List[str]] = typer.Argument(None, help="The command (after --)"),
+    cmd: Optional[List[str]] = typer.Argument(None, help="The command, or --call's arguments"),
+    call: Optional[str] = _CALL_OPT,
     nnodes: int = typer.Option(1, help="Nodes"),
     ppn: int = typer.Option(1, help="Processes per node"),
     ngpus: float = typer.Option(0, help="GPUs per process"),
@@ -377,8 +465,8 @@ def submit(
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
-    """Put a command in the mailbox and print its id. The command runs without a shell
-    (use `bash -c '...'` for pipes and redirects)."""
+    """Put a command (or, with --call, a Python function call) in the mailbox and print its
+    id. A command runs without a shell (use `bash -c '...'` for pipes and redirects)."""
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         if file:
             from ensemble_launcher.ensemble import TaskFactory
@@ -390,8 +478,8 @@ def submit(
             for tid in mb.put([encode_task(t) for t in tasks]):
                 print(tid)
             return
-        print(_put_command(mb, cmd, nnodes, ppn, ngpus, env, cwd, name, tag, executor, after,
-                           stdout, stderr))  # fmt: skip
+        print(_put_task(mb, call, cmd, nnodes, ppn, ngpus, env, cwd, name, tag, executor,
+                        after, stdout, stderr))  # fmt: skip
 
 
 # Fields `expand_ensemble` / `TaskFactory` give a meaning; a --param can't use these names.
@@ -431,12 +519,13 @@ def _parse_params(params: List[str]) -> dict:
     return out
 
 
-def _batch_tasks(batch: str, cmd: List[str], params: dict, relation: str, nnodes: int,
+def _batch_tasks(batch: str, fn, cmd: List[str], params: dict, relation: str, nnodes: int,
                  ppn: int, ngpus: float, env: dict, cwd: Optional[str], name: Optional[str],
                  tag: Optional[str], executor: Optional[str], stdout: Optional[str],
                  stderr: Optional[str]) -> list:  # fmt: skip
     """One Task per row of the ensemble ``params`` x ``relation``: ``{name}`` / ``{index}``
-    filled in the command words, --cwd, --name, --stdout and --stderr."""
+    filled in the command words (or ``fn``'s argument words), --cwd, --name, --stdout and
+    --stderr."""
     from ensemble_launcher.ensemble.ensemble import expand_ensemble, fill_template
     from ensemble_launcher.mailbox import batch_task_ids
 
@@ -458,8 +547,8 @@ def _batch_tasks(batch: str, cmd: List[str], params: dict, relation: str, nnodes
         def fill(t, row=row):
             return fill_template(t, row, opts) if t else t
 
-        tasks.append(_command_task(
-            tid, [fill(w) for w in cmd], nnodes, ppn, ngpus, env, fill(cwd),
+        tasks.append(_build_task(
+            tid, fn, [fill(w) for w in cmd], nnodes, ppn, ngpus, env, fill(cwd),
             fill(name) if name else f"{batch[:20]}-{row['index']}", tag, executor,
             fill(stdout), fill(stderr),
         ))  # fmt: skip
@@ -468,7 +557,10 @@ def _batch_tasks(batch: str, cmd: List[str], params: dict, relation: str, nnodes
 
 @el.command("submit-batch", context_settings={"allow_interspersed_args": False})
 def submit_batch(
-    cmd: Optional[List[str]] = typer.Argument(None, help="The command template (after --)"),
+    cmd: Optional[List[str]] = typer.Argument(
+        None, help="The command template, or --call's argument templates"
+    ),
+    call: Optional[str] = _CALL_OPT,
     param: List[str] = typer.Option(
         [], "--param", "-p", help="NAME=V1,V2,... or NAME=linspace(a,b,n); repeatable"
     ),  # fmt: skip
@@ -497,7 +589,8 @@ def submit_batch(
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
-    """Put an ensemble of commands in the mailbox as one batch and print the batch id.
+    """Put an ensemble of commands (or of --call function calls) in the mailbox as one batch
+    and print the batch id.
 
     Each --param gives a list of values; `{NAME}` (and `{index}`) in the command words,
     --cwd, --name, --stdout and --stderr is replaced per task. --relation many-to-many makes
@@ -508,8 +601,8 @@ def submit_batch(
 
     batch = new_task_id()
     if file:
-        if cmd or param:
-            print("-f FILE can't be combined with a command or --param", file=sys.stderr)
+        if cmd or param or call:
+            print("-f FILE can't be combined with a command, --call or --param", file=sys.stderr)
             raise typer.Exit(2)
         from ensemble_launcher.ensemble import TaskFactory
 
@@ -525,13 +618,13 @@ def submit_batch(
             t.stdout_file = t.stdout_file or os.path.join(out_dir, f"{tid}.out")
             t.stderr_file = t.stderr_file or os.path.join(out_dir, f"{tid}.err")
     else:
-        if not cmd:
-            print("No command given: el submit-batch [options] -- CMD ARGS...", file=sys.stderr)
-            raise typer.Exit(2)
+        fn = _load_call_or_check_command(call, cmd, stdout, stderr,
+                                         "el submit-batch [options] -- CMD ARGS...")  # fmt: skip
+        cmd = cmd or []
         if relation not in ("many-to-many", "one-to-one"):
             print(f"--relation: many-to-many or one-to-one, not {relation!r}", file=sys.stderr)
             raise typer.Exit(2)
-        tasks = _batch_tasks(batch, cmd, _parse_params(param), relation, nnodes, ppn, ngpus,
+        tasks = _batch_tasks(batch, fn, cmd, _parse_params(param), relation, nnodes, ppn, ngpus,
                              _parse_env(env), cwd, name, tag, executor, stdout, stderr)  # fmt: skip
     if not tasks:
         print("The batch has no tasks", file=sys.stderr)
@@ -569,7 +662,8 @@ def _output_files(rec):
 
 @el.command(context_settings={"allow_interspersed_args": False})
 def run(
-    cmd: Optional[List[str]] = typer.Argument(None, help="The command (after --)"),
+    cmd: Optional[List[str]] = typer.Argument(None, help="The command, or --call's arguments"),
+    call: Optional[str] = _CALL_OPT,
     nnodes: int = typer.Option(1, help="Nodes"),
     ppn: int = typer.Option(1, help="Processes per node"),
     ngpus: float = typer.Option(0, help="GPUs per process"),
@@ -585,11 +679,12 @@ def run(
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
-    """Put a command in the mailbox, wait for it, and print its output. Exit code: 0 done,
-    1 failed / lost / cancelled, 124 timed out. Ctrl-C stops waiting; the task keeps going."""
+    """Put a command (or a --call function call) in the mailbox, wait for it, and print its
+    output (a function: its return value). Exit code: 0 done, 1 failed / lost / cancelled,
+    124 timed out. Ctrl-C stops waiting; the task keeps going."""
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
-        tid = _put_command(mb, cmd, nnodes, ppn, ngpus, env, cwd, name, tag, executor, after,
-                           stdout, stderr)  # fmt: skip
+        tid = _put_task(mb, call, cmd, nnodes, ppn, ngpus, env, cwd, name, tag, executor,
+                        after, stdout, stderr)  # fmt: skip
         try:
             (rec,) = mb.wait([tid], timeout=timeout)
         except KeyboardInterrupt:
@@ -599,9 +694,12 @@ def run(
             print(f"{tid}: still {rec.state.value if rec else 'unknown'} after {timeout}s",
                   file=sys.stderr)  # fmt: skip
             raise typer.Exit(124)
-        out, err, _ = _output_files(rec)
-        _print_file(out, sys.stdout)
-        _print_file(err, sys.stderr)
+        out, err, is_cmd = _output_files(rec)
+        if is_cmd:
+            _print_file(out, sys.stdout)
+            _print_file(err, sys.stderr)
+        elif rec.state.value == "done":
+            print(repr(rec.to_result().data))
         if rec.state.value != "done":
             res = rec.to_result()
             print(f"{tid}: {rec.state.value}: {res.exception if res else ''}", file=sys.stderr)

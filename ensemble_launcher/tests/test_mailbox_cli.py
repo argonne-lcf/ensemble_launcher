@@ -173,6 +173,43 @@ def test_submit_batch_from_file(served, tmp_path):
     assert r.exit_code == 0 and len(r.stdout.split()) == 4
 
 
+def test_call_function(served):
+    """--call runs an importable function (here from the stdlib, which the worker can
+    import), with JSON arguments and keywords; `run` prints its return value."""
+    r = _el("run", "--call", "math:pow", "--", "2", "10")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == "1024.0"
+
+    r = _el("run", "--call", "json:dumps", "--", "[1, 2]", "indent=null")
+    assert r.exit_code == 0 and r.stdout.strip() == "'[1, 2]'"
+
+    r = _el("run", "--call", "os.path:join", "--", "a", "b")
+    assert r.exit_code == 0 and r.stdout.strip() == "'a/b'"
+
+    r = _el("run", "--call", "math:sqrt", "--", "-1")
+    assert r.exit_code == 1 and "math domain error" in r.stderr
+
+    tid = _el("submit", "--call", "math:floor", "--", "2.7").stdout.strip()
+    assert _el("wait", tid, "--timeout", "60").exit_code == 0
+    assert _el("result", tid).stdout.strip() == "2"
+
+
+def test_call_batch(served):
+    batch, *ids = _batch("--ids", "--call", "math:pow", "-p", "x=1,2,3", "--", "{x}", "2")
+    assert _el("wait", "--batch", batch, "--timeout", "60").exit_code == 0
+    assert [_el("result", i).stdout.strip() for i in ids] == ["1.0", "4.0", "9.0"]
+
+
+def test_call_bad_input(served, tmp_path):
+    (tmp_path / "el_call_mod_c.py").write_text("x = 1\nf = lambda: 1\n")
+    assert _el("submit", "--call", "no_such_module_zz:f").exit_code == 2
+    assert _el("submit", "--call", "el_call_mod_c:missing").exit_code == 2
+    assert _el("submit", "--call", "el_call_mod_c:x").exit_code == 2  # not callable
+    assert _el("submit", "--call", "el_call_mod_c:f").exit_code == 2  # a lambda: no name
+    assert _el("submit", "--call", "nocolon").exit_code == 2
+    assert _el("submit", "--call", "math:pow", "--stdout", "o.txt").exit_code == 2
+
+
 def test_no_mailbox_configured(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("EL_MAILBOX", raising=False)
