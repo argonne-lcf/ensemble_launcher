@@ -105,6 +105,74 @@ def test_submit_rejects_unknown_dependency_and_bad_env(served):
     assert _el("submit").exit_code == 2  # no command
 
 
+def _batch(*args):
+    r = _el("submit-batch", *args)
+    assert r.exit_code == 0, r.output
+    return r.stdout.split()
+
+
+def test_submit_batch_wait_status_ls(served):
+    batch, *ids = _batch("--ids", "--param", "x=1,2,3", "--name", "echo-{x}", "--", "echo", "{x}")
+    assert ids == [f"{batch}-{i}" for i in range(3)]
+
+    r = _el("wait", "--batch", batch, "--timeout", "60")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == "3 tasks: 3 done"
+    assert [_el("result", i).stdout for i in ids] == ["1\n", "2\n", "3\n"]
+
+    r = _el("status", "--batch", batch, "--json", "--tasks")
+    out = json.loads(r.stdout)
+    assert out["n"] == 3 and out["finished"] and out["counts"] == {"done": 3}
+    assert [t["name"] for t in out["tasks"]] == ["echo-1", "echo-2", "echo-3"]
+
+    r = _el("ls", "--batch", batch, "--limit", "2", "--offset", "1")
+    assert [line.split()[0] for line in r.stdout.splitlines()[1:]] == ids[1:]
+
+
+def test_submit_batch_relations(served):
+    _, *ids = _batch("--ids", "--relation", "one-to-one", "-p", "a=1,2", "-p", "b=x,y", "--",
+                     "echo", "{a}{b}")  # fmt: skip
+    assert len(ids) == 2
+    _, *ids = _batch("--ids", "-p", "a=1,2", "-p", "b=x,y", "--", "echo", "{a}{b}")
+    assert len(ids) == 4
+    assert _el("wait", *ids, "--timeout", "60").exit_code == 0
+    assert [_el("result", i).stdout for i in ids] == ["1x\n", "1y\n", "2x\n", "2y\n"]
+
+
+def test_submit_batch_bad_input(served):
+    assert _el("submit-batch", "-p", "a", "--", "echo").exit_code == 2  # no =
+    assert _el("submit-batch", "-p", "nnodes=1,2", "--", "echo").exit_code == 2  # reserved
+    assert _el("submit-batch", "--relation", "one-to-one", "-p", "a=1,2", "-p", "b=1",
+               "--", "echo", "{a}{b}").exit_code == 2  # lengths differ  # fmt: skip
+    assert _el("submit-batch", "-p", "a=linspace(1,2)", "--", "echo", "{a}").exit_code == 2
+    assert _el("submit-batch", "-p", "a=1").exit_code == 2  # no command
+    assert _el("status", "--batch", "nope").exit_code == 1
+    assert _el("status").exit_code == 2  # neither ids nor --batch
+
+
+def test_cancel_batch(served):
+    s = _el("submit", "--", "sleep", "30").stdout.strip()
+    batch = _batch("--after", s, "-p", "x=1,2,3", "--", "echo", "{x}")[0]
+    r = _el("cancel", "--batch", batch)
+    assert r.exit_code == 0 and r.stdout.strip() == "cancelled 3 of 3"
+    r = _el("wait", "--batch", batch, "--timeout", "5")
+    assert r.exit_code == 1 and r.stdout.strip() == "3 tasks: 3 cancelled"
+    _el("cancel", s)
+
+
+def test_submit_batch_from_file(served, tmp_path):
+    (tmp_path / "ens.json").write_text(json.dumps({"ensembles": {"sweep": {
+        "nnodes": 1, "relation": "many-to-many", "cmd_template": "echo {a} {b}",
+        "a": [1, 2], "b": ["x", "y"]}}}))  # fmt: skip
+    batch = _batch("-f", "ens.json")[0]
+    r = _el("wait", "--batch", batch, "--timeout", "60")
+    assert r.exit_code == 0 and r.stdout.strip() == "4 tasks: 4 done"
+    assert _el("result", f"{batch}-3").stdout == "2 y\n"
+    # el submit -f is unchanged: one id per line
+    r = _el("submit", "-f", "ens.json")
+    assert r.exit_code == 0 and len(r.stdout.split()) == 4
+
+
 def test_no_mailbox_configured(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("EL_MAILBOX", raising=False)

@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from typing import List, Optional, Sequence, Tuple
 
 from ensemble_launcher.mailbox.schema import (
+    BatchInfo,
     Claim,
     MailboxRecord,
     Outcome,
@@ -30,14 +31,20 @@ class MailboxClient(ABC):
         tasks: Sequence[Tuple[bytes, bytes]],
         after: Optional[Sequence[Sequence[str]]] = None,
         ids: Optional[Sequence[str]] = None,
+        batch: Optional[str] = None,
     ) -> List[str]:
         """Store ``(meta, deep)`` per task as ``queued`` (``held`` while any of its ``after``
-        ids is unfinished; ``failed`` if one failed). Returns the ids once durable. ``ids``:
-        ids made beforehand with `new_task_id` (e.g. to name output files), else new ones."""
+        ids is unfinished; ``failed`` if one failed). ``after`` names tasks already in the
+        mailbox, never tasks of this put (an unknown one: `KeyError`, nothing written).
+        Returns the ids once durable. ``ids``:
+        ids made beforehand with `new_task_id` (e.g. to name output files), else new ones.
+        ``batch``: put the tasks as one batch with that id (`new_task_id`); their ids are then
+        `batch_task_ids(batch, n)` (so not with ``ids``)."""
 
     @abstractmethod
     def cancel(self, ids: Sequence[str]) -> List[bool]:
-        """Cancel tasks still ``queued`` / ``held``; False for any already taken or done."""
+        """Cancel tasks not sent to the cluster yet (``queued`` / ``held`` / ``claimed``);
+        False for any already submitted or finished."""
 
     # readers
     @abstractmethod
@@ -56,15 +63,32 @@ class MailboxClient(ABC):
     def list(self, state: Optional[TaskState] = None, limit: int = 100) -> List[MailboxRecord]:
         """The newest ``limit`` records, optionally only in ``state``."""
 
+    # batches
+    @abstractmethod
+    def batch_status(self, batch: str) -> Optional[BatchInfo]:
+        """The batch's size and per-state counts (None: unknown or expired). Never blocks."""
+
+    @abstractmethod
+    def wait_batch(self, batch: str, timeout: Optional[float] = None) -> Optional[BatchInfo]:
+        """Block until every task of the batch is terminal or ``timeout`` passes; its
+        status (check ``.finished`` for a timeout)."""
+
+    @abstractmethod
+    def cancel_batch(self, batch: str) -> Optional[Tuple[int, int]]:
+        """Cancel the batch's tasks still ``queued`` / ``held``: ``(cancelled, n)``, or None
+        if the batch is unknown."""
+
     # the bridge
     @abstractmethod
     def take(self, consumer: str, n: int, block_s: float) -> List[Claim]:
-        """Claim up to ``n`` queued tasks, waiting up to ``block_s`` when there are none."""
+        """Claim up to ``n`` queued tasks (``queued`` -> ``claimed``), waiting up to
+        ``block_s`` when there are none."""
 
     @abstractmethod
-    def mark_submitted(self, claims: Sequence[Claim]) -> None:
-        """The claimed tasks were sent to the cluster: one more attempt. (`take` already
-        made them ``submitted``, so a cancel can't slip in between.)"""
+    def mark_submitted(self, claims: Sequence[Claim]) -> List[bool]:
+        """The claimed tasks are about to be sent to the cluster: ``claimed`` ->
+        ``submitted``, one more attempt. Per claim, whether it may be sent: False for a task
+        cancelled since it was taken (the claim is dropped; don't send it)."""
 
     @abstractmethod
     def complete(self, outcomes: Sequence[Outcome]) -> None:

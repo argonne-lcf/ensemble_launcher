@@ -313,6 +313,30 @@ def _parse_env(env: List[str]) -> dict:
     return out
 
 
+def _command_task(tid: str, cmd: List[str], nnodes: int, ppn: int, ngpus: float, env: dict,
+                  cwd: Optional[str], name: str, tag: Optional[str], executor: Optional[str],
+                  stdout: Optional[str], stderr: Optional[str]):  # fmt: skip
+    """The Task for a command: run in ``cwd`` (default here), output to ``stdout`` /
+    ``stderr`` (default ``./.el/out/{tid}.out|err``), all paths made absolute."""
+    from ensemble_launcher.orchestrator.cluster_client import make_task
+
+    out_dir = os.path.abspath(os.path.join(_EL_DIR, "out"))
+    return make_task(
+        cmd[0],
+        args=tuple(cmd[1:]),  # kept as given: `run_cmd` splits only the first word
+        nnodes=nnodes,
+        ppn=ppn,
+        ngpus_per_process=int(ngpus) if float(ngpus).is_integer() else ngpus,
+        task_id=name,
+        env=env,
+        run_dir=os.path.abspath(cwd or os.getcwd()),
+        stdout_file=os.path.abspath(stdout) if stdout else os.path.join(out_dir, f"{tid}.out"),
+        stderr_file=os.path.abspath(stderr) if stderr else os.path.join(out_dir, f"{tid}.err"),
+        tag=tag,
+        executor_name=executor,
+    )
+
+
 def _put_command(mb, cmd: List[str], nnodes: int, ppn: int, ngpus: float, env: List[str],
                  cwd: Optional[str], name: Optional[str], tag: Optional[str],
                  executor: Optional[str], after: List[str], stdout: Optional[str],
@@ -320,27 +344,13 @@ def _put_command(mb, cmd: List[str], nnodes: int, ppn: int, ngpus: float, env: L
     """Build the command's Task, put it, return its id."""
     from ensemble_launcher.ensemble.ensemble import encode_task
     from ensemble_launcher.mailbox import new_task_id
-    from ensemble_launcher.orchestrator.cluster_client import make_task
 
     if not cmd:
         print("No command given: el submit [options] -- CMD ARGS...", file=sys.stderr)
         raise typer.Exit(2)
     tid = new_task_id()
-    out_dir = os.path.abspath(os.path.join(_EL_DIR, "out"))
-    task = make_task(
-        cmd[0],
-        args=tuple(cmd[1:]),  # kept as given: `run_cmd` splits only the first word
-        nnodes=nnodes,
-        ppn=ppn,
-        ngpus_per_process=int(ngpus) if float(ngpus).is_integer() else ngpus,
-        task_id=name or tid,
-        env=_parse_env(env),
-        run_dir=os.path.abspath(cwd or os.getcwd()),
-        stdout_file=os.path.abspath(stdout) if stdout else os.path.join(out_dir, f"{tid}.out"),
-        stderr_file=os.path.abspath(stderr) if stderr else os.path.join(out_dir, f"{tid}.err"),
-        tag=tag,
-        executor_name=executor,
-    )
+    task = _command_task(tid, cmd, nnodes, ppn, ngpus, _parse_env(env), cwd, name or tid, tag,
+                         executor, stdout, stderr)  # fmt: skip
     try:
         (tid,) = mb.put([encode_task(task)], after=[after or []], ids=[tid])
     except KeyError as e:
@@ -382,6 +392,162 @@ def submit(
             return
         print(_put_command(mb, cmd, nnodes, ppn, ngpus, env, cwd, name, tag, executor, after,
                            stdout, stderr))  # fmt: skip
+
+
+# Fields `expand_ensemble` / `TaskFactory` give a meaning; a --param can't use these names.
+_RESERVED_PARAMS = {"nnodes", "ppn", "relation", "cmd_template", "run_dir", "env", "id", "index",
+                    "ensemble_name", "ngpus_per_process", "stdout_file", "stderr_file",
+                    "cpu_affinity", "gpu_affinity"}  # fmt: skip
+
+
+def _param_value(text: str):
+    """One --param item: a JSON number / bool / string if it parses as one, else the text."""
+    try:
+        v = json.loads(text)
+    except ValueError:
+        return text
+    return v if isinstance(v, (int, float, str, bool)) else text
+
+
+def _parse_params(params: List[str]) -> dict:
+    """``--param seed=1,2,3`` -> ``{"seed": [1, 2, 3]}``; ``--param lr=linspace(0,1,5)`` is
+    kept as text for `expand_ensemble`."""
+    out = {}
+    for item in params:
+        k, sep, v = item.partition("=")
+        k = k.strip()
+        if not sep or not k or "{" in k or "}" in k:
+            print(f"--param expects NAME=V1,V2,... or NAME=linspace(a,b,n), got {item!r}",
+                  file=sys.stderr)  # fmt: skip
+            raise typer.Exit(2)
+        if k in _RESERVED_PARAMS:
+            print(f"--param {k}: reserved name, pick another", file=sys.stderr)
+            raise typer.Exit(2)
+        if k in out:
+            print(f"--param {k} given twice", file=sys.stderr)
+            raise typer.Exit(2)
+        v = v.strip()
+        out[k] = v if v.startswith("linspace") else [_param_value(x.strip()) for x in v.split(",")]
+    return out
+
+
+def _batch_tasks(batch: str, cmd: List[str], params: dict, relation: str, nnodes: int,
+                 ppn: int, ngpus: float, env: dict, cwd: Optional[str], name: Optional[str],
+                 tag: Optional[str], executor: Optional[str], stdout: Optional[str],
+                 stderr: Optional[str]) -> list:  # fmt: skip
+    """One Task per row of the ensemble ``params`` x ``relation``: ``{name}`` / ``{index}``
+    filled in the command words, --cwd, --name, --stdout and --stderr."""
+    from ensemble_launcher.ensemble.ensemble import expand_ensemble, fill_template
+    from ensemble_launcher.mailbox import batch_task_ids
+
+    info = {"cmd_template": " ".join(cmd), "relation": relation, "nnodes": nnodes, **params}
+    try:
+        rows, _ = expand_ensemble("batch", info)
+    except ValueError as e:
+        print(f"Cannot expand the batch: {e}", file=sys.stderr)
+        raise typer.Exit(2) from None
+    opts = list(params) + ["index"]
+    templated = cmd + [t for t in (cwd, name, stdout, stderr) if t]
+    for k in params:
+        if not any(f"{{{k}}}" in t for t in templated):
+            print(f"warning: --param {k} is not used ({{{k}}} appears nowhere)", file=sys.stderr)
+    ids = batch_task_ids(batch, len(rows))
+    tasks = []
+    for tid, row in zip(ids, rows):
+
+        def fill(t, row=row):
+            return fill_template(t, row, opts) if t else t
+
+        tasks.append(_command_task(
+            tid, [fill(w) for w in cmd], nnodes, ppn, ngpus, env, fill(cwd),
+            fill(name) if name else f"{batch[:20]}-{row['index']}", tag, executor,
+            fill(stdout), fill(stderr),
+        ))  # fmt: skip
+    return tasks
+
+
+@el.command("submit-batch", context_settings={"allow_interspersed_args": False})
+def submit_batch(
+    cmd: Optional[List[str]] = typer.Argument(None, help="The command template (after --)"),
+    param: List[str] = typer.Option(
+        [], "--param", "-p", help="NAME=V1,V2,... or NAME=linspace(a,b,n); repeatable"
+    ),  # fmt: skip
+    relation: str = typer.Option(
+        "many-to-many", help="many-to-many: every combination; one-to-one: zipped"
+    ),  # fmt: skip
+    file: Optional[str] = typer.Option(None, "--file", "-f", help="An ensemble JSON file"),
+    nnodes: int = typer.Option(1, help="Nodes per task"),
+    ppn: int = typer.Option(1, help="Processes per node"),
+    ngpus: float = typer.Option(0, help="GPUs per process"),
+    env: List[str] = typer.Option([], "--env", help="KEY=VALUE, repeatable"),
+    cwd: Optional[str] = typer.Option(None, help="Run directory, may use {NAME} (default: here)"),
+    name: Optional[str] = typer.Option(None, help="Task name template, e.g. 'sim-{seed}'"),
+    tag: Optional[str] = typer.Option(None, help="Task tag"),
+    executor: Optional[str] = typer.Option(None, help="Executor name"),
+    after: List[str] = typer.Option(
+        [], "--after", help="Every task runs after this id; repeatable"
+    ),
+    stdout: Optional[str] = typer.Option(
+        None, help="stdout file template (default ./.el/out/ID.out)"
+    ),
+    stderr: Optional[str] = typer.Option(
+        None, help="stderr file template (default ./.el/out/ID.err)"
+    ),
+    show_ids: bool = typer.Option(False, "--ids", help="Also print each task id"),
+    mailbox: Optional[str] = _MAILBOX_OPT,
+    checkpoint_dir: Optional[str] = _CKPT_OPT,
+):
+    """Put an ensemble of commands in the mailbox as one batch and print the batch id.
+
+    Each --param gives a list of values; `{NAME}` (and `{index}`) in the command words,
+    --cwd, --name, --stdout and --stderr is replaced per task. --relation many-to-many makes
+    one task per combination, one-to-one zips the lists. Or -f FILE: the ensemble JSON file
+    format of `el start`. Then: el status / wait / ls / cancel --batch ID."""
+    from ensemble_launcher.ensemble.ensemble import encode_task
+    from ensemble_launcher.mailbox import batch_task_ids, new_task_id
+
+    batch = new_task_id()
+    if file:
+        if cmd or param:
+            print("-f FILE can't be combined with a command or --param", file=sys.stderr)
+            raise typer.Exit(2)
+        from ensemble_launcher.ensemble import TaskFactory
+
+        try:
+            with open(file) as f:
+                infos = json.load(f)["ensembles"]
+            tasks = [t for n, i in infos.items() for t in TaskFactory.get_tasks(n, i).values()]
+        except (OSError, KeyError, ValueError) as e:
+            print(f"Cannot read {file}: {e!r}", file=sys.stderr)
+            raise typer.Exit(2) from None
+        out_dir = os.path.abspath(os.path.join(_EL_DIR, "out"))
+        for tid, t in zip(batch_task_ids(batch, len(tasks)), tasks):
+            t.stdout_file = t.stdout_file or os.path.join(out_dir, f"{tid}.out")
+            t.stderr_file = t.stderr_file or os.path.join(out_dir, f"{tid}.err")
+    else:
+        if not cmd:
+            print("No command given: el submit-batch [options] -- CMD ARGS...", file=sys.stderr)
+            raise typer.Exit(2)
+        if relation not in ("many-to-many", "one-to-one"):
+            print(f"--relation: many-to-many or one-to-one, not {relation!r}", file=sys.stderr)
+            raise typer.Exit(2)
+        tasks = _batch_tasks(batch, cmd, _parse_params(param), relation, nnodes, ppn, ngpus,
+                             _parse_env(env), cwd, name, tag, executor, stdout, stderr)  # fmt: skip
+    if not tasks:
+        print("The batch has no tasks", file=sys.stderr)
+        raise typer.Exit(2)
+    with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
+        try:
+            ids = mb.put([encode_task(t) for t in tasks],
+                         after=[after] * len(tasks) if after else None, batch=batch)  # fmt: skip
+        except KeyError as e:
+            print(f"Cannot submit: {e.args[0]}", file=sys.stderr)
+            raise typer.Exit(2) from None
+    print(batch)
+    if show_ids:
+        for tid in ids:
+            print(tid)
+    print(f"{len(ids)} tasks", file=sys.stderr)
 
 
 def _print_file(path: Optional[str], stream) -> None:
@@ -466,14 +632,56 @@ def _print_table(recs) -> None:
               f"{shape:>8} {r['age_s']:>7}s")  # fmt: skip
 
 
+_BATCH_OPT = typer.Option(None, "--batch", help="A batch id (from el submit-batch)")
+
+
+def _ids_or_batch(ids: Optional[List[str]], batch: Optional[str]) -> None:
+    if bool(ids) == (batch is not None):
+        print("Give task ids or --batch ID (one of them)", file=sys.stderr)
+        raise typer.Exit(2)
+
+
+def _batch_info(mb, batch: str):
+    info = mb.batch_status(batch)
+    if info is None:
+        print(f"{batch}: unknown batch", file=sys.stderr)
+        raise typer.Exit(1)
+    return info
+
+
+def _batch_json(info) -> dict:
+    return {"batch": info.id, "n": info.n, "finished": info.finished,
+            "counts": {s.value: c for s, c in info.counts.items() if c}}  # fmt: skip
+
+
 @el.command()
 def status(
-    ids: List[str] = typer.Argument(..., help="Task ids"),
+    ids: Optional[List[str]] = typer.Argument(None, help="Task ids"),
+    batch: Optional[str] = _BATCH_OPT,
+    tasks: bool = typer.Option(False, "--tasks", help="With --batch: one row per task too"),
     as_json: bool = typer.Option(False, "--json", help="JSON output"),
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
-    """Show tasks' states. Exit code 1 if an id is unknown."""
+    """Show tasks' states, or a batch's counts per state. Exit code 1 if an id or the batch
+    is unknown."""
+    _ids_or_batch(ids, batch)
+    if batch is not None:
+        from ensemble_launcher.mailbox import batch_task_ids
+
+        with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
+            info = _batch_info(mb, batch)
+            recs = [r for r in mb.status(batch_task_ids(batch, info.n)) if r] if tasks else []
+        if as_json:
+            out = _batch_json(info)
+            if tasks:
+                out["tasks"] = [_row(r) for r in recs]
+            print(json.dumps(out, indent=2))
+            return
+        print(info.summary())
+        if tasks:
+            _print_table(recs)
+        return
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         recs = mb.status(ids)
     known = [r for r in recs if r is not None]
@@ -490,12 +698,34 @@ def status(
 
 @el.command()
 def wait(
-    ids: List[str] = typer.Argument(..., help="Task ids"),
+    ids: Optional[List[str]] = typer.Argument(None, help="Task ids"),
+    batch: Optional[str] = _BATCH_OPT,
     timeout: Optional[float] = typer.Option(None, help="Seconds to wait (default: forever)"),
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
-    """Wait for tasks to finish. Exit code: 0 all done, 1 any not done, 124 timed out."""
+    """Wait for tasks (or a batch) to finish. Exit code: 0 all done, 1 any not done (or the
+    batch is unknown), 124 timed out."""
+    _ids_or_batch(ids, batch)
+    if batch is not None:
+        from ensemble_launcher.mailbox import TaskState
+
+        with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
+            _batch_info(mb, batch)
+            try:
+                info = mb.wait_batch(batch, timeout=timeout)
+            except KeyboardInterrupt:
+                print("\nStopped waiting; the batch keeps running.", file=sys.stderr)
+                raise typer.Exit(130) from None
+        if info is None:  # expired while we waited
+            print(f"{batch}: unknown batch", file=sys.stderr)
+            raise typer.Exit(1)
+        print(info.summary())
+        if not info.finished:
+            raise typer.Exit(124)
+        if info.counts.get(TaskState.DONE, 0) != info.n:
+            raise typer.Exit(1)
+        return
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         recs = mb.wait(ids, timeout=timeout)
     for i, r in zip(ids, recs):
@@ -537,13 +767,27 @@ def result(
 @el.command(name="ls")
 def ls(
     state: Optional[str] = typer.Option(None, help="Only tasks in this state"),
-    limit: int = typer.Option(50, help="Most tasks to show (newest first)"),
+    limit: int = typer.Option(50, help="Most tasks to show"),
+    batch: Optional[str] = _BATCH_OPT,
+    offset: int = typer.Option(0, help="With --batch: skip this many tasks first"),
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
-    """List recent tasks, newest first."""
-    from ensemble_launcher.mailbox import TaskState
+    """List recent tasks, newest first; with --batch, the batch's tasks in submit order."""
+    from ensemble_launcher.mailbox import TaskState, batch_task_ids
 
+    want = TaskState(state) if state else None
+    if batch is not None:
+        recs = []
+        with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
+            ids = batch_task_ids(batch, _batch_info(mb, batch).n)[offset:]
+            for i in range(0, len(ids), 1000):  # page until `limit` match
+                recs += [r for r in mb.status(ids[i : i + 1000])
+                         if r is not None and (want is None or r.state == want)]  # fmt: skip
+                if len(recs) >= limit:
+                    break
+        _print_table(recs[:limit])
+        return
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         recs = mb.list(state=TaskState(state) if state else None, limit=limit)
     _print_table(recs)
@@ -551,11 +795,23 @@ def ls(
 
 @el.command()
 def cancel(
-    ids: List[str] = typer.Argument(..., help="Task ids"),
+    ids: Optional[List[str]] = typer.Argument(None, help="Task ids"),
+    batch: Optional[str] = _BATCH_OPT,
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
-    """Cancel tasks that have not started. Exit code 1 if any had."""
+    """Cancel tasks that have not started. Exit code 1 if any had. With --batch: cancel the
+    batch's tasks that have not started (exit 0; the rest keep going)."""
+    _ids_or_batch(ids, batch)
+    if batch is not None:
+        with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
+            _batch_info(mb, batch)
+            res = mb.cancel_batch(batch)
+        if res is None:
+            print(f"{batch}: unknown batch", file=sys.stderr)
+            raise typer.Exit(1)
+        print(f"cancelled {res[0]} of {res[1]}")
+        return
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         done = mb.cancel(ids)
     for i, ok in zip(ids, done):

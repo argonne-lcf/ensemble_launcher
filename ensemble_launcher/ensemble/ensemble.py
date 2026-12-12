@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import enum
 import hashlib
 import os
@@ -385,6 +386,83 @@ class AsyncTask(Task):
         object.__setattr__(self, "executable", _AsyncWrapper(self.executable, self.loop))
 
 
+def _parse_linspace(value: str) -> list:
+    """``linspace(start, stop, num)`` -> its values, as ``np.linspace`` gives them. The text
+    comes from ensemble files and the command line, so it is parsed (numbers only), never
+    evaluated."""
+    text = value[len("linspace") :].strip()
+    try:
+        args = ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        raise ValueError(f"bad linspace {value!r}: expected linspace(start, stop, num)") from None
+    if (
+        not isinstance(args, tuple)
+        or len(args) != 3
+        or not all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in args)
+        or not float(args[2]).is_integer()
+    ):
+        raise ValueError(f"bad linspace {value!r}: expected linspace(start, stop, num)")
+    return np.linspace(args[0], args[1], int(args[2])).tolist()
+
+
+def fill_template(text: str, row: dict, options: Sequence[str]) -> str:
+    """Replace ``{opt}`` in ``text`` by ``row[opt]`` for each option; other braces are left
+    alone (plain replacement, not ``str.format``)."""
+    for opt in options:
+        text = text.replace(f"{{{opt}}}", str(row[opt]))
+    return text
+
+
+def check_ensemble_info(ensemble_info: dict) -> None:
+    for key in ("nnodes", "relation", "cmd_template"):
+        if key not in ensemble_info:
+            raise ValueError(f"ensemble needs {key!r}")
+
+
+def expand_ensemble(ensemble_name: str, ensemble_info: dict) -> Tuple[List[dict], List[str]]:
+    """Expand one ensemble into one dict per task: list-valued fields are combined by
+    ``relation`` (``one-to-one``: zipped, all lists the same length; ``many-to-many``: every
+    combination, the first list varying slowest), ``"linspace(a, b, n)"`` strings become
+    lists, and scalar fields are copied into every row. Each row also gets ``ensemble_name``,
+    ``index`` and the defaults of `TaskFactory._set_defaults` (``id``, ``run_dir``, ``ppn``,
+    ``env``). Returns the rows and the names of the list-valued fields."""
+    check_ensemble_info(ensemble_info)
+    ensemble = dict(ensemble_info)
+    relation = ensemble["relation"]
+    for key, value in ensemble.items():
+        if isinstance(value, str) and value.startswith("linspace"):
+            ensemble[key] = _parse_linspace(value)
+
+    list_options = [k for k, v in ensemble.items() if isinstance(v, list)]
+    scalars = [k for k in ensemble if k not in list_options]
+
+    if relation == "one-to-one":
+        lengths = {len(ensemble[k]) for k in list_options}
+        if len(lengths) > 1:
+            raise ValueError(
+                "one-to-one needs lists of one length; got "
+                + ", ".join(f"{k}: {len(ensemble[k])}" for k in list_options)
+            )
+        ntasks = lengths.pop() if lengths else 1
+        picks = [[i] * len(list_options) for i in range(ntasks)]
+    elif relation == "many-to-many":
+        dims = [len(ensemble[k]) for k in list_options]
+        ntasks = int(np.prod(dims)) if dims else 1
+        picks = [list(np.unravel_index(i, dims)) for i in range(ntasks)] if dims else [[]]
+    else:
+        raise ValueError(f"unknown relation {relation!r} (one-to-one or many-to-many)")
+
+    rows = []
+    for i, pick in enumerate(picks):
+        row = {"ensemble_name": ensemble_name, "index": i}
+        for k in scalars:
+            row[k] = ensemble[k]
+        for k, j in zip(list_options, pick):
+            row[k] = ensemble[k][int(j)]
+        rows.append(TaskFactory._set_defaults(row, tuple(list_options)))
+    return rows, list_options
+
+
 class TaskFactory:
     """A stateless generator of tasks from the ensemble json file"""
 
@@ -395,9 +473,7 @@ class TaskFactory:
         task_objects = {}
         for task_id, task_dict in tasks.items():
             # Replace placeholders in cmd_template with actual task values
-            cmd = task_dict["cmd_template"]
-            for option in list_options:
-                cmd = cmd.replace(f"{{{option}}}", str(task_dict[option]))
+            cmd = fill_template(task_dict["cmd_template"], task_dict, list_options)
 
             task_objects[task_id] = Task(
                 task_id=task_dict["id"],
@@ -420,75 +496,12 @@ class TaskFactory:
 
     @staticmethod
     def check_ensemble_info(ensemble_info: dict):
-        assert "nnodes" in ensemble_info.keys()
-        assert "relation" in ensemble_info.keys()
-        assert "cmd_template" in ensemble_info.keys()
+        check_ensemble_info(ensemble_info)
 
     @staticmethod
-    def _generate_ensemble(ensemble_name: str, ensemble_info: dict) -> dict:
-        """check ensemble config"""
-        TaskFactory.check_ensemble_info(ensemble_info)
-        ensemble = ensemble_info.copy()
-        relation = ensemble["relation"]
-
-        # Generate lists from linspace expressions
-        for key, value in ensemble.items():
-            if isinstance(value, str) and value.startswith("linspace"):
-                args = eval(value[len("linspace") :])
-                ensemble[key] = np.linspace(*args).tolist()
-
-        if relation == "one-to-one":
-            list_options = []
-            non_list_options = []
-            ntasks = None
-            for key, value in ensemble.items():
-                if isinstance(value, list):
-                    list_options.append(key)
-                    if ntasks is None:
-                        ntasks = len(value)
-                    else:
-                        if len(ensemble[key]) != ntasks:
-                            raise ValueError(f"Invalid option length for {key}")
-                else:
-                    non_list_options.append(key)
-
-            tasks = []
-            for i in range(ntasks):
-                task = {"ensemble_name": ensemble_name}
-                task["index"] = i
-                for opt in non_list_options:
-                    task[opt] = ensemble[opt]
-                for opt in list_options:
-                    task[opt] = ensemble[opt][i]
-                tasks.append(TaskFactory._set_defaults(task, tuple(list_options)))
-
-        elif relation == "many-to-many":
-            list_options = []
-            non_list_options = []
-            ntasks = 1
-            dim = []
-            for key, value in ensemble.items():
-                if isinstance(value, list):
-                    list_options.append(key)
-                    ntasks *= len(value)
-                    dim.append(len(value))
-                else:
-                    non_list_options.append(key)
-
-            tasks = []
-            for tid in range(ntasks):
-                task = {"ensemble_name": ensemble_name}
-                task["index"] = tid
-                loc = np.unravel_index(tid, dim)
-                for id, opt in enumerate(list_options):
-                    task[opt] = ensemble[opt][loc[id]]
-                for opt in non_list_options:
-                    task[opt] = ensemble[opt]
-                tasks.append(TaskFactory._set_defaults(task, tuple(list_options)))
-        else:
-            raise ValueError(f"Unknown relation {relation}")
-
-        return {task["id"]: task for task in tasks}, list_options
+    def _generate_ensemble(ensemble_name: str, ensemble_info: dict) -> tuple:
+        rows, list_options = expand_ensemble(ensemble_name, ensemble_info)
+        return {row["id"]: row for row in rows}, list_options
 
     @staticmethod
     def _generate_task_id(task: dict, list_options: tuple) -> str:

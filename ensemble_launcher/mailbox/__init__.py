@@ -6,16 +6,21 @@ from .client import MailboxClient
 from .registry import create_mailbox_client, create_mailbox_server, mailbox_registry
 from .schema import (
     TERMINAL,
+    TRANSITIONS,
+    BatchInfo,
     Claim,
     MailboxRecord,
     Outcome,
     TaskState,
+    batch_task_ids,
     new_task_id,
 )
 from .server import MailboxServer, ServerInfo
 
 __all__ = [
     "TERMINAL",
+    "TRANSITIONS",
+    "BatchInfo",
     "Claim",
     "MailboxBridge",
     "MailboxClient",
@@ -24,6 +29,7 @@ __all__ = [
     "Outcome",
     "ServerInfo",
     "TaskState",
+    "batch_task_ids",
     "create_mailbox_client",
     "create_mailbox_server",
     "mailbox_registry",

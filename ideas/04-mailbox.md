@@ -80,18 +80,35 @@ shell commands vs. callables:
 ## 4. Task lifecycle (state machine)
 
 ```
-queued ──take──▶ claimed ──submit ok──▶ submitted ──result──▶ done | failed
-  ▲                │                       │
-  └──── release ───┴── node lost / bridge stop / reclaim ──┘
-queued ──cancel──▶ cancelled          submitted ──attempts ≥ max──▶ lost
-held ──deps terminal──▶ queued        held ──a dep failed──▶ failed
+queued ──take──▶ claimed ──mark_submitted──▶ submitted ──result──▶ done | failed
+  ▲                │  ▲                        │
+  │                │  └──── reclaim ───────────┤
+  └──── release ───┴── node lost / bridge stop ┘
+queued | held | claimed ──cancel──▶ cancelled   submitted ──attempts ≥ max──▶ lost
+held ──deps terminal──▶ queued                  held ──a dep failed──▶ failed
 ```
 
 - Terminal: `done`, `failed`, `cancelled`, `lost`. Only terminal states wake waiters.
 - `attempts` counts submits; at `max_attempts` (default 3) a task is `lost` instead of
   requeued, so a task that kills its node can't loop forever.
-- "claimed" is not a stored state: `take` moves a task straight to `submitted`, atomically
-  (a Lua script, section 6.3), so `cancel` can never hit a task a bridge has already taken.
+- `claimed`: a bridge took the task but hasn't sent it to the cluster yet. `take` moves
+  `queued -> claimed`; `mark_submitted`, right before the bridge sends it, moves
+  `claimed -> submitted` and counts the attempt. A task can still be cancelled while
+  `claimed`: `mark_submitted` is then refused and the bridge doesn't send it. Once
+  `submitted` it can't be cancelled (it is on the cluster). Each step is one atomic
+  script call (section 6.3), so a cancel and a submit can't both win.
+- **The legal moves are one table**, `schema.TRANSITIONS` (from -> allowed to), and every
+  move of an existing task goes through one Redis script, `_MOVE`, generated from it
+  (section 6.3). Creating a task is a move from `new` (never stored).
+
+  | from \ to | held | queued | claimed | submitted | done / failed / lost | cancelled |
+  |---|---|---|---|---|---|---|
+  | **new** | yes (deps pending) | yes | no | no | `failed` only (a dep failed) | no |
+  | **held** | yes (no-op) | yes (deps done) | no | no | `failed` only (a dep failed) | yes |
+  | **queued** | no | no (would queue it twice) | yes (take) | no | yes (late result) | yes |
+  | **claimed** | no | yes (release) | yes (reclaim; no-op) | yes (mark_submitted) | yes (rejected before sending) | yes |
+  | **submitted** | no | yes (release) | yes (reclaim) | no | yes (complete) | no |
+  | **terminal** | no | no | no | no | no | no |
 - No `running` state: the cluster sends no per-task start event (gap, section 12).
 
 ## 5. Client contract (`mailbox/client/base.py`: `MailboxClient`)
@@ -118,14 +135,14 @@ class MailboxClient(ABC):
     def put(self, tasks: Sequence[Tuple[bytes, bytes]],      # (meta, deep) per task
             after: Optional[Sequence[Sequence[str]]] = None,
             ids: Optional[Sequence[str]] = None) -> List[str]  # durable on return
-    def cancel(self, ids) -> List[bool]                       # only while queued/held
+    def cancel(self, ids) -> List[bool]                       # until it is submitted
     # readers
     def status(self, ids, with_task=False) -> List[Optional[MailboxRecord]]
     def wait(self, ids, timeout=None) -> List[Optional[MailboxRecord]]
     def list(self, state=None, limit=100) -> List[MailboxRecord]
     # the bridge
     def take(self, consumer: str, n: int, block_s: float) -> List[Claim]
-    def mark_submitted(self, claims) -> None
+    def mark_submitted(self, claims) -> List[bool]         # claimed -> submitted; False: don't send
     def complete(self, outcomes: Sequence[Outcome]) -> None  # terminal + wake + ack
     def release(self, claims) -> None                        # back to queued
     def heartbeat(self, consumer: str, ttl_s: float) -> bool  # False: we were counted dead
@@ -138,12 +155,12 @@ What each method does:
 | Method | Called by | Does |
 |---|---|---|
 | `put` | CLI | Stores each task's `(meta, deep)` under a new id and makes it `queued`, or `held` if it has unfinished `after` deps. Returns the ids once the tasks are durable. |
-| `cancel` | CLI | Moves tasks still `queued` / `held` to `cancelled` and wakes their waiters. Returns False for tasks already claimed or finished. |
+| `cancel` | CLI | Moves tasks not on the cluster yet (`queued` / `held` / `claimed`) to `cancelled` and wakes their waiters. Returns False for tasks already submitted or finished. |
 | `status` | CLI | Returns the current record of each id (None if unknown or expired), without the `deep` blob unless `with_task`. Never blocks. |
 | `wait` | CLI `run` / `wait` | Blocks until every id is terminal (or `timeout`), then returns their records, results included. |
 | `list` | CLI `ls` | Returns the newest `limit` records, optionally only those in one state. |
-| `take` | bridge | Claims up to `n` queued tasks for `consumer`, waiting up to `block_s` if none are queued. A claimed task belongs to that consumer until it is completed or released. |
-| `mark_submitted` | bridge | Records that the claimed tasks were sent to the cluster: state `submitted`, `attempts + 1`. |
+| `take` | bridge | Claims up to `n` queued tasks for `consumer` (`queued -> claimed`), waiting up to `block_s` if none are queued. A claimed task belongs to that consumer until it is completed or released. |
+| `mark_submitted` | bridge | Right before sending the claimed tasks to the cluster: `claimed -> submitted`, `attempts + 1`. Per claim, whether to send it: False if it was cancelled since the take (its claim is dropped). |
 | `complete` | bridge | Stores each task's result row and terminal state (`done` / `failed` / `lost`), wakes its waiters, drops the claim, and frees `held` tasks whose deps are now finished. |
 | `release` | bridge | Gives up a claim without a result (node lost, bridge stopping): the task goes back to `queued` for any bridge to take. |
 | `heartbeat` | bridge, every few s | Says "this bridge is alive" for the next `ttl_s`. Returns False if its previous beat had already expired (it was counted dead and its tasks may have been taken). |
@@ -173,7 +190,7 @@ survives a Redis restart when persistence is on). Each key has a type. We use fi
 | Redis type | What it is | Python analogy | Commands we use |
 |---|---|---|---|
 | **hash** | one key holding field -> value pairs | a `dict[str, bytes]` | `HSET` write fields, `HGET` / `HMGET` / `HGETALL` read them, `HINCRBY` add to a number field |
-| **list** | an ordered list; a reader can *block* until something is pushed | a `queue.Queue` | `LPUSH` push, `BLPOP` pop, waiting up to a timeout if empty |
+| **list** | an ordered list; a reader can *block* until something is pushed | a `queue.Queue` | `LPUSH` push, `BLPOP` pop, waiting up to a timeout if empty; `BLMOVE l l` waits the same way but rotates the item in place instead of taking it (the doorbells) |
 | **set** | unordered unique members | a `set[str]` | `SADD` add, `SREM` remove, `SMEMBERS` read all |
 | **sorted set** | unique members, each with a number score, kept sorted by score | a `dict[str, float]` kept sorted | `ZADD` add, `ZREVRANGE` newest-first slice, `ZREMRANGEBYSCORE` drop old |
 | **stream** | an append-only log of entries, each with an id assigned by Redis | a log file you append to | `XADD` append, plus the consumer-group commands below |
@@ -207,13 +224,20 @@ Other tools:
 
 | Key | Type | What it holds | Example |
 |---|---|---|---|
-| `t:{id}` | hash | **the task record**: everything about one task. Fields: `state` (queued / held / submitted / done / failed / cancelled / lost), `meta` and `deep` (the wire record, section 3), `after` (dep ids, comma-separated), `attempts`, `submitted_at`, `finished_at`, `success`, `result` (result row) | `t:3f2a9c0e` -> `{state: "submitted", attempts: "1", meta: <153 B>, deep: <bytes>, ...}` |
+| `t:{id}` | hash | **the task record**: everything about one task. Fields: `state` (queued / held / submitted / done / failed / cancelled / lost), `meta` and `deep` (the wire record, section 3), `after` (dep ids, comma-separated), `attempts`, `submitted_at`, `finished_at`, `success`, `result` (result row), `error` (why it failed without running: cancelled, a dep failed), `batch` | `t:3f2a9c0e` -> `{state: "submitted", attempts: "1", meta: <153 B>, deep: <bytes>, ...}` |
 | `q` | stream + group `bridges` | **the work queue**: one entry per attempt to run a task. An entry holds only the task id; the task itself is in `t:{id}` | entry `1702-0` -> `{id: "3f2a9c0e"}` |
 | `w:{id}` | list | **the doorbell** for one task: empty until the task finishes, then one token. Waiters block on it | `w:3f2a9c0e` -> `["1"]` after it finishes |
 | `idx` | sorted set | **the index** of all tasks, scored by submit time, so `el ls` can show the newest | `3f2a9c0e` with score `1702123456.7` |
 | `held` | set | tasks **waiting on dependencies** (`--after`); not in `q` yet | `{"7b1d4e7f"}` |
 | `rdeps:{id}` | set | the **reverse dependencies** of a task: who is waiting on it. Read when it finishes, to free them | `rdeps:3f2a9c0e` -> `{"7b1d4e7f"}` |
 | `bridge:{consumer}` | string with expiry | **a bridge's heartbeat**: exists while that bridge is alive. Refreshed every `heartbeat_s`, expires `dead_after_s` after the last refresh | `bridge:host3-4121` -> `"1"`, expires in 30 s |
+| `b:{batch}` | hash | **a batch** (`el submit-batch`): `n`, `submitted_at`, and one count per state (`new` while being put, `held`, `queued`, `submitted`, `done`, `failed`, `cancelled`, `lost`; they sum to `n`). Written by `put` (`n`, `new=n`) and `_MOVE` (every move, creation included); expires with the results once the batch finishes | `b:9b3e...` -> `{n: 15, queued: 2, submitted: 4, done: 9}` |
+| `b:{batch}:w` | list | **the batch's doorbell**: one token once every task of the batch is terminal (rung by the move that finishes it) | `b:9b3e...:w` -> `["1"]` |
+
+A batch stores no list of its tasks: their ids are derived, `{batch}-{i}` for
+`i = 0 .. n-1` (`schema.batch_task_ids`), so membership and order follow from `n` and the
+batch state is O(1) in size whatever the batch size. `t:{id}` gets a `batch` field, which
+is how `_MOVE` finds the counts to move.
 
 Why the queue holds only ids: a task can go through the queue several times (node lost ->
 requeued), and cancelling or reading a task must see one record. So the record lives in
@@ -221,49 +245,94 @@ requeued), and cancelling or reading a task must see one record. So the record l
 
 ### 6.3 Each operation, step by step
 
-**`put` (el submit)** — in one `MULTI`/`EXEC`, per task (with deps, the deps' `t:{dep}`
-records are `WATCH`ed first: if one changes before `EXEC`, nothing is applied and `put`
-retries, so a dep finishing mid-`put` can't leave the task stuck in `held`):
-1. `HSET t:{id}` with `state=queued`, `meta`, `deep`, `attempts=0`, `submitted_at=now`.
-2. `ZADD idx {now} {id}` so `el ls` finds it.
-3. No deps: `XADD q * id {id}` — the task is now in the work queue.
-   With deps (`--after A B`): for each dep that hasn't finished, `SADD rdeps:{dep} {id}`
-   ("tell me when you finish"); then `SADD held {id}` and set `state=held` instead of
-   adding to `q`. If every dep had already finished, it goes in `q` right away (or is
-   `failed` if one of them failed).
-4. `EXEC`: all of it is applied, or none. Return the ids.
+**`_MOVE`: the one place a task's state changes**, creation and dependencies included.
+One Lua script, `KEYS[1] = t:{id}`, `ARGV`: `id, to, ttl, now, entry, ret, create`, then
+field/value pairs. Callers say only where the task should go; the script does the rest:
+
+1. **Guard.** `from` is the stored `state`, or `new` when creating (`create=1`; refused if
+   the record exists). If `schema.TRANSITIONS` doesn't allow `from -> to`, nothing is
+   written: `{0, from}`.
+2. **Fields** given with the move are written (when creating: the whole record).
+3. **`check_dependencies` on `queued`.** A move to `queued` reads the task's `after` deps: one failed,
+   cancelled, lost or gone -> `failed` (`success=0`,
+   `error="dependency X did not succeed"`); one unfinished -> `held`; else `queued`. The
+   result must be allowed from `from` too. `from == to` (`held -> held`,
+   `claimed -> claimed`) is an allowed no-op.
+4. **The move**: `state`, and for a task in a batch `HINCRBY b:{batch} from -1, to +1`.
+5. **Effects, per state, not per caller**: leaving `new` -> `ZADD idx`; leaving `held` ->
+   `SREM held`; entering `held` -> `SADD held`, `SADD rdeps:{dep}` per unfinished dep;
+   entering `queued` -> `XADD q`; entering `submitted` -> `HINCRBY attempts 1`; entering a
+   terminal state -> `finished_at`,
+   `LPUSH w:{id}`, `EXPIRE` both, the batch's bell if its terminal counts reached `n`,
+   and its dependents (`SMEMBERS` + `DEL rdeps:{id}`) go on a work list.
+6. **Dependents**, in the same call: each one still `held` is moved to `queued` again
+   (through `check_dependencies`, so it is queued, stays held, or fails, and a failure adds its own
+   dependents). A whole cascade is one atomic call; two bridges finishing a task's two
+   deps can't both queue it.
+7. **The stream entry** the caller holds (`entry`) is `XACK`ed + `XDEL`ed unless the task
+   is `claimed` or `submitted` afterwards: an entry lives exactly as long as a bridge holds
+   the task. (take: kept if claimed, dropped if the task was cancelled or finished;
+   mark_submitted: kept, dropped if it was cancelled meanwhile; complete and release:
+   dropped.)
+8. **Answer** `{1, from, ret fields...}`.
+
+| Caller | to | Fields | Entry |
+|---|---|---|---|
+| `put` | `queued` (`check_dependencies`: `queued` / `held` / `failed`), `create=1` | the record | — |
+| `take` / `reclaim` (`_claims`) | `claimed` (returns `meta,deep,attempts,fmt`) | — | the claimed one |
+| `mark_submitted` | `submitted` (counts the attempt) | — | the claimed one |
+| `complete` | `done` / `failed` / `lost` | `success`, `result` | the claimed one |
+| `release` | `queued` | — | the claimed one |
+| `cancel` | `cancelled` | `success=0`, `error="cancelled"` | — |
+| a dependent (inside the script) | `queued` (`check_dependencies`) | — | — |
+
+So a duplicate `complete` (a reclaimed task finished by two bridges) is refused and the
+first result stays; a late `release` can't requeue a finished task; failures that never ran
+store a message (`error`, turned into a `Result` by `MailboxRecord.to_result`), not a
+pickled result row. Keys other than `KEYS[1]` are built in the script: fine on one server,
+not Redis Cluster safe.
+
+**Sending moves.** `_add_move(p, id, to, ...)` adds one plain `EVALSHA` to a pipeline and
+`_run_moves(build)` sends it: one round trip for any number of tasks. Not a redis-py `Script`:
+in a pipeline it sends `SCRIPT EXISTS` before every execute, a second round trip. A
+pipeline holds only moves (plus, in `put`, the batch's `HSET`, which is idempotent), each
+atomic by itself, so if the server lost the script (restart, `SCRIPT FLUSH`) none ran: it
+is loaded again and the pipeline rerun.
+
+Measured against the version with separate scripts and Python-side dependency settling
+(`benchmark_mailbox.py --part ops`, same machine, alternating): one-task `complete`
+0.35 -> 0.18 ms (settling dependents no longer costs round trips), take+complete 11.0k ->
+11.8k tasks/s at batch 100 and 12.8k -> 14.0k at batch 1000, a task's whole round trip
+1.28 -> 1.15 ms p50; bulk `put` 28k -> 25k tasks/s (a script per task instead of plain
+commands).
+
+**`put` (el submit)** — deps are tasks already in the mailbox, never tasks of the same put; unknown ones raise
+`KeyError` before anything is written. Then one pipeline: the batch's
+`HSET b:{B} n=N new=N submitted_at` if a batch, and one creating `_MOVE` per task to
+`queued` (`check_dependencies` makes it `held` or `failed` if its deps say so). No `WATCH`: the script
+reads the deps and registers in `rdeps` atomically, so a dep can't finish in between.
 
 **`take` (bridge asks for work)**
 1. `XREADGROUP GROUP bridges {consumer} COUNT n BLOCK 1000 STREAMS q >`: up to `n` new
    entries, waiting up to 1 s if there are none. Redis puts them on this bridge's pending
    list.
-2. One Lua script over those ids: a task still `queued` becomes `submitted` and its
-   `meta`, `deep`, `attempts`, `fmt` are returned; anything else (cancelled meanwhile) gets
-   nothing. Atomic with `cancel`: a task is either cancelled or claimed, never both.
-3. Entries with nothing returned are `XACK`ed + `XDEL`ed and skipped. The others are
-   **not** acked here (section 6.5); they are returned as claims
-   `(id, stream entry id, meta, deep, attempts, fmt)`.
+2. One `_MOVE` per entry, to `claimed`, with the entry (`XREADGROUP` blocks, so it can't
+   run inside a script): a task still `queued` moves and its fields are returned; anything
+   else (cancelled meanwhile) is refused and its entry dropped. Claimed entries stay on the
+   bridge's pending list (section 6.5).
 
-**`mark_submitted` (bridge sent them to the cluster)** — one pipeline of
-`HINCRBY t:{id} attempts 1` per task (the state is already `submitted`). For display and
-the `max_attempts` check.
+**`mark_submitted` (bridge is about to send them)** — one `_MOVE` per task,
+`claimed -> submitted`, with the entry: counts the attempt (`HINCRBY attempts 1`, for the
+`max_attempts` check). Refused for a task cancelled since the take; its entry is dropped
+and the bridge sends only the tasks that moved. Atomic with `cancel`: a task is either
+cancelled or sent, never both.
 
-**`complete` (bridge got results)** — one `MULTI`/`EXEC` per batch, per task:
-1. `HSET t:{id}` `state=done|failed|lost`, `success`, `result`, `finished_at`.
-2. `LPUSH w:{id} 1`: ring the doorbell; anyone in `el wait` wakes up.
-3. `EXPIRE t:{id}` and `w:{id}` after `result_ttl`: forget it later.
-4. `XACK q bridges {entry id}` + `XDEL q {entry id}`: off this bridge's pending list, and
-   out of the stream.
-Then dependencies: `SMEMBERS rdeps:{id}`; for each waiting task still `held` (a cancelled
-one is skipped), if all its deps are now
-finished, `SREM held` it and `XADD q` it (or mark it `failed` if a dep failed). Delete
-`rdeps:{id}`. The "`SREM` and, only if it removed something, `XADD`" step is a Lua script:
-two bridges finishing a task's two deps at once both see "all deps done", and only the one
-whose `SREM` wins queues it, so it never runs twice.
+**`complete` (bridge got results)** — one `_MOVE` per task, to `done|failed|lost`, with
+`success`, `result` and the entry: rings `w:{id}`, sets the expiry, counts the batch,
+settles the dependents, drops the entry. Refused if the task is already terminal.
 
-**`release` (bridge gives a task back, e.g. node lost)** — one `MULTI`/`EXEC`:
-`HSET t:{id} state queued`, `XACK` + `XDEL` the old entry, `XADD q * id {id}` (a new entry, so any
-bridge can take it).
+**`release` (bridge gives a task back, e.g. node lost)** — one `_MOVE` per task, to
+`queued` with the entry: a new entry is added (any bridge can take it), the old dropped.
 
 **`heartbeat` (every bridge, every `heartbeat_s`, default 10 s)**:
 `SET bridge:{me} 1 EX {dead_after_s}` (default 30 s). A bridge that dies, hangs, or loses
@@ -282,19 +351,25 @@ dead bridges only, however long tasks run:
 A 1-hour task on a live bridge is never touched: its bridge keeps beating. A task still
 runs twice if its bridge dies while the task runs (at-least-once).
 
-**`cancel` (el cancel)** — a Lua script, per task, so nothing can happen in between:
-if `state` is `queued` or `held`, set `state=cancelled`, `SREM held {id}`,
-`LPUSH w:{id} 1`, return true; otherwise return false. The task's entry may still be in
-`q`; `take` drops it (step 3 there).
+**`cancel` (el cancel)** — `_MOVE` to `cancelled` per task: allowed from `queued`, `held`
+or `claimed` (it `SREM`s `held`, rings `w:{id}`, fails the dependents); returns whether it
+moved. The task's entry may still be in `q` or on a bridge's pending list; the next
+`take` or `mark_submitted` drops it.
 
-**`wait` (el wait / el run)**, per task:
-1. `HGET t:{id} state`. Already finished: go to 4. (Checked first, so someone who starts
-   waiting *after* the task finished doesn't wait forever.)
-2. `BLPOP w:{id} {timeout}`: sleep in Redis until the doorbell rings (no polling). In
-   chunks of at most 2 s, then back to 1: redis-py's socket timeout cuts an endless
-   `BLPOP`, and a push still wakes the waiter at once.
-3. `LPUSH w:{id} 1`: put the token back so other waiters on the same task wake too.
-4. `HGETALL t:{id}`: return the record with its result.
+**`wait` (el wait / el run)**, per task (`wait_batch` is the same on `b:{B}:w`, both
+through `_wait_for_doorbell`):
+1. One pipeline for all ids: `EXISTS t:{id}` and `LMOVE w:{id} w:{id} RIGHT LEFT` (the
+   non-blocking rotate: has it rung?). An unknown or expired task has no bell that will
+   ever ring, and a finished one needs no wait: only the rest go to step 2.
+2. `BLMOVE w:{id} w:{id} RIGHT LEFT {timeout}` until it returns the token or the deadline
+   passes. A move from the list to itself: it blocks while the list is empty (the key
+   doesn't exist until the ring), returns at once if the bell already rang, and rotates
+   the token in place, so the token, the key and its expiry stay and every waiter sees it
+   (no put-back). The ring is the proof the task finished, so the state isn't re-read. The
+   script (`_MOVE`) is the only writer of a doorbell. In chunks of at most 2 s: redis-py's
+   socket timeout cuts an endless block, and a ring still wakes the waiter at once.
+   (Redis >= 6.2; `BRPOPLPUSH w w` before that.)
+3. `HGETALL t:{id}`: return the record with its result.
 
 **`status` (el status)**: one pipeline of `HMGET t:{id} state meta attempts submitted_at
 finished_at success`. `deep` (the big field) and `result` only if asked.
@@ -302,15 +377,24 @@ finished_at success`. `deep` (the big field) and `result` only if asked.
 **`list` (el ls)**: `ZREVRANGE idx 0 {limit-1}` (newest ids), then the same pipelined
 `HMGET` as `status`.
 
+**Batches** (`put(..., batch=B)`, without `ids`): the ids are `batch_task_ids(B, n)`. `put` writes
+`HSET b:{B} n=N new=N submitted_at`; each creating move then counts `new -1`, its first
+state `+1`, like any other move (so a batch whose tasks all fail at put is finished by its
+last create). `batch_status`: `HGETALL
+b:{B}`, O(1). `wait_batch`: `batch_status` once (unknown -> None), `BLMOVE b:{B}:w b:{B}:w` as `wait`
+does, then `batch_status` again to return it. `cancel_batch`: `cancel` of all `n` derived ids
+(pipelined; only queued / held / claimed ones move). Listing a batch: the derived ids' records, in
+order.
+
 ### 6.4 One task's life through the keys
 
 ```
 el submit "hostname"         t:t-1 = {state: queued}      q: [e1 -> t-1]
-bridge A take                q: e1 pending for A         (t-1 still queued in the hash)
+bridge A take                q: e1 pending for A         t:t-1 = {state: claimed}
 bridge A mark_submitted      t:t-1 = {state: submitted, attempts: 1}
   -- node lost --
 bridge A release             XACK e1; q: [e2 -> t-1]     t:t-1 = {state: queued}
-bridge A take, submit        q: e2 pending for A         t:t-1 = {submitted, attempts: 2}
+bridge A take, mark_submitted  q: e2 pending for A       t:t-1 = {submitted, attempts: 2}
   -- result arrives --
 bridge A complete            t:t-1 = {state: done, result: ...}; w:t-1 = [1]; XACK e2
 el wait t-1                  sees state done -> prints result
@@ -466,6 +550,12 @@ The mailbox outlives clusters: tasks can be queued with no cluster running, and 
 | `el result ID` | stdout file for command tasks, else `repr(data)`; the exception if failed | 0 done, else 1 |
 | `el ls [--state S] [--limit N]` | recent tasks | |
 | `el cancel ID...` | cancel queued/held ones | 1 if any were past that |
+| `el submit-batch [opts] [--param NAME=V1,V2... \| NAME=linspace(a,b,n)]... [--relation many-to-many\|one-to-one] [--ids] -- CMD {NAME}...` | expand the ensemble (`expand_ensemble`, shared with `TaskFactory`); `{NAME}` / `{index}` filled in the command, `--cwd`, `--name`, `--stdout`, `--stderr`; one `put(..., batch=B)`; print the batch id | 0; 2 on bad params |
+| `el submit-batch -f ensemble.json` | the ensemble file format, as one batch | |
+| `el status --batch B [--tasks] [--json]` | `15 tasks: 2 queued, 4 submitted, 9 done` (O(1)); `--tasks` adds the rows | 1 if unknown |
+| `el wait --batch B [--timeout S]` | block on the batch's doorbell, print the summary | 0 all done, 1 not, 124 timeout |
+| `el ls --batch B [--state S] [--limit N] [--offset K]` | the batch's tasks in order | |
+| `el cancel --batch B` | cancel its queued/held tasks, print `cancelled k of n` | 0 |
 | `el bridge --mailbox URL --checkpoint-dir DIR [--node N]` | run a bridge in the foreground | |
 
 - The first command word is the executable and the rest are its `args`, passed through as

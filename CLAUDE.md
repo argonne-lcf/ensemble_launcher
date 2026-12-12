@@ -565,11 +565,23 @@ writes results back. Design and the Redis layout, step by step: `ideas/04-mailbo
   `complete` / `release` (each `XACK` is followed by `XDEL`). Takeover of a dead bridge's
   tasks is by **heartbeat** (`bridge:{consumer}` key), never by task age (`XAUTOCLAIM`
   would rerun long tasks). Delivery is at-least-once.
-- `take` claims atomically (Lua: `queued` -> `submitted`), so `cancel` can't hit a taken
-  task. Conditional steps (`cancel`, releasing a held task) are Lua; `put` with deps
-  `WATCH`es them.
+- States: `queued -> claimed` (take: a bridge holds it) `-> submitted` (`mark_submitted`,
+  right before the bridge sends it; counts the attempt). `cancel` works until `submitted`:
+  a task cancelled while `claimed` makes `mark_submitted` return False and is not sent.
 - The bridge does all mailbox I/O on its own thread; a future's done-callback only puts it
   on a queue (never add Redis calls on `ClusterClient`'s loop).
+- **A task's state changes only in one Lua script, `_MOVE`** -- creation (a move from
+  `new`), take, release, complete, cancel, and settling dependents (a move to `queued` goes
+  through `check_dependencies`: `held` / `failed` / `queued`; a task finishing settles its
+  dependents in the same call). The legal moves are `schema.TRANSITIONS` (its Lua table is
+  generated from it); what entering or leaving a state also does (queue entry and its ack,
+  held set, `rdeps`, doorbell, expiry, batch counts) lives only there. Python only builds
+  calls (`_add_move`) and sends them (`_run_moves`, plain `EVALSHA`). Don't write `state` anywhere else.
+- `el submit-batch` expands an ensemble (`--param`, `--relation`, or `-f`) with
+  `expand_ensemble` (shared with `TaskFactory`; `linspace` is parsed, never `eval`ed) and
+  puts it as one batch: ids `{batch}-{i}` (no id list stored), `b:{batch}` per-state counts
+  moved by `_MOVE`, `b:{batch}:w` rung when the last task finishes. `status / wait / ls /
+  cancel --batch`.
 - Tests need `redis-server` (`tests/redis_fixture.py` starts one on a free port; skipped
   without it). CI installs it.
 

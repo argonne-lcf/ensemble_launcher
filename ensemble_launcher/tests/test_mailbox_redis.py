@@ -105,11 +105,24 @@ def test_cancel(mb):
     a, b = mb.put([_rec(), _rec()])
     (claim,) = mb.take("b1", 1, 0.1)  # takes a
     assert claim.id == a
+    assert mb.mark_submitted([claim]) == [True]  # sent: too late to cancel
     assert mb.cancel([a, b]) == [False, True]
     assert mb.status([b])[0].state == TaskState.CANCELLED
     assert mb.wait([b], timeout=1)[0].to_result().exception == "cancelled"
     assert mb.take("b1", 10, 0.1) == []  # b's entry is dropped, not handed out
     assert mb.queue_length() == 1  # only a's entry is left
+
+
+def test_cancel_between_take_and_submit(mb):
+    """A claimed task isn't on the cluster yet: cancel wins, and mark_submitted then says
+    not to send it (its entry is dropped)."""
+    (tid,) = mb.put([_rec()])
+    (claim,) = mb.take("b1", 1, 0.1)
+    assert _state_of(mb, tid) == TaskState.CLAIMED
+    assert mb.cancel([tid]) == [True]
+    assert mb.mark_submitted([claim]) == [False]
+    assert _state_of(mb, tid) == TaskState.CANCELLED and mb.status([tid])[0].attempts == 0
+    assert mb.queue_length() == 0 and mb.pending_of("b1") == 0
 
 
 def test_after_chain(mb):
@@ -210,3 +223,213 @@ def test_status_and_list(mb):
     mb.complete([_done(mb.take("b1", 1, 0.1)[0])])
     assert [r.id for r in mb.list(state=TaskState.DONE)] == [ids[0]]
     assert mb.status(ids[:1], with_task=True)[0].task().executable == "echo hi"
+
+
+# ---------------------------------------------------------------------- the state machine
+
+
+def _state_of(mb, tid):
+    return mb.status([tid])[0].state
+
+
+def _force(mb, tid, state):
+    """Put a task straight into ``state`` (test setup only)."""
+    mb.r.hset(mb._task_key(tid), "state", state.value)
+
+
+def test_move_follows_transitions(mb):
+    """Every (from, to) pair: allowed moves happen, the rest are refused and write nothing."""
+    from ensemble_launcher.mailbox import TRANSITIONS
+
+    for frm in TaskState:
+        if frm == TaskState.NEW:
+            continue  # never stored: only a create moves from it (test_create_*)
+        for to in TaskState:
+            (tid,) = mb.put([_rec()])
+            _force(mb, tid, frm)
+            (res,) = mb._run_moves(lambda p, tid=tid, to=to: mb._add_move(p, tid, to))
+            allowed = to in TRANSITIONS.get(frm, ())
+            assert res[0] == (1 if allowed else 0), (frm, to)
+            assert _state_of(mb, tid) == (to if allowed else frm), (frm, to)
+
+
+def test_duplicate_complete_keeps_the_first_result(mb):
+    (tid,) = mb.put([_rec()])
+    (c,) = mb.take("b1", 1, 0.1)
+    mb.complete([_done(c, data=1)])
+    mb.complete([_failed(c, msg="late duplicate")])
+    rec = mb.status([tid], with_task=True)[0]
+    assert rec.state == TaskState.DONE and rec.to_result().data == 1
+
+
+def test_late_release_leaves_a_finished_task_finished(mb):
+    (tid,) = mb.put([_rec()])
+    (c,) = mb.take("b1", 1, 0.1)
+    mb.complete([_done(c)])
+    mb.release([c])
+    assert _state_of(mb, tid) == TaskState.DONE
+    assert mb.queue_length() == 0  # not queued again
+
+
+# ---------------------------------------------------------------------- batches
+
+
+def _counts(mb, batch):
+    info = mb.batch_status(batch)
+    return {s.value: c for s, c in info.counts.items() if c}
+
+
+def test_batch_put_and_ids(mb):
+    from ensemble_launcher.mailbox import batch_task_ids
+
+    b = new_task_id()
+    ids = mb.put([_rec(), _rec(), _rec()], batch=b)
+    assert ids == batch_task_ids(b, 3) == [f"{b}-0", f"{b}-1", f"{b}-2"]
+    info = mb.batch_status(b)
+    assert info.n == 3 and _counts(mb, b) == {"queued": 3} and not info.finished
+    assert mb.status([ids[1]])[0].batch == b
+    assert mb.batch_status("nope") is None
+    with pytest.raises(ValueError):
+        mb.put([_rec()], ids=["x"], batch=new_task_id())  # ids are derived from the batch
+
+
+def test_batch_counts_follow_every_move(mb):
+    b = new_task_id()
+    mb.put([_rec() for _ in range(4)], batch=b)
+    claims = mb.take("b1", 3, 0.1)
+    assert _counts(mb, b) == {"queued": 1, "claimed": 3}
+    mb.mark_submitted(claims[1:])
+    assert _counts(mb, b) == {"queued": 1, "claimed": 1, "submitted": 2}
+    mb.release([claims[0]])
+    assert _counts(mb, b) == {"queued": 2, "submitted": 2}  # released the claimed one
+    mb.complete([_done(claims[1]), _failed(claims[2])])
+    assert _counts(mb, b) == {"queued": 2, "done": 1, "failed": 1}
+    mb.complete([_done(claims[1])])  # duplicate: refused, counted once
+    assert _counts(mb, b) == {"queued": 2, "done": 1, "failed": 1}
+    assert sum(mb.batch_status(b).counts.values()) == 4
+
+
+def test_batch_bell_rings_once_finished(mb):
+    b = new_task_id()
+    mb.put([_rec(), _rec()], batch=b)
+    claims = mb.take("b1", 2, 0.1)
+    woke = []
+    t = threading.Thread(target=lambda: woke.append(mb.wait_batch(b, timeout=10)))
+    t.start()
+    mb.complete([_done(claims[0])])
+    time.sleep(0.2)
+    assert t.is_alive()  # one task still open
+    t0 = time.monotonic()
+    mb.complete([_done(claims[1])])
+    t.join(5)
+    assert woke and woke[0].finished and time.monotonic() - t0 < 1.0
+    assert (
+        mb.r.ttl(mb._batch_key(b)) > 0 and mb.r.ttl(mb._batch_key(b) + ":w") > 0
+    )  # expires with results
+    assert mb.wait_batch(b, timeout=0.1).finished  # later waiters return at once
+
+
+def test_batch_wait_times_out(mb):
+    b = new_task_id()
+    mb.put([_rec()], batch=b)
+    t0 = time.monotonic()
+    info = mb.wait_batch(b, timeout=0.3)
+    assert not info.finished and time.monotonic() - t0 < 1.5
+
+
+def test_cancel_batch_only_what_has_not_started(mb):
+    b = new_task_id()
+    ids = mb.put([_rec(), _rec(), _rec()], batch=b)
+    (c,) = mb.take("b1", 1, 0.1)
+    assert c.id == ids[0]
+    mb.mark_submitted([c])
+    assert mb.cancel_batch(b) == (2, 3)
+    assert _counts(mb, b) == {"submitted": 1, "cancelled": 2}
+    mb.complete([_done(c)])
+    assert mb.batch_status(b).finished
+    assert mb.cancel_batch("nope") is None
+
+
+def test_batch_with_deps(mb):
+    """A held task counts as held, then queued; a dep failing fails it (counted failed); a
+    task created failed (its dep had already failed) is counted at put."""
+    (dep,) = mb.put([_rec()])
+    b = new_task_id()
+    ids = mb.put([_rec(), _rec()], after=[[], [dep]], batch=b)
+    assert _counts(mb, b) == {"queued": 1, "held": 1}
+    claims = {c.id: c for c in mb.take("b1", 10, 0.1)}
+    mb.complete([_failed(claims[dep])])
+    assert _state_of(mb, ids[1]) == TaskState.FAILED
+    assert _counts(mb, b) == {"claimed": 1, "failed": 1}
+    mb.complete([_done(claims[ids[0]])])
+    assert mb.batch_status(b).finished
+
+    b2 = new_task_id()
+    mb.put([_rec()], after=[[dep]], batch=b2)  # dep already failed: created failed
+    assert _counts(mb, b2) == {"failed": 1}
+    assert mb.wait_batch(b2, timeout=1).finished
+
+
+def test_cancel_held_in_batch(mb):
+    (dep,) = mb.put([_rec()])
+    b = new_task_id()
+    (tid,) = mb.put([_rec()], after=[[dep]], batch=b)
+    assert mb.cancel([tid]) == [True]
+    assert _counts(mb, b) == {"cancelled": 1}
+    assert not mb.r.sismember(mb._held, tid)  # leaving held drops it from the held set
+
+
+def test_move_survives_script_flush(mb):
+    """The server lost the script (restart, SCRIPT FLUSH): the next move loads it again."""
+    (tid,) = mb.put([_rec()])
+    mb.r.script_flush()
+    (c,) = mb.take("b1", 1, 0.1)
+    assert c.id == tid and _state_of(mb, tid) == TaskState.CLAIMED
+
+
+def test_create_is_refused_if_the_task_exists(mb):
+    (tid,) = mb.put([_rec("echo first")])
+    with pytest.raises(ValueError, match="already exists"):
+        mb.put([_rec("echo second")], ids=[tid])
+    (c,) = mb.take("b1", 10, 0.1)
+    assert decode_task(b"u" * 16, c.meta, c.deep).executable == "echo first"
+    assert mb.queue_length() == 1  # the refused create added no entry
+
+
+def test_cascade_settles_in_one_call(mb):
+    """a <- b <- c <- d: failing a fails b, c and d inside complete's one script call."""
+    (a,) = mb.put([_rec()])
+    (b,) = mb.put([_rec()], after=[[a]])
+    (c,) = mb.put([_rec()], after=[[b]])
+    (d,) = mb.put([_rec()], after=[[c, a]])
+    (ca,) = mb.take("b1", 10, 0.1)
+    mb.complete([_failed(ca)])
+    recs = mb.status([b, c, d])
+    assert [r.state for r in recs] == [TaskState.FAILED] * 3
+    # d is settled as soon as a fails (c still held then), so its reason names a
+    assert [r.error for r in recs] == [f"dependency {x} did not succeed" for x in (a, b, a)]
+    assert mb.r.scard(mb._held) == 0
+    assert mb.take("b1", 10, 0.1) == []  # nothing was queued on the way
+
+
+def test_put_counts_new_until_created(mb):
+    b = new_task_id()
+    mb.put([_rec(), _rec()], batch=b)
+    h = {
+        k.decode(): int(v)
+        for k, v in mb.r.hgetall(mb._batch_key(b)).items()
+        if k != b"submitted_at"
+    }
+    assert h == {"n": 2, "new": 0, "queued": 2}
+
+
+def test_wait_leaves_the_doorbell_as_it_was(mb):
+    """BLMOVE onto the same list rotates the token: it stays, with its expiry."""
+    (tid,) = mb.put([_rec()])
+    (c,) = mb.take("b1", 1, 0.1)
+    mb.complete([_done(c)])
+    bell = mb._doorbell_key(tid)
+    ttl = mb.r.ttl(bell)
+    for _ in range(3):
+        mb.wait([tid], timeout=1)
+    assert mb.r.llen(bell) == 1 and 0 < mb.r.ttl(bell) <= ttl

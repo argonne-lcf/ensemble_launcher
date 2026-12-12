@@ -212,7 +212,13 @@ class MailboxBridge:
             runnable.append(c)
             tasks.append(task)
         if runnable:
-            self.mailbox_client.mark_submitted(runnable)
+            # Only what is still ours goes out: a task cancelled since it was taken is
+            # refused here, and its claim is already dropped.
+            ok = self.mailbox_client.mark_submitted(runnable)
+            runnable = [c for c, go in zip(runnable, ok) if go]
+            tasks = [t for t, go in zip(tasks, ok) if go]
+            if not runnable:
+                return
             futures = self._client.submit_batch(tasks)
             for c, t, f in zip(runnable, tasks, futures):
                 self._inflight[t.uid] = c

@@ -7,12 +7,14 @@ bytes. Design: ``ideas/04-mailbox.md``.
 import enum
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 
 
 class TaskState(str, enum.Enum):
+    NEW = "new"  # being created: never stored, only the `from` of a task's first move
     QUEUED = "queued"  # waiting for a bridge
     HELD = "held"  # waiting for its dependencies
+    CLAIMED = "claimed"  # taken by a bridge, not sent to the cluster yet
     SUBMITTED = "submitted"  # sent to the cluster by a bridge
     DONE = "done"
     FAILED = "failed"
@@ -22,10 +24,64 @@ class TaskState(str, enum.Enum):
 
 TERMINAL = frozenset({TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED, TaskState.LOST})
 
+_S = TaskState
+# The task state machine: from -> the states a task may move to. The only definition of a
+# legal move; the Redis backend's move script is generated from it. Terminal states have no
+# entry: they are final. A move to `queued` goes through `check_dependencies`: it lands in
+# `held` while a dep is unfinished and in `failed` if one did not succeed.
+TRANSITIONS: Dict[TaskState, FrozenSet[TaskState]] = {
+    _S.NEW: frozenset({_S.QUEUED, _S.HELD, _S.FAILED}),  # created (through check_dependencies)
+    _S.HELD: frozenset(
+        {_S.QUEUED, _S.FAILED, _S.CANCELLED}  # deps done / dep failed / cancel
+        | {_S.HELD}  # a dep finished, another is still running: nothing changes
+    ),
+    _S.QUEUED: frozenset(
+        {_S.CLAIMED, _S.CANCELLED}  # take / cancel
+        | {_S.DONE, _S.FAILED, _S.LOST}  # a released task its node finished anyway
+    ),
+    _S.CLAIMED: frozenset(
+        {_S.SUBMITTED}  # mark_submitted: sent to the cluster
+        | {_S.CLAIMED}  # reclaim of a dead bridge's claim: nothing changes
+        | {_S.QUEUED, _S.CANCELLED}  # release / cancel (it hasn't been sent yet)
+        | {_S.DONE, _S.FAILED, _S.LOST}  # rejected before sending (format, decode, attempts)
+    ),
+    _S.SUBMITTED: frozenset(
+        {_S.CLAIMED}  # reclaim: a new bridge will send it again
+        | {_S.QUEUED}  # release
+        | {_S.DONE, _S.FAILED, _S.LOST}  # complete
+    ),
+}
+
 
 def new_task_id() -> str:
     """A new mailbox task id: a random UUID as 32 hex characters (fits a `task_id`)."""
     return uuid.uuid4().hex
+
+
+def batch_task_ids(batch: str, n: int) -> List[str]:
+    """The ids of a batch's ``n`` tasks, in order: ``{batch}-{i}``. A batch stores no id list;
+    its members follow from its id and size."""
+    return [f"{batch}-{i}" for i in range(n)]
+
+
+@dataclass
+class BatchInfo:
+    """A batch as `batch_status` reads it: its size and how many of its tasks are in each
+    state (they sum to ``n``)."""
+
+    id: str
+    n: int
+    counts: Dict[TaskState, int]
+    submitted_at: Optional[float] = None
+
+    @property
+    def finished(self) -> bool:
+        return sum(self.counts.get(s, 0) for s in TERMINAL) >= self.n
+
+    def summary(self) -> str:
+        """``15 tasks: 2 queued, 4 submitted, 9 done`` (states in a fixed order, zeros left out)."""
+        parts = [f"{self.counts[s]} {s.value}" for s in TaskState if self.counts.get(s, 0)]
+        return f"{self.n} tasks: " + (", ".join(parts) if parts else "none")
 
 
 @dataclass
@@ -43,6 +99,8 @@ class MailboxRecord:
     deep: Optional[bytes] = None
     success: Optional[bool] = None
     result: Optional[bytes] = None
+    batch: Optional[str] = None
+    error: Optional[str] = None  # why it failed without running (cancelled, a dep failed)
 
     @property
     def terminal(self) -> bool:
@@ -68,9 +126,12 @@ class MailboxRecord:
 
     def to_result(self):
         """The task's `Result` (None until it has one)."""
+        from ensemble_launcher.comm.messages import Result, decode_result_row
+
         if self.result is None:
-            return None
-        from ensemble_launcher.comm.messages import decode_result_row
+            if self.error is None:
+                return None
+            return Result(task_id=self.id, success=False, exception=self.error)
 
         return decode_result_row(bool(self.success), self.result)
 
