@@ -200,6 +200,12 @@ def _start_bridges(cfg: LauncherConfig) -> None:
                 str(mb.heartbeat_s),
                 "--dead-after",
                 str(mb.dead_after_s),
+                "--batch",
+                str(mb.batch),
+                "--task-flush-interval",
+                str(mb.task_flush_interval),
+                "--task-buffer-size",
+                str(mb.task_buffer_size),
             ],  # fmt: skip
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -931,6 +937,13 @@ def bridge(
     heartbeat: float = typer.Option(10.0, help="Liveness beat, seconds"),
     dead_after: float = typer.Option(30.0, help="Seconds of silence before a bridge is dead"),
     checkpoint_timeout: float = typer.Option(600.0, help="Seconds to wait for the cluster"),
+    batch: int = typer.Option(1000, help="Most tasks taken from the mailbox per loop"),
+    task_flush_interval: float = typer.Option(
+        0.0, help="ClusterClient flush period, seconds; 0: send each batch at once"
+    ),
+    task_buffer_size: int = typer.Option(
+        10000, help="ClusterClient: send when this many tasks are buffered"
+    ),
 ):
     """Run a mailbox bridge in the foreground: take tasks from the mailbox, run them on the
     cluster, write the results back. SIGTERM / Ctrl-C stop it; unfinished tasks are requeued."""
@@ -943,6 +956,7 @@ def bridge(
         _open_mailbox_client(mailbox, checkpoint_dir), checkpoint_dir, node_id=node, consumer=consumer,
         max_inflight=max_inflight, max_attempts=max_attempts, heartbeat_s=heartbeat,
         dead_after_s=dead_after, checkpoint_timeout=checkpoint_timeout,
+        batch=batch, task_flush_interval=task_flush_interval, task_buffer_size=task_buffer_size,
     )  # fmt: skip
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: b.stop())
