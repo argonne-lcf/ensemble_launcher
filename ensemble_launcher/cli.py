@@ -192,20 +192,12 @@ def _start_bridges(cfg: LauncherConfig) -> None:
                 cfg.checkpoint_dir,
                 "--node",
                 node,
-                "--max-inflight",
-                str(mb.max_inflight),
                 "--max-attempts",
                 str(mb.max_attempts),
                 "--heartbeat",
                 str(mb.heartbeat_s),
                 "--dead-after",
                 str(mb.dead_after_s),
-                "--batch",
-                str(mb.batch),
-                "--task-flush-interval",
-                str(mb.task_flush_interval),
-                "--task-buffer-size",
-                str(mb.task_buffer_size),
             ],  # fmt: skip
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -374,37 +366,57 @@ def _call_arguments(words: List[str]) -> Tuple[tuple, dict]:
     return tuple(args), kwargs
 
 
-def _build_task(tid: str, fn, words: List[str], nnodes: int, ppn: int, ngpus: float,
-                env: dict, cwd: Optional[str], name: str, tag: Optional[str],
-                executor: Optional[str], stdout: Optional[str], stderr: Optional[str]):  # fmt: skip
+def _abs(path: str, here: str) -> str:
+    """``os.path.abspath(path)`` against ``here`` (the cwd, read once per command: a
+    ``getcwd`` per task was a third of ``el submit-batch``'s time on macOS)."""
+    return os.path.normpath(os.path.join(here, path))
+
+
+def _default_output_files(task, here: str) -> None:
+    """A command's output files, where not given: ``./.el/out/{task id}.out|err``."""
+    out_dir = os.path.join(here, _EL_DIR, "out")
+    uid = task.uid.hex()
+    task.stdout_file = task.stdout_file or os.path.join(out_dir, f"{uid}.out")
+    task.stderr_file = task.stderr_file or os.path.join(out_dir, f"{uid}.err")
+
+
+def _build_task(fn, words: List[str], nnodes: int, ppn: int, ngpus: float, env: dict,
+                cwd: Optional[str], name: Optional[str], tag: Optional[str],
+                executor: Optional[str], stdout: Optional[str], stderr: Optional[str],
+                here: str):  # fmt: skip
     """The Task: ``fn(*args, **kwargs)`` from ``words`` when ``fn`` is given (--call), else
-    the command ``words``. Runs in ``cwd`` (default here); a command's output goes to
-    ``stdout`` / ``stderr`` (default ``./.el/out/{tid}.out|err``); paths made absolute."""
+    the command ``words``. Its id is its uid (made by `Task`); named ``name`` (default its
+    id). Runs in ``cwd`` (default here); a command's output goes to ``stdout`` / ``stderr``
+    (default ``./.el/out/{id}.out|err``); paths made absolute against ``here``, the cwd."""
     from ensemble_launcher.orchestrator.cluster_client import make_task
 
     common = dict(
         nnodes=nnodes,
         ppn=ppn,
         ngpus_per_process=int(ngpus) if float(ngpus).is_integer() else ngpus,
-        task_id=name,
+        task_id=name or "-",
         env=env,
-        run_dir=os.path.abspath(cwd or os.getcwd()),
+        run_dir=_abs(cwd, here) if cwd else here,
         tag=tag,
         executor_name=executor,
     )
     if fn is not None:
         args, kwargs = _call_arguments(words)
         # by reference: the cluster imports it (`_load_callable`)
-        return make_task(fn, args=args, kwargs=kwargs, serialize_executable_by_value=False,
+        task = make_task(fn, args=args, kwargs=kwargs, serialize_executable_by_value=False,
                          **common)  # fmt: skip
-    out_dir = os.path.abspath(os.path.join(_EL_DIR, "out"))
-    return make_task(
-        words[0],
-        args=tuple(words[1:]),  # kept as given: `run_cmd` splits only the first word
-        stdout_file=os.path.abspath(stdout) if stdout else os.path.join(out_dir, f"{tid}.out"),
-        stderr_file=os.path.abspath(stderr) if stderr else os.path.join(out_dir, f"{tid}.err"),
-        **common,
-    )
+    else:
+        task = make_task(
+            words[0],
+            args=tuple(words[1:]),  # kept as given: `run_cmd` splits only the first word
+            stdout_file=_abs(stdout, here) if stdout else None,
+            stderr_file=_abs(stderr, here) if stderr else None,
+            **common,
+        )
+        _default_output_files(task, here)
+    if not name:
+        task.task_id = task.uid.hex()  # 32 characters: fits the task_id field
+    return task
 
 
 def _load_call_or_check_command(call: Optional[str], words: Optional[List[str]],
@@ -427,17 +439,14 @@ def _put_task(mb, call: Optional[str], words: List[str], nnodes: int, ppn: int,
               ngpus: float, env: List[str], cwd: Optional[str], name: Optional[str],
               tag: Optional[str], executor: Optional[str], after: List[str],
               stdout: Optional[str], stderr: Optional[str]) -> str:  # fmt: skip
-    """Build the task (a command, or ``--call``'s function), put it, return its id."""
-    from ensemble_launcher.ensemble.ensemble import encode_task
-    from ensemble_launcher.mailbox import new_task_id
-
+    """Build the task (a command, or ``--call``'s function), put it (a batch of one), return
+    its id."""
     fn = _load_call_or_check_command(call, words, stdout, stderr,
                                      "el submit [options] -- CMD ARGS...")  # fmt: skip
-    tid = new_task_id()
-    task = _build_task(tid, fn, words or [], nnodes, ppn, ngpus, _parse_env(env), cwd,
-                       name or tid, tag, executor, stdout, stderr)  # fmt: skip
+    task = _build_task(fn, words or [], nnodes, ppn, ngpus, _parse_env(env), cwd, name, tag,
+                       executor, stdout, stderr, os.getcwd())  # fmt: skip
     try:
-        (tid,) = mb.put([encode_task(task)], after=[after or []], ids=[tid])
+        _, (tid,) = mb.put_tasks([task], after=after or ())
     except KeyError as e:
         print(f"Cannot submit: {e.args[0]}", file=sys.stderr)
         raise typer.Exit(2) from None
@@ -464,7 +473,9 @@ def submit(
     name: Optional[str] = typer.Option(None, help="Task name (default: its id)"),
     tag: Optional[str] = typer.Option(None, help="Task tag"),
     executor: Optional[str] = typer.Option(None, help="Executor name"),
-    after: List[str] = typer.Option([], "--after", help="Run after this task id; repeatable"),
+    after: List[str] = typer.Option(
+        [], "--after", help="Run after this task or batch id (all its tasks done); repeatable"
+    ),
     stdout: Optional[str] = typer.Option(None, help="stdout file (default ./.el/out/ID.out)"),
     stderr: Optional[str] = typer.Option(None, help="stderr file (default ./.el/out/ID.err)"),
     file: Optional[str] = typer.Option(None, "--file", "-f", help="An ensemble JSON file"),
@@ -476,12 +487,11 @@ def submit(
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         if file:
             from ensemble_launcher.ensemble import TaskFactory
-            from ensemble_launcher.ensemble.ensemble import encode_task
 
             with open(file) as f:
                 infos = json.load(f)["ensembles"]
             tasks = [t for n, i in infos.items() for t in TaskFactory.get_tasks(n, i).values()]
-            for tid in mb.put([encode_task(t) for t in tasks]):
+            for tid in mb.put_tasks(tasks)[1]:
                 print(tid)
             return
         print(_put_task(mb, call, cmd, nnodes, ppn, ngpus, env, cwd, name, tag, executor,
@@ -533,7 +543,6 @@ def _batch_tasks(batch: str, fn, cmd: List[str], params: dict, relation: str, nn
     filled in the command words (or ``fn``'s argument words), --cwd, --name, --stdout and
     --stderr."""
     from ensemble_launcher.ensemble.ensemble import expand_ensemble, fill_template
-    from ensemble_launcher.mailbox import batch_task_ids
 
     info = {"cmd_template": " ".join(cmd), "relation": relation, "nnodes": nnodes, **params}
     try:
@@ -546,17 +555,17 @@ def _batch_tasks(batch: str, fn, cmd: List[str], params: dict, relation: str, nn
     for k in params:
         if not any(f"{{{k}}}" in t for t in templated):
             print(f"warning: --param {k} is not used ({{{k}}} appears nowhere)", file=sys.stderr)
-    ids = batch_task_ids(batch, len(rows))
     tasks = []
-    for tid, row in zip(ids, rows):
+    here = os.getcwd()
+    for row in rows:
 
         def fill(t, row=row):
             return fill_template(t, row, opts) if t else t
 
         tasks.append(_build_task(
-            tid, fn, [fill(w) for w in cmd], nnodes, ppn, ngpus, env, fill(cwd),
+            fn, [fill(w) for w in cmd], nnodes, ppn, ngpus, env, fill(cwd),
             fill(name) if name else f"{batch[:20]}-{row['index']}", tag, executor,
-            fill(stdout), fill(stderr),
+            fill(stdout), fill(stderr), here,
         ))  # fmt: skip
     return tasks
 
@@ -583,7 +592,7 @@ def submit_batch(
     tag: Optional[str] = typer.Option(None, help="Task tag"),
     executor: Optional[str] = typer.Option(None, help="Executor name"),
     after: List[str] = typer.Option(
-        [], "--after", help="Every task runs after this id; repeatable"
+        [], "--after", help="Every task runs after this task or batch id; repeatable"
     ),
     stdout: Optional[str] = typer.Option(
         None, help="stdout file template (default ./.el/out/ID.out)"
@@ -591,7 +600,6 @@ def submit_batch(
     stderr: Optional[str] = typer.Option(
         None, help="stderr file template (default ./.el/out/ID.err)"
     ),
-    show_ids: bool = typer.Option(False, "--ids", help="Also print each task id"),
     mailbox: Optional[str] = _MAILBOX_OPT,
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
@@ -602,10 +610,9 @@ def submit_batch(
     --cwd, --name, --stdout and --stderr is replaced per task. --relation many-to-many makes
     one task per combination, one-to-one zips the lists. Or -f FILE: the ensemble JSON file
     format of `el start`. Then: el status / wait / ls / cancel --batch ID."""
-    from ensemble_launcher.ensemble.ensemble import encode_task
-    from ensemble_launcher.mailbox import batch_task_ids, new_task_id
+    from ensemble_launcher.mailbox import new_batch_id
 
-    batch = new_task_id()
+    batch = new_batch_id()
     if file:
         if cmd or param or call:
             print("-f FILE can't be combined with a command, --call or --param", file=sys.stderr)
@@ -619,10 +626,9 @@ def submit_batch(
         except (OSError, KeyError, ValueError) as e:
             print(f"Cannot read {file}: {e!r}", file=sys.stderr)
             raise typer.Exit(2) from None
-        out_dir = os.path.abspath(os.path.join(_EL_DIR, "out"))
-        for tid, t in zip(batch_task_ids(batch, len(tasks)), tasks):
-            t.stdout_file = t.stdout_file or os.path.join(out_dir, f"{tid}.out")
-            t.stderr_file = t.stderr_file or os.path.join(out_dir, f"{tid}.err")
+        here = os.getcwd()
+        for t in tasks:
+            _default_output_files(t, here)
     else:
         fn = _load_call_or_check_command(call, cmd, stdout, stderr,
                                          "el submit-batch [options] -- CMD ARGS...")  # fmt: skip
@@ -637,15 +643,11 @@ def submit_batch(
         raise typer.Exit(2)
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         try:
-            ids = mb.put([encode_task(t) for t in tasks],
-                         after=[after] * len(tasks) if after else None, batch=batch)  # fmt: skip
+            _, ids = mb.put_tasks(tasks, after=after or (), batch=batch)
         except KeyError as e:
             print(f"Cannot submit: {e.args[0]}", file=sys.stderr)
             raise typer.Exit(2) from None
     print(batch)
-    if show_ids:
-        for tid in ids:
-            print(tid)
     print(f"{len(ids)} tasks", file=sys.stderr)
 
 
@@ -658,9 +660,9 @@ def _print_file(path: Optional[str], stream) -> None:
             stream.flush()
 
 
-def _output_files(rec):
+def _output_files(mb, rec):
     try:
-        task = rec.task()
+        task = mb.task(rec.id)
         return task.stdout_file, task.stderr_file, isinstance(task.executable, str)
     except Exception:
         return None, None, False
@@ -678,7 +680,9 @@ def run(
     name: Optional[str] = typer.Option(None, help="Task name (default: its id)"),
     tag: Optional[str] = typer.Option(None, help="Task tag"),
     executor: Optional[str] = typer.Option(None, help="Executor name"),
-    after: List[str] = typer.Option([], "--after", help="Run after this task id; repeatable"),
+    after: List[str] = typer.Option(
+        [], "--after", help="Run after this task or batch id (all its tasks done); repeatable"
+    ),
     stdout: Optional[str] = typer.Option(None, help="stdout file (default ./.el/out/ID.out)"),
     stderr: Optional[str] = typer.Option(None, help="stderr file (default ./.el/out/ID.err)"),
     timeout: Optional[float] = typer.Option(None, help="Seconds to wait (default: forever)"),
@@ -700,7 +704,7 @@ def run(
             print(f"{tid}: still {rec.state.value if rec else 'unknown'} after {timeout}s",
                   file=sys.stderr)  # fmt: skip
             raise typer.Exit(124)
-        out, err, is_cmd = _output_files(rec)
+        out, err, is_cmd = _output_files(mb, rec)
         if is_cmd:
             _print_file(out, sys.stdout)
             _print_file(err, sys.stderr)
@@ -712,8 +716,7 @@ def run(
             raise typer.Exit(1)
 
 
-def _row(rec) -> dict:
-    info = rec.info()
+def _row(rec, info: dict) -> dict:
     now = time.time()
     return {
         "id": rec.id,
@@ -727,10 +730,14 @@ def _row(rec) -> dict:
     }
 
 
-def _print_table(recs) -> None:
+def _rows(mb, recs) -> List[dict]:
+    """A table row per record (its task's fields read from the mailbox)."""
+    return [_row(rec, info) for rec, info in zip(recs, mb.task_info(recs))]
+
+
+def _print_table(rows: List[dict]) -> None:
     print(f"{'ID':<32} {'NAME':<34} {'STATE':<10} {'TRIES':>5} {'SHAPE':>8} {'AGE':>8}")
-    for rec in recs:
-        r = _row(rec)
+    for r in rows:
         shape = f"{r['nnodes']}x{r['ppn']}"
         print(f"{r['id']:<32} {str(r['name']):<34} {r['state']:<10} {r['attempts']:>5} "
               f"{shape:>8} {r['age_s']:>7}s")  # fmt: skip
@@ -771,28 +778,30 @@ def status(
     is unknown."""
     _ids_or_batch(ids, batch)
     if batch is not None:
-        from ensemble_launcher.mailbox import batch_task_ids
-
         with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
             info = _batch_info(mb, batch)
-            recs = [r for r in mb.status(batch_task_ids(batch, info.n)) if r] if tasks else []
+            rows = []
+            if tasks:
+                recs = mb.status([tid for tid, _ in mb.batch_tasks(batch)])
+                rows = _rows(mb, [r for r in recs if r])
         if as_json:
             out = _batch_json(info)
             if tasks:
-                out["tasks"] = [_row(r) for r in recs]
+                out["tasks"] = rows
             print(json.dumps(out, indent=2))
             return
         print(info.summary())
         if tasks:
-            _print_table(recs)
+            _print_table(rows)
         return
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         recs = mb.status(ids)
-    known = [r for r in recs if r is not None]
+        known = [r for r in recs if r is not None]
+        rows = _rows(mb, known)
     if as_json:
-        print(json.dumps([_row(r) for r in known], indent=2))
+        print(json.dumps(rows, indent=2))
     else:
-        _print_table(known)
+        _print_table(rows)
     for i, r in zip(ids, recs):
         if r is None:
             print(f"{i}: unknown", file=sys.stderr)
@@ -850,6 +859,7 @@ def result(
     value), or its error. Exit code 0 only if it is done."""
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
         (rec,) = mb.status([task_id], with_task=True)
+        files = _output_files(mb, rec) if rec is not None else None
     if rec is None:
         print(f"{task_id}: unknown", file=sys.stderr)
         raise typer.Exit(1)
@@ -857,7 +867,7 @@ def result(
         print(f"{task_id}: {rec.state.value}", file=sys.stderr)
         raise typer.Exit(1)
     res = rec.to_result()
-    out, err, is_cmd = _output_files(rec)
+    out, err, is_cmd = files
     if is_cmd:
         _print_file(out, sys.stdout)
         _print_file(err, sys.stderr)
@@ -878,23 +888,18 @@ def ls(
     checkpoint_dir: Optional[str] = _CKPT_OPT,
 ):
     """List recent tasks, newest first; with --batch, the batch's tasks in submit order."""
-    from ensemble_launcher.mailbox import TaskState, batch_task_ids
+    from ensemble_launcher.mailbox import TaskState
 
     want = TaskState(state) if state else None
-    if batch is not None:
-        recs = []
-        with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
-            ids = batch_task_ids(batch, _batch_info(mb, batch).n)[offset:]
-            for i in range(0, len(ids), 1000):  # page until `limit` match
-                recs += [r for r in mb.status(ids[i : i + 1000])
-                         if r is not None and (want is None or r.state == want)]  # fmt: skip
-                if len(recs) >= limit:
-                    break
-        _print_table(recs[:limit])
-        return
     with _open_mailbox_client(mailbox, checkpoint_dir) as mb:
-        recs = mb.list(state=TaskState(state) if state else None, limit=limit)
-    _print_table(recs)
+        if batch is not None:
+            _batch_info(mb, batch)
+            found = mb.batch_tasks(batch, state=want, offset=offset, limit=limit)
+            recs = [r for r in mb.status([tid for tid, _ in found]) if r is not None]
+        else:
+            recs = mb.list(state=want, limit=limit)
+        rows = _rows(mb, recs)
+    _print_table(rows)
 
 
 @el.command()
@@ -932,31 +937,23 @@ def bridge(
     mailbox: Optional[str] = _MAILBOX_OPT,
     node: str = typer.Option("global", help="Node to submit to"),
     consumer: Optional[str] = typer.Option(None, help="Bridge name (default host-pid)"),
-    max_inflight: int = typer.Option(10000, help="Most unfinished tasks at once"),
-    max_attempts: int = typer.Option(3, help="Submits per task before it is lost"),
+    max_attempts: int = typer.Option(3, help="Sends per task before it is lost"),
     heartbeat: float = typer.Option(10.0, help="Liveness beat, seconds"),
     dead_after: float = typer.Option(30.0, help="Seconds of silence before a bridge is dead"),
     checkpoint_timeout: float = typer.Option(600.0, help="Seconds to wait for the cluster"),
-    batch: int = typer.Option(1000, help="Most tasks taken from the mailbox per loop"),
-    task_flush_interval: float = typer.Option(
-        0.0, help="ClusterClient flush period, seconds; 0: send each batch at once"
-    ),
-    task_buffer_size: int = typer.Option(
-        10000, help="ClusterClient: send when this many tasks are buffered"
-    ),
 ):
-    """Run a mailbox bridge in the foreground: take tasks from the mailbox, run them on the
-    cluster, write the results back. SIGTERM / Ctrl-C stop it; unfinished tasks are requeued."""
+    """Run a mailbox bridge in the foreground: take batches of tasks from the mailbox, send
+    them to the cluster, write the results back. SIGTERM / Ctrl-C stop it; unfinished tasks
+    are requeued."""
     import logging
 
     from ensemble_launcher.mailbox import MailboxBridge
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     b = MailboxBridge(
-        _open_mailbox_client(mailbox, checkpoint_dir), checkpoint_dir, node_id=node, consumer=consumer,
-        max_inflight=max_inflight, max_attempts=max_attempts, heartbeat_s=heartbeat,
+        _open_mailbox_client(mailbox, checkpoint_dir), checkpoint_dir, node_id=node,
+        consumer=consumer, max_attempts=max_attempts, heartbeat_s=heartbeat,
         dead_after_s=dead_after, checkpoint_timeout=checkpoint_timeout,
-        batch=batch, task_flush_interval=task_flush_interval, task_buffer_size=task_buffer_size,
     )  # fmt: skip
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: b.stop())

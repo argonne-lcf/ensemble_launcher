@@ -101,17 +101,10 @@ class MailboxConfig(BaseModel):
     url: Optional[str] = None
     dir: str = os.path.join(".el", "mailbox")  # data dir of the server `el start` uses / starts
     result_ttl: float = 7 * 86400  # seconds a finished task's record and result are kept
-    max_inflight: int = 10000  # per bridge: tasks submitted and not yet finished
-    max_attempts: int = 3  # submits per task before it is "lost"
+    max_attempts: int = 3  # sends per task before it is "lost"
     heartbeat_s: float = 10.0  # bridge liveness beat
     dead_after_s: float = 30.0  # a bridge silent this long is dead; its tasks are rerun
     bridge_node_ids: List[str] = Field(default_factory=lambda: ["global"])  # one bridge each
-    batch: int = 1000  # per bridge: most tasks taken from the mailbox per loop
-    # The bridge's ClusterClient. 0: each batch the bridge takes is sent at once (lowest
-    # latency); > 0: tasks are buffered and sent every this many seconds or when
-    # task_buffer_size are waiting (fewer, larger TaskUpdates; higher throughput).
-    task_flush_interval: float = 0.0
-    task_buffer_size: int = 10000
 
 
 class LauncherConfig(BaseModel):

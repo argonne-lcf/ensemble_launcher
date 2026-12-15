@@ -453,13 +453,14 @@ def expand_ensemble(ensemble_name: str, ensemble_info: dict) -> Tuple[List[dict]
         raise ValueError(f"unknown relation {relation!r} (one-to-one or many-to-many)")
 
     rows = []
+    cwd = os.getcwd()  # once: a getcwd per row was a third of `el submit-batch`'s time
     for i, pick in enumerate(picks):
         row = {"ensemble_name": ensemble_name, "index": i}
         for k in scalars:
             row[k] = ensemble[k]
         for k, j in zip(list_options, pick):
             row[k] = ensemble[k][int(j)]
-        rows.append(TaskFactory._set_defaults(row, tuple(list_options)))
+        rows.append(TaskFactory._set_defaults(row, tuple(list_options), cwd))
     return rows, list_options
 
 
@@ -510,13 +511,14 @@ class TaskFactory:
         return unique_str
 
     @staticmethod
-    def _set_defaults(task: dict, list_options: tuple) -> dict:
+    def _set_defaults(task: dict, list_options: tuple, cwd: Optional[str] = None) -> dict:
         task["id"] = TaskFactory._generate_task_id(task, list_options)
 
+        cwd = cwd or os.getcwd()
         if "run_dir" not in task.keys():
-            task["run_dir"] = os.getcwd()
+            task["run_dir"] = cwd
         else:
-            task["run_dir"] = os.path.join(os.getcwd(), task["run_dir"])
+            task["run_dir"] = os.path.join(cwd, task["run_dir"])
 
         if "ppn" not in task.keys():
             task["ppn"] = 1

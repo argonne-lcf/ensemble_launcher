@@ -1,20 +1,24 @@
 """What the mailbox holds, shared by clients, servers and the bridge: task states, ids, the
-record readers get, and a bridge's claims and outcomes. Tasks and results are stored in their
-wire format (`ensemble.encode_task`, `messages.encode_result_row`), so a backend only moves
-bytes. Design: ``ideas/04-mailbox.md``.
+record readers get, and a bridge's claims and outcomes.
+
+Tasks are stored as the frames of the `TaskUpdate` they were put in, one per put (a batch),
+and results as the `IResultBatch` row they came back in (`messages.encode_result_row`), so
+neither the mailbox nor the bridge decodes a task or a result. A task's id is its
+`Task.uid`, as 32 hex characters. Design: ``ideas/04-mailbox.md``.
 """
 
 import enum
-import uuid
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional
+
+import numpy as np
 
 
 class TaskState(str, enum.Enum):
     NEW = "new"  # being created: never stored, only the `from` of a task's first move
+    HELD = "held"  # its batch waits for its dependencies
     QUEUED = "queued"  # waiting for a bridge
-    HELD = "held"  # waiting for its dependencies
-    CLAIMED = "claimed"  # taken by a bridge, not sent to the cluster yet
     SUBMITTED = "submitted"  # sent to the cluster by a bridge
     DONE = "done"
     FAILED = "failed"
@@ -24,11 +28,16 @@ class TaskState(str, enum.Enum):
 
 TERMINAL = frozenset({TaskState.DONE, TaskState.FAILED, TaskState.CANCELLED, TaskState.LOST})
 
+# A state as stored: one byte per task in its batch's state array. 0 is "no task".
+STATE_CODE: Dict[TaskState, int] = {s: i for i, s in enumerate(TaskState)}
+CODE_STATE: Dict[int, TaskState] = {i: s for s, i in STATE_CODE.items()}
+assert max(STATE_CODE.values()) < 16
+
 _S = TaskState
 # The task state machine: from -> the states a task may move to. The only definition of a
 # legal move; the Redis backend's move script is generated from it. Terminal states have no
-# entry: they are final. A move to `queued` goes through `check_dependencies`: it lands in
-# `held` while a dep is unfinished and in `failed` if one did not succeed.
+# entry: they are final. A batch asked to be queued goes through `check_dependencies`: it
+# lands in `held` while a dep is unfinished and in `failed` if one did not succeed.
 TRANSITIONS: Dict[TaskState, FrozenSet[TaskState]] = {
     _S.NEW: frozenset({_S.QUEUED, _S.HELD, _S.FAILED}),  # created (through check_dependencies)
     _S.HELD: frozenset(
@@ -36,32 +45,21 @@ TRANSITIONS: Dict[TaskState, FrozenSet[TaskState]] = {
         | {_S.HELD}  # a dep finished, another is still running: nothing changes
     ),
     _S.QUEUED: frozenset(
-        {_S.CLAIMED, _S.CANCELLED}  # take / cancel
-        | {_S.DONE, _S.FAILED, _S.LOST}  # a released task its node finished anyway
-    ),
-    _S.CLAIMED: frozenset(
-        {_S.SUBMITTED}  # mark_submitted: sent to the cluster
-        | {_S.CLAIMED}  # reclaim of a dead bridge's claim: nothing changes
-        | {_S.QUEUED, _S.CANCELLED}  # release / cancel (it hasn't been sent yet)
-        | {_S.DONE, _S.FAILED, _S.LOST}  # rejected before sending (format, decode, attempts)
+        {_S.SUBMITTED, _S.CANCELLED}  # take (sent right after) / cancel
+        | {_S.FAILED, _S.LOST}  # refused at take: format mismatch / attempts used up
     ),
     _S.SUBMITTED: frozenset(
-        {_S.CLAIMED}  # reclaim: a new bridge will send it again
+        {_S.SUBMITTED}  # reclaim of a dead bridge's entry: sent again
         | {_S.QUEUED}  # release
-        | {_S.DONE, _S.FAILED, _S.LOST}  # complete
+        | {_S.DONE, _S.FAILED, _S.LOST}  # complete (or refused at a reclaim's take)
     ),
 }
 
 
-def new_task_id() -> str:
-    """A new mailbox task id: a random UUID as 32 hex characters (fits a `task_id`)."""
-    return uuid.uuid4().hex
-
-
-def batch_task_ids(batch: str, n: int) -> List[str]:
-    """The ids of a batch's ``n`` tasks, in order: ``{batch}-{i}``. A batch stores no id list;
-    its members follow from its id and size."""
-    return [f"{batch}-{i}" for i in range(n)]
+def new_batch_id() -> str:
+    """A new batch id: 16 random bytes as 32 hex characters, made like a `Task.uid` (the
+    mailbox keeps both raw)."""
+    return os.urandom(16).hex()
 
 
 @dataclass
@@ -86,43 +84,25 @@ class BatchInfo:
 
 @dataclass
 class MailboxRecord:
-    """A task as readers see it. ``meta`` / ``deep`` are its wire record (``deep`` only when
-    asked for); ``success`` / ``result`` its result row once it is terminal."""
+    """A task as readers see it: where it is (``batch``, ``row`` in the batch's TaskUpdate),
+    its state, and its result row (``success`` / ``result``) once it is terminal. The task
+    itself: `MailboxClient.task` / `task_info`."""
 
     id: str
+    batch: str
+    row: int
     state: TaskState
     attempts: int = 0
     submitted_at: Optional[float] = None
     finished_at: Optional[float] = None
-    after: List[str] = field(default_factory=list)
-    meta: Optional[bytes] = None
-    deep: Optional[bytes] = None
+    after: List[str] = field(default_factory=list)  # the batch's dependencies
     success: Optional[bool] = None
     result: Optional[bytes] = None
-    batch: Optional[str] = None
     error: Optional[str] = None  # why it failed without running (cancelled, a dep failed)
 
     @property
     def terminal(self) -> bool:
         return self.state in TERMINAL
-
-    def info(self) -> Dict[str, Any]:
-        """The task's non-deep fields (``task_id``, ``nnodes``, ``ppn``, ...), from ``meta``."""
-        if self.meta is None:
-            return {}
-        from ensemble_launcher.ensemble.ensemble import (
-            META_FIELDS,
-            decode_meta_array,
-            meta_row_values,
-        )
-
-        return dict(zip(META_FIELDS, meta_row_values(decode_meta_array(self.meta), 0)))
-
-    def task(self):
-        """The full `Task` (needs ``deep``; uid all zeros)."""
-        from ensemble_launcher.ensemble.ensemble import decode_task
-
-        return decode_task(bytes(16), self.meta, self.deep)
 
     def to_result(self):
         """The task's `Result` (None until it has one)."""
@@ -138,22 +118,46 @@ class MailboxRecord:
 
 @dataclass(frozen=True)
 class Claim:
-    """A task taken by a bridge: it stays this bridge's until `complete` or `release`."""
+    """A work-queue entry taken by a bridge: its rows that just moved to ``submitted``, to be
+    sent at once. It stays this bridge's until every row is completed or released."""
 
-    id: str
-    entry: str  # the work-queue entry that handed it out (acked on complete / release)
-    meta: bytes
-    deep: bytes
-    attempts: int  # submits before this one
-    fmt: str  # TASK_FORMAT of the producer
+    entry: str  # the work-queue entry (acked once none of its rows is out any more)
+    batch: str
+    frames: List[bytes]  # the batch's TaskUpdate, as put
+    rows: Optional[np.ndarray]  # rows to send; None: all ``n`` (send ``frames`` as they are)
+    n: int  # tasks in the batch
+
+    def frames_to_send(self) -> List[bytes]:
+        """``frames``, or only ``rows`` of them (`TaskUpdate.select`: no task is decoded)."""
+        if self.rows is None:
+            return self.frames
+        from ensemble_launcher.comm.messages import TaskUpdate
+
+        return TaskUpdate.from_byte_array(self.frames).select(self.rows).to_byte_array()
+
+    def uids(self) -> List[bytes]:
+        """The uids of the rows to send, in order."""
+        col = self.frames[2]  # TaskUpdate frames: header, record, uids, ...
+        rows = range(self.n) if self.rows is None else self.rows
+        return [bytes(col[r * 16 : r * 16 + 16]) for r in rows]
 
 
 @dataclass(frozen=True)
 class Outcome:
-    """How a claimed task ended: ``state`` is DONE, FAILED or LOST; ``success`` / ``payload``
-    its result row (`encode_result_row`)."""
+    """How one submitted task ended: ``state`` DONE, FAILED or LOST; ``success`` /
+    ``payload`` its result row as it came back. ``entry``: set on the last outcome of an
+    entry, so the entry is acked with it."""
 
-    claim: Claim
+    batch: str
+    row: int
     state: TaskState
     success: bool
     payload: bytes
+    entry: Optional[str] = None
+
+
+def info_dict(meta_values: tuple) -> Dict[str, Any]:
+    """``{field: value}`` of a task's metadata record (``task_id``, ``nnodes``, ...)."""
+    from ensemble_launcher.ensemble.ensemble import META_FIELDS
+
+    return dict(zip(META_FIELDS, meta_values))

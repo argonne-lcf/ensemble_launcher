@@ -12,7 +12,6 @@ import pytest
 from typer.testing import CliRunner
 
 from ensemble_launcher.cli import el
-from ensemble_launcher.ensemble.ensemble import encode_task
 from ensemble_launcher.mailbox import create_mailbox_client, create_mailbox_server
 from ensemble_launcher.orchestrator import make_task
 
@@ -42,7 +41,7 @@ def test_start_is_idempotent_and_restart_keeps_url_and_tasks(server):
     assert os.stat(os.path.join(server.dir, "server.json")).st_mode & 0o777 == 0o600
 
     with create_mailbox_client(info.url) as mb:
-        (tid,) = mb.put([encode_task(make_task("echo", args=("hi",)))])
+        _, (tid,) = mb.put_tasks([make_task("echo", args=("hi",))])
 
     assert server.stop()
     assert server.status() is None and not server.stop()

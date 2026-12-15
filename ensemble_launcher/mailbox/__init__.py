@@ -1,10 +1,13 @@
-"""Persistent mailbox in front of `ClusterClient`: the CLI puts tasks, a `MailboxBridge` runs
-them on the cluster and writes results back. Design: ``ideas/04-mailbox.md``."""
+"""Persistent mailbox in front of a cluster node: the CLI puts tasks (as `TaskUpdate` frames),
+a `MailboxBridge` sends them to the cluster and writes results back. Design:
+``ideas/04-mailbox.md``."""
 
 from .bridge import MailboxBridge
 from .client import MailboxClient
 from .registry import create_mailbox_client, create_mailbox_server, mailbox_registry
 from .schema import (
+    CODE_STATE,
+    STATE_CODE,
     TERMINAL,
     TRANSITIONS,
     BatchInfo,
@@ -12,12 +15,13 @@ from .schema import (
     MailboxRecord,
     Outcome,
     TaskState,
-    batch_task_ids,
-    new_task_id,
+    new_batch_id,
 )
 from .server import MailboxServer, ServerInfo
 
 __all__ = [
+    "CODE_STATE",
+    "STATE_CODE",
     "TERMINAL",
     "TRANSITIONS",
     "BatchInfo",
@@ -29,9 +33,8 @@ __all__ = [
     "Outcome",
     "ServerInfo",
     "TaskState",
-    "batch_task_ids",
     "create_mailbox_client",
     "create_mailbox_server",
     "mailbox_registry",
-    "new_task_id",
+    "new_batch_id",
 ]

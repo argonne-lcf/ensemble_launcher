@@ -6,10 +6,10 @@ Three parts (``--part``, default all):
 - ``ops``  the mailbox client against a local ``redis-server`` (started here, append-only
            file on, as `el mailbox start` runs it), no cluster:
            * put           tasks/s for batches of 1 / 100 / 1000
-           * take+complete tasks/s a bridge could move per batch size (take, mark_submitted,
-                           complete; no cluster in between)
-           * round trip    one task: put -> take -> mark_submitted -> complete -> wait,
-                           latency per step (p50 / p99)
+           * take+complete tasks/s a bridge could move, per batch size (take, complete; no
+                           cluster in between)
+           * round trip    one task: put -> take -> complete -> wait, latency per step
+                           (p50 / p99)
            * wake          how long `wait` takes to return after `complete` rang the doorbell
 - ``e2e``  a local cluster worker (``--ncpus``, ``--result-flush``: its
            ``result_flush_interval``, default 0) and no-op tasks:
@@ -39,14 +39,14 @@ import threading
 import time
 import uuid
 
-from ensemble_launcher.comm.messages import Result, encode_result_row
-from ensemble_launcher.ensemble.ensemble import encode_task
+from ensemble_launcher.comm.messages import Result, TaskUpdate, encode_result_row
 from ensemble_launcher.mailbox import (
     MailboxBridge,
     Outcome,
     TaskState,
     create_mailbox_client,
     create_mailbox_server,
+    new_batch_id,
 )
 from ensemble_launcher.orchestrator import ClusterClient, make_task
 
@@ -75,9 +75,26 @@ def fresh_client(url):
     return create_mailbox_client(url)
 
 
-def done_outcomes(claims):
-    row = encode_result_row(Result(task_id="t", success=True, data=None))
-    return [Outcome(c, TaskState.DONE, *row) for c in claims]
+def done_outcomes(claim):
+    """Every row of a claim done, its entry acked with the last."""
+    ok, payload = encode_result_row(Result(task_id="t", success=True, data=None))
+    rows = range(claim.n) if claim.rows is None else [int(r) for r in claim.rows]
+    return [Outcome(claim.batch, r, TaskState.DONE, ok, payload,
+                    claim.entry if i == len(rows) - 1 else None) for i, r in enumerate(rows)]  # fmt: skip
+
+
+def frames_for(n):
+    """The frames of a batch of n no-op tasks, each put with fresh uids (as `Task` makes
+    them) without building n tasks per put."""
+    frames = TaskUpdate.from_tasks([make_task(noop) for _ in range(n)]).to_byte_array()
+    frames = [bytes(f) for f in frames]
+
+    def fresh():
+        out = list(frames)
+        out[2] = os.urandom(16 * n)
+        return out
+
+    return fresh
 
 
 def start_worker(ckpt_dir: str, ncpus: int, result_flush_interval: float) -> mp.Process:
@@ -110,51 +127,51 @@ def start_worker(ckpt_dir: str, ncpus: int, result_flush_interval: float) -> mp.
 
 
 def bench_ops(url, ntasks, nround):
-    task = encode_task(make_task(noop))
     print(f"\n== ops: mailbox client alone ({ntasks} tasks per row) ==")
 
     for batch in (1, 100, 1000):
+        fresh = frames_for(batch)
         mb = fresh_client(url)
         t0 = time.perf_counter()
-        for i in range(0, ntasks, batch):
-            mb.put([task] * min(batch, ntasks - i))
+        for _ in range(0, ntasks, batch):
+            mb.put(fresh(), new_batch_id())
         dt = time.perf_counter() - t0
         print(f"put            batch {batch:5d}: {ntasks / dt:10.0f} tasks/s")
         mb.close()
 
     for batch in (1, 100, 1000):
+        fresh = frames_for(batch)
         mb = fresh_client(url)
-        for i in range(0, ntasks, 1000):
-            mb.put([task] * min(1000, ntasks - i))
+        for _ in range(0, ntasks, batch):
+            mb.put(fresh(), new_batch_id())
         moved = 0
         t0 = time.perf_counter()
         while moved < ntasks:
-            claims = mb.take("bench", batch, 0.0)
-            if not claims:
+            claim = mb.take("bench", 0.0, 3)
+            if claim is None:
                 break
-            mb.mark_submitted(claims)
-            mb.complete(done_outcomes(claims))
-            moved += len(claims)
+            outcomes = done_outcomes(claim)
+            mb.complete(outcomes)
+            moved += len(outcomes)
         dt = time.perf_counter() - t0
         print(f"take+complete  batch {batch:5d}: {moved / dt:10.0f} tasks/s")
         mb.close()
 
+    fresh = frames_for(1)
     mb = fresh_client(url)
-    steps = {k: [] for k in ("put", "take", "mark_submitted", "complete", "wait", "total")}
+    steps = {k: [] for k in ("put", "take", "complete", "wait", "total")}
     for _ in range(nround):
         t0 = time.perf_counter()
-        (tid,) = mb.put([task])
+        (tid,) = mb.put(fresh(), new_batch_id())
         t1 = time.perf_counter()
-        claims = mb.take("bench", 1, 1.0)
+        claim = mb.take("bench", 1.0, 3)
         t2 = time.perf_counter()
-        mb.mark_submitted(claims)
+        mb.complete(done_outcomes(claim))
         t3 = time.perf_counter()
-        mb.complete(done_outcomes(claims))
-        t4 = time.perf_counter()
         mb.wait([tid], timeout=5)
-        t5 = time.perf_counter()
-        for k, a, b in (("put", t0, t1), ("take", t1, t2), ("mark_submitted", t2, t3),
-                        ("complete", t3, t4), ("wait", t4, t5), ("total", t0, t5)):  # fmt: skip
+        t4 = time.perf_counter()
+        for k, a, b in (("put", t0, t1), ("take", t1, t2), ("complete", t2, t3),
+                        ("wait", t3, t4), ("total", t0, t4)):  # fmt: skip
             steps[k].append(b - a)
     print(f"round trip, one task ({nround} times):")
     for k, xs in steps.items():
@@ -162,8 +179,8 @@ def bench_ops(url, ntasks, nround):
 
     wake = []
     for _ in range(nround):
-        (tid,) = mb.put([task])
-        claims = mb.take("bench", 1, 1.0)
+        (tid,) = mb.put(fresh(), new_batch_id())
+        claim = mb.take("bench", 1.0, 3)
         returned = threading.Event()
         box = {}
 
@@ -176,7 +193,7 @@ def bench_ops(url, ntasks, nround):
         th.start()
         time.sleep(0.005)  # the waiter is blocked in BLPOP by now
         t0 = time.perf_counter()
-        mb.complete(done_outcomes(claims))
+        mb.complete(done_outcomes(claim))
         returned.wait(5)
         th.join()
         wake.append(box["t"] - t0)
@@ -186,7 +203,6 @@ def bench_ops(url, ntasks, nround):
 
 def bench_e2e(url, ckpt, ntasks, nlat, block_s):
     print(f"\n== e2e: local worker, no-op tasks (bridge block_s={block_s}) ==")
-    task = make_task(noop)
 
     with ClusterClient(checkpoint_dir=ckpt, node_id="bench") as client:
         client.submit_batch([make_task(noop)]).pop().result(timeout=60)  # warm up
@@ -213,19 +229,19 @@ def bench_e2e(url, ckpt, ntasks, nlat, block_s):
     th.start()
     assert bridge.started.wait(60), "bridge did not start"
     try:
-        enc = encode_task(task)
-        mb.wait(mb.put([enc]), timeout=60)  # warm up
+        mb.wait(mb.put_tasks([make_task(noop)])[1], timeout=60)  # warm up
         lat = []
         for _ in range(nlat):
             t0 = time.perf_counter()
-            mb.wait(mb.put([enc]), timeout=60)
+            mb.wait(mb.put_tasks([make_task(noop)])[1], timeout=60)
             lat.append(time.perf_counter() - t0)
         print(f"latency    mailbox (put+wait)            {ms(lat)}")
+        tasks = [make_task(noop) for _ in range(ntasks)]
         t0 = time.perf_counter()
-        ids = mb.put([enc] * ntasks)
-        recs = mb.wait(ids, timeout=600)
+        batch, _ = mb.put_tasks(tasks)
+        info = mb.wait_batch(batch, timeout=600)
         dt = time.perf_counter() - t0
-        ok = sum(r is not None and r.state == TaskState.DONE for r in recs)
+        ok = info.counts.get(TaskState.DONE, 0)
         print(f"throughput mailbox, {ntasks} tasks             {ntasks / dt:10.0f} tasks/s "
               f"({ok} done)")  # fmt: skip
     finally:

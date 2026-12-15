@@ -10,7 +10,7 @@ from concurrent.futures import wait as wait_futures
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
 from ensemble_launcher.checkpointing import CommCheckpointData
-from ensemble_launcher.comm import AsyncCommState, transport_registry
+from ensemble_launcher.comm import AsyncCommState, AsyncConnection, transport_registry
 from ensemble_launcher.comm.messages import Message, Result, TaskUpdate
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.logging import setup_logger
@@ -46,7 +46,8 @@ def make_task(
     if isinstance(executable, Task):
         return executable
     if callable(executable) or isinstance(executable, str):
-        task_fields.setdefault("task_id", uuid.uuid4().hex)  # 32 chars: fits META_DTYPE
+        if "task_id" not in task_fields:  # not setdefault: it would make one every call
+            task_fields["task_id"] = uuid.uuid4().hex  # 32 chars: fits META_DTYPE
         return Task(
             nnodes=nnodes,
             ppn=ppn,
@@ -180,6 +181,31 @@ class ClusterClient:
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._start_error: Optional[BaseException] = None
+
+    @property
+    def connection(self) -> AsyncConnection:
+        """The connection to the node, not opened. For a caller that sends `TaskUpdate`
+        frames and reads result batches itself (`MailboxBridge`) instead of `start()`ing
+        this client: then open, use and close it on your own loop."""
+        return self._conn
+
+    @property
+    def node_id(self) -> str:
+        """The node this client connects to (``"global"`` resolved)."""
+        return self._node_id
+
+    @property
+    def req_res(self) -> bool:
+        """Whether the node ACKs messages (sends can then be retried)."""
+        return self._req_res
+
+    @property
+    def send_retries(self) -> int:
+        return self._send_retries
+
+    @property
+    def send_timeout(self) -> float:
+        return self._send_timeout
 
     # ------------------------------------------------------------------
     # Lifecycle

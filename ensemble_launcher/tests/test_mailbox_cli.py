@@ -106,14 +106,25 @@ def test_submit_rejects_unknown_dependency_and_bad_env(served):
 
 
 def _batch(*args):
+    """Submit a batch: el submit-batch prints only its id."""
     r = _el("submit-batch", *args)
     assert r.exit_code == 0, r.output
-    return r.stdout.split()
+    (batch,) = r.stdout.split()
+    return batch
+
+
+def _task_ids(batch):
+    """The batch's task ids, in submit order (from el ls --batch)."""
+    r = _el("ls", "--batch", batch, "--limit", "1000000")
+    assert r.exit_code == 0, r.output
+    return [line.split()[0] for line in r.stdout.splitlines()[1:]]
 
 
 def test_submit_batch_wait_status_ls(served):
-    batch, *ids = _batch("--ids", "--param", "x=1,2,3", "--name", "echo-{x}", "--", "echo", "{x}")
-    assert ids == [f"{batch}-{i}" for i in range(3)]
+    batch = _batch("--param", "x=1,2,3", "--name", "echo-{x}", "--", "echo", "{x}")
+    ids = _task_ids(batch)
+    assert len(ids) == 3 and len(set(ids)) == 3  # task ids: their uids
+    assert all(len(i) == 32 and int(i, 16) >= 0 for i in ids + [batch])
 
     r = _el("wait", "--batch", batch, "--timeout", "60")
     assert r.exit_code == 0, r.output
@@ -130,10 +141,10 @@ def test_submit_batch_wait_status_ls(served):
 
 
 def test_submit_batch_relations(served):
-    _, *ids = _batch("--ids", "--relation", "one-to-one", "-p", "a=1,2", "-p", "b=x,y", "--",
-                     "echo", "{a}{b}")  # fmt: skip
+    ids = _task_ids(_batch("--relation", "one-to-one", "-p", "a=1,2", "-p", "b=x,y", "--",
+                           "echo", "{a}{b}"))  # fmt: skip
     assert len(ids) == 2
-    _, *ids = _batch("--ids", "-p", "a=1,2", "-p", "b=x,y", "--", "echo", "{a}{b}")
+    ids = _task_ids(_batch("-p", "a=1,2", "-p", "b=x,y", "--", "echo", "{a}{b}"))
     assert len(ids) == 4
     assert _el("wait", *ids, "--timeout", "60").exit_code == 0
     assert [_el("result", i).stdout for i in ids] == ["1x\n", "1y\n", "2x\n", "2y\n"]
@@ -152,7 +163,7 @@ def test_submit_batch_bad_input(served):
 
 def test_cancel_batch(served):
     s = _el("submit", "--", "sleep", "30").stdout.strip()
-    batch = _batch("--after", s, "-p", "x=1,2,3", "--", "echo", "{x}")[0]
+    batch = _batch("--after", s, "-p", "x=1,2,3", "--", "echo", "{x}")
     r = _el("cancel", "--batch", batch)
     assert r.exit_code == 0 and r.stdout.strip() == "cancelled 3 of 3"
     r = _el("wait", "--batch", batch, "--timeout", "5")
@@ -160,14 +171,32 @@ def test_cancel_batch(served):
     _el("cancel", s)
 
 
+def test_after_batch(served):
+    """--after takes a batch id: the dependent runs once every task of the batch is done,
+    and fails if one of them didn't succeed."""
+    first = _batch("-p", "x=1,2", "--", "echo", "{x}")
+    then = _el("submit", "--after", first, "--", "echo", "then").stdout.strip()
+    r = _el("wait", then, "--timeout", "60")
+    assert r.exit_code == 0, r.output
+    assert _el("result", then).stdout == "then\n"
+    rec = json.loads(_el("status", "--json", then).stdout)[0]
+    assert rec["after"] == [first]
+
+    bad = _batch("-p", "x=0,1", "--", "sh", "-c", "exit {x}")  # the second task fails
+    dep = _batch("--after", bad, "-p", "y=1,2", "--", "echo", "{y}")
+    r = _el("wait", "--batch", dep, "--timeout", "60")
+    assert r.exit_code == 1 and r.stdout.strip() == "2 tasks: 2 failed"
+
+
 def test_submit_batch_from_file(served, tmp_path):
     (tmp_path / "ens.json").write_text(json.dumps({"ensembles": {"sweep": {
         "nnodes": 1, "relation": "many-to-many", "cmd_template": "echo {a} {b}",
         "a": [1, 2], "b": ["x", "y"]}}}))  # fmt: skip
-    batch = _batch("-f", "ens.json")[0]
+    batch = _batch("-f", "ens.json")
+    ids = _task_ids(batch)
     r = _el("wait", "--batch", batch, "--timeout", "60")
     assert r.exit_code == 0 and r.stdout.strip() == "4 tasks: 4 done"
-    assert _el("result", f"{batch}-3").stdout == "2 y\n"
+    assert _el("result", ids[3]).stdout == "2 y\n"
     # el submit -f is unchanged: one id per line
     r = _el("submit", "-f", "ens.json")
     assert r.exit_code == 0 and len(r.stdout.split()) == 4
@@ -195,7 +224,8 @@ def test_call_function(served):
 
 
 def test_call_batch(served):
-    batch, *ids = _batch("--ids", "--call", "math:pow", "-p", "x=1,2,3", "--", "{x}", "2")
+    batch = _batch("--call", "math:pow", "-p", "x=1,2,3", "--", "{x}", "2")
+    ids = _task_ids(batch)
     assert _el("wait", "--batch", batch, "--timeout", "60").exit_code == 0
     assert [_el("result", i).stdout.strip() for i in ids] == ["1.0", "4.0", "9.0"]
 
