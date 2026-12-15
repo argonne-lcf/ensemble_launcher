@@ -39,10 +39,13 @@ import threading
 import time
 import uuid
 
+import numpy as np
+
 from ensemble_launcher.comm.messages import Result, TaskUpdate, encode_result_row
 from ensemble_launcher.mailbox import (
+    STATE_CODE,
     MailboxBridge,
-    Outcome,
+    ResultChunk,
     TaskState,
     create_mailbox_client,
     create_mailbox_server,
@@ -75,12 +78,13 @@ def fresh_client(url):
     return create_mailbox_client(url)
 
 
-def done_outcomes(claim):
-    """Every row of a claim done, its entry acked with the last."""
-    ok, payload = encode_result_row(Result(task_id="t", success=True, data=None))
-    rows = range(claim.n) if claim.rows is None else [int(r) for r in claim.rows]
-    return [Outcome(claim.batch, r, TaskState.DONE, ok, payload,
-                    claim.entry if i == len(rows) - 1 else None) for i, r in enumerate(rows)]  # fmt: skip
+def done_results(claim):
+    """Every row of a claim done, as one chunk acking its entry."""
+    _, payload = encode_result_row(Result(task_id="t", success=True, data=None))
+    rows = np.arange(claim.n) if claim.rows is None else np.asarray(claim.rows, dtype=np.int64)
+    n = len(rows)
+    return [ResultChunk(claim.batch, rows, bytes([STATE_CODE[TaskState.DONE]]) * n, payload * n,
+                        np.arange(n + 1, dtype=np.int64) * len(payload), [claim.entry])]  # fmt: skip
 
 
 def frames_for(n):
@@ -150,9 +154,9 @@ def bench_ops(url, ntasks, nround):
             claim = mb.take("bench", 0.0, 3)
             if claim is None:
                 break
-            outcomes = done_outcomes(claim)
-            mb.complete(outcomes)
-            moved += len(outcomes)
+            results = done_results(claim)
+            mb.complete(results)
+            moved += len(results[0].rows)
         dt = time.perf_counter() - t0
         print(f"take+complete  batch {batch:5d}: {moved / dt:10.0f} tasks/s")
         mb.close()
@@ -162,13 +166,13 @@ def bench_ops(url, ntasks, nround):
     steps = {k: [] for k in ("put", "take", "complete", "wait", "total")}
     for _ in range(nround):
         t0 = time.perf_counter()
-        (tid,) = mb.put(fresh(), new_batch_id())
+        tid = mb.put(fresh(), new_batch_id())
         t1 = time.perf_counter()
         claim = mb.take("bench", 1.0, 3)
         t2 = time.perf_counter()
-        mb.complete(done_outcomes(claim))
+        mb.complete(done_results(claim))
         t3 = time.perf_counter()
-        mb.wait([tid], timeout=5)
+        mb.wait(tid, timeout=5)
         t4 = time.perf_counter()
         for k, a, b in (("put", t0, t1), ("take", t1, t2), ("complete", t2, t3),
                         ("wait", t3, t4), ("total", t0, t4)):  # fmt: skip
@@ -179,13 +183,13 @@ def bench_ops(url, ntasks, nround):
 
     wake = []
     for _ in range(nround):
-        (tid,) = mb.put(fresh(), new_batch_id())
+        tid = mb.put(fresh(), new_batch_id())
         claim = mb.take("bench", 1.0, 3)
         returned = threading.Event()
         box = {}
 
         def waiter(tid=tid, box=box, returned=returned):
-            mb.wait([tid], timeout=5)
+            mb.wait(tid, timeout=5)
             box["t"] = time.perf_counter()
             returned.set()
 
@@ -193,7 +197,7 @@ def bench_ops(url, ntasks, nround):
         th.start()
         time.sleep(0.005)  # the waiter is blocked in BLPOP by now
         t0 = time.perf_counter()
-        mb.complete(done_outcomes(claim))
+        mb.complete(done_results(claim))
         returned.wait(5)
         th.join()
         wake.append(box["t"] - t0)
@@ -229,17 +233,17 @@ def bench_e2e(url, ckpt, ntasks, nlat, block_s):
     th.start()
     assert bridge.started.wait(60), "bridge did not start"
     try:
-        mb.wait(mb.put_tasks([make_task(noop)])[1], timeout=60)  # warm up
+        mb.wait(mb.put_tasks([make_task(noop)]), timeout=60)  # warm up
         lat = []
         for _ in range(nlat):
             t0 = time.perf_counter()
-            mb.wait(mb.put_tasks([make_task(noop)])[1], timeout=60)
+            mb.wait(mb.put_tasks([make_task(noop)]), timeout=60)
             lat.append(time.perf_counter() - t0)
         print(f"latency    mailbox (put+wait)            {ms(lat)}")
         tasks = [make_task(noop) for _ in range(ntasks)]
         t0 = time.perf_counter()
-        batch, _ = mb.put_tasks(tasks)
-        info = mb.wait_batch(batch, timeout=600)
+        batch = mb.put_tasks(tasks)
+        info = mb.wait(batch, timeout=600)
         dt = time.perf_counter() - t0
         ok = info.counts.get(TaskState.DONE, 0)
         print(f"throughput mailbox, {ntasks} tasks             {ntasks / dt:10.0f} tasks/s "

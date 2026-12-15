@@ -10,7 +10,8 @@ or result decoding is used.
 Threads:
 
 - the caller's (`run`): heartbeat and reclaim timers, then `take` one entry, send it, repeat
-- the result thread: received result batches -> `complete`; peer loss -> `release`
+- the result thread: received result batches, split per mailbox batch -> `complete`;
+  peer loss -> `release`
 - the loop thread: the connection (open, receive, send, peer events) on an asyncio loop
 
 Mailbox I/O happens only on the first two, never on the loop.
@@ -24,12 +25,15 @@ import queue
 import socket
 import threading
 import time
+from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
+
+import numpy as np
 
 from ensemble_launcher.comm import blob
 from ensemble_launcher.comm.messages import IResultBatch, Message
 from ensemble_launcher.mailbox.client.base import MailboxClient
-from ensemble_launcher.mailbox.schema import Claim, Outcome, TaskState
+from ensemble_launcher.mailbox.schema import STATE_CODE, Claim, ResultChunk, TaskState
 
 logger = logging.getLogger(__name__)
 
@@ -291,33 +295,46 @@ class MailboxBridge:
         with self._lock:
             return [self._pop_entry(e) for e in list(self._inflight_entry)]
 
-    def _on_results(self, frames: list, outcomes: List[Outcome]) -> None:
-        """One received message -> outcomes. A result for a task not in flight is dropped:
-        that only happens after this bridge was wrongly counted dead or released the task
-        (a send that timed out but got through, results on the wire when the node was
-        declared lost). The task runs again elsewhere: at-least-once."""
+    def _on_results(self, frames: list, chunks: List[ResultChunk]) -> None:
+        """One received message -> a `ResultChunk` per mailbox batch it has rows of, its
+        result rows selected as they are (nothing decoded). A result for a task not in
+        flight is dropped: that only happens after this bridge was wrongly counted dead or
+        released the task (a send that timed out but got through, results on the wire when
+        the node was declared lost). The task runs again elsewhere: at-least-once."""
         msg: IResultBatch = Message.from_byte_array(frames[1:])  # frames[0]: the sender
+        ok = np.frombuffer(bytes(msg._success), dtype=np.uint8)
+        # batch -> ([indices in msg], [rows], [entries finished])
+        parts: Dict[str, Tuple[List[int], List[int], List[str]]] = defaultdict(lambda: ([], [], []))
         with self._lock:
-            for i, (uid, ok) in enumerate(msg.rows()):
+            for i, uid in enumerate(msg.uids()):
                 entry = self._inflight_uid.pop(uid, None)
                 if entry is None:
                     self.dropped_results += 1
                     continue
                 batch, left = self._inflight_entry[entry]
-                row = left.pop(uid)
-                last = not left
-                if last:
+                idx, rows, acks = parts[batch]
+                idx.append(i)
+                rows.append(left.pop(uid))
+                if not left:
                     del self._inflight_entry[entry]
-                payload = bytes(blob.record(msg._payload, msg._payload_off, i))
-                outcomes.append(Outcome(batch, row, TaskState.DONE if ok else TaskState.FAILED,
-                                        ok, payload, entry if last else None))  # fmt: skip
+                    acks.append(entry)
+        done, failed = STATE_CODE[TaskState.DONE], STATE_CODE[TaskState.FAILED]
+        for batch, (idx, rows, acks) in parts.items():
+            if len(idx) == msg.nresults:  # the whole message: no copy
+                part = msg
+            else:
+                part = msg.select(idx)
+            states = np.where(ok[idx] != 0, done, failed).astype(np.uint8).tobytes()
+            chunks.append(ResultChunk(batch, np.asarray(rows, dtype=np.int64), states,
+                                      bytes(part._payload),
+                                      np.asarray(part._payload_off, dtype=np.int64), acks))  # fmt: skip
 
     def _result_loop(self) -> None:
-        outcomes: List[Outcome] = []
+        chunks: List[ResultChunk] = []
         releases: List[Tuple[str, str, List[int]]] = []
         done = False  # stop asked: write what is left, then exit
         backoff, failures = 0.5, 0
-        while not done or outcomes or releases:
+        while not done or chunks or releases:
             items = []
             if not done:
                 try:
@@ -332,11 +349,11 @@ class MailboxBridge:
                 elif it is _LOST:
                     releases.extend(self._take_all_inflight())
                 else:
-                    self._on_results(it, outcomes)
+                    self._on_results(it, chunks)
             try:
-                if outcomes:
-                    self.mailbox_client.complete(outcomes)
-                    outcomes = []
+                if chunks:
+                    self.mailbox_client.complete(chunks)
+                    chunks = []
                 if releases:
                     self.mailbox_client.release(releases)
                     releases = []
@@ -344,7 +361,7 @@ class MailboxBridge:
             except Exception as e:
                 failures += 1
                 if done and failures >= 3:
-                    logger.error(f"Bridge {self.consumer}: giving up on {len(outcomes)} results "
+                    logger.error(f"Bridge {self.consumer}: giving up on {len(chunks)} result chunks "
                                  f"and {len(releases)} releases: {e!r}")  # fmt: skip
                     return
                 logger.warning(f"Bridge {self.consumer}: writing results failed: {e!r}; "

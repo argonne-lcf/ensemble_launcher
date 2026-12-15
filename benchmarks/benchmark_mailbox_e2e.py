@@ -1,9 +1,11 @@
-"""The submit path, timed end to end: put a batch in the mailbox (Redis) -> ``el bridge``
-(its own process) -> a cluster node. Tasks are never run.
+"""A batch's round trip, timed end to end: put it in the mailbox (Redis) -> ``el bridge``
+(its own process) -> a cluster node -> results back through the bridge into the mailbox ->
+a reader reading them. Tasks are never run.
 
-The node is a sink: a cluster-mode worker whose client ``TaskUpdate`` handler only counts the
-rows it received (``INCRBY`` on a key in the mailbox's Redis) and drops them -- nothing is
-scheduled, run, or sent back.
+The node is an echo: a cluster-mode worker whose client ``TaskUpdate`` handler counts the
+rows it received (``INCRBY`` on a key in the mailbox's Redis) and returns the tasks at once,
+as one ``IResultBatch`` with a success (result ``None``) per task -- nothing is scheduled or
+run.
 
 The tasks are built first, untimed, as ``el submit-batch`` builds them (its own
 ``_batch_tasks``: ensemble expansion and one ``Task`` each). Per batch size N, from just
@@ -15,11 +17,16 @@ before the put:
                  claimed): the bridge has taken all of them. Both versions mark this before
                  sending, so it is *not* delivery
 - ``received``   the node has decoded all N tasks (the sink's counter reaches N)
+- ``completed``  all N tasks are ``done`` in the mailbox: the results came back to the bridge
+                 and it wrote them (``complete``)
+- ``results``    after ``completed``, on its own clock: a reader reads all N results back
+                 (``results``, then ``result(i)`` each: decoded), as ``el result`` does
 
 The tasks are what ``el submit-batch --call builtins:int -p i=linspace(0,N-1,N) -- {i}``
-makes. Polling every ``--poll-ms`` gives ``submitted`` / ``received``.
+makes. Polling every ``--poll-ms`` gives ``submitted`` / ``received`` / ``completed``.
 
-It works with either mailbox version (old: `encode_task` + `put`), so it times the code it is
+The way in works with either mailbox version (old: `encode_task` + `put`); ``completed`` and
+``results`` need the batch-only mailbox (``results(batch)``). It times the code it is
 run with. To time another checkout, put it first on ``PYTHONPATH`` and run from a directory
 outside the repo (see ``--help``); the worker and the bridge are started as child processes
 and inherit it. The old code's bridge needs ``--bridge-args "--max-inflight 2000000"``.
@@ -50,15 +57,22 @@ _RECV_KEY = "bench:received"  # the sink's row counter, in the mailbox's Redis
 
 
 def _sink_class():
+    import asyncio
+
+    from ensemble_launcher.comm import blob
+    from ensemble_launcher.comm.messages import IResultBatch, Result, encode_result_row
     from ensemble_launcher.orchestrator import AsyncWorker
 
     class SinkWorker(AsyncWorker):
-        """Counts the task rows clients send and drops them: nothing runs."""
+        """Counts the task rows clients send and returns them at once as successes: nothing
+        runs."""
 
         def __init__(self, *args, redis_url: str, **kwargs):
             super().__init__(*args, **kwargs)
             self._bench_redis_url = redis_url
             self._bench_redis = None
+            self._bench_sends = set()  # reply sends in progress (kept from the GC)
+            self._bench_row = encode_result_row(Result(data=None))[1]  # every reply row
 
         def _update_tasks(self, taskupdate, client_id=None):
             if client_id is None:  # from the parent (none in cluster mode): keep it
@@ -68,6 +82,18 @@ def _sink_class():
 
                 self._bench_redis = redis.Redis.from_url(self._bench_redis_url)
             self._bench_redis.incrby(_RECV_KEY, taskupdate.ntasks)
+            # The reply, built from columns: the update's uids, a success and the same
+            # payload row per task.
+            n = taskupdate.ntasks
+            reply = IResultBatch()
+            reply._uids = bytes(taskupdate._uids)
+            reply._success = b"\x01" * n
+            reply._payload = self._bench_row * n
+            reply._payload_off = blob.offsets_from_lengths([len(self._bench_row)] * n)
+            send = asyncio.ensure_future(self._send_result_batch(
+                client_id, reply, retries=self._config.send_retries))  # fmt: skip
+            self._bench_sends.add(send)
+            send.add_done_callback(self._bench_sends.discard)
             return {}, {}
 
     return SinkWorker
@@ -125,6 +151,14 @@ def counts(info) -> dict:
     return {s.value: c for s, c in info.counts.items()}
 
 
+def read_results(mb, batch: str, n: int) -> None:
+    """Read every task's result back, as ``el result`` does; all must have succeeded."""
+    res = mb.results(batch)
+    bad = [i for i in range(n) if not res.result(i).success]
+    if len(res) != n or bad:
+        raise RuntimeError(f"{batch}: {len(res)} results, {len(bad)} not a success")
+
+
 def run_once(url: str, n: int, poll_s: float, timeout: float) -> dict:
     import redis
 
@@ -135,26 +169,33 @@ def run_once(url: str, n: int, poll_s: float, timeout: float) -> dict:
     t0 = time.perf_counter()
     put(mb)
     t_put = time.perf_counter() - t0
-    t_sub = t_recv = None
-    while t_sub is None or t_recv is None:
+    t_sub = t_recv = t_done = None
+    while t_done is None:
         now = time.perf_counter() - t0
-        if t_sub is None:
-            info = mb.batch_status(batch)
+        if t_sub is None or t_done is None:
+            info = mb.status(batch)
             c = counts(info)
-            if sum(c.get(s, 0) for s in _WAITING) == 0:
-                t_sub = now
-            elif c.get(TaskState.FAILED.value, 0) or c.get(TaskState.LOST.value, 0):
+            if c.get(TaskState.FAILED.value, 0) or c.get(TaskState.LOST.value, 0):
                 raise RuntimeError(f"N={n}: {info.summary()}")
+            if t_sub is None and sum(c.get(s, 0) for s in _WAITING) == 0:
+                t_sub = now
+            if c.get(TaskState.DONE.value, 0) >= n:
+                t_sub = t_sub or now
+                t_done = now
         if t_recv is None and int(r.get(_RECV_KEY) or 0) >= n:
             t_recv = now
         if now > timeout:
-            raise TimeoutError(
-                f"N={n}: not received after {timeout}s: {mb.batch_status(batch).summary()}"
-            )
-        time.sleep(poll_s)
+            raise TimeoutError(f"N={n}: not done after {timeout}s: {mb.status(batch).summary()}")
+        if t_done is None:
+            time.sleep(poll_s)
+    t_recv = t_recv if t_recv is not None else t_done  # done implies received
+    t1 = time.perf_counter()
+    read_results(mb, batch, n)
+    t_res = time.perf_counter() - t1
     mb.close()
     r.close()
-    return {"put": t_put, "submitted": t_sub, "received": t_recv}
+    return {"put": t_put, "submitted": t_sub, "received": t_recv, "completed": t_done,
+            "results": t_res}  # fmt: skip
 
 
 def fmt_s(s: float) -> str:
@@ -201,6 +242,10 @@ def main():
             print(f"{n:>10,} | put {fmt_s(med['put'])} | submitted {fmt_s(med['submitted'])} "
                   f"| received {fmt_s(med['received'])} {n / med['received']:10,.0f} tasks/s "
                   f"| received - put {fmt_s(med['received'] - med['put'])} "
+                  f"| completed {fmt_s(med['completed'])} "
+                  f"{n / med['completed']:10,.0f} tasks/s "
+                  f"| completed - received {fmt_s(med['completed'] - med['received'])} "
+                  f"| results read {fmt_s(med['results'])} "
                   f"| ({reps} run{'s' if reps > 1 else ''})", flush=True)  # fmt: skip
     finally:
         bridge.terminate()

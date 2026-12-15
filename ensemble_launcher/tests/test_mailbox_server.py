@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ensemble_launcher.cli import el
-from ensemble_launcher.mailbox import create_mailbox_client, create_mailbox_server
+from ensemble_launcher.mailbox import TaskState, create_mailbox_client, create_mailbox_server
 from ensemble_launcher.orchestrator import make_task
 
 pytestmark = [
@@ -41,7 +41,7 @@ def test_start_is_idempotent_and_restart_keeps_url_and_tasks(server):
     assert os.stat(os.path.join(server.dir, "server.json")).st_mode & 0o777 == 0o600
 
     with create_mailbox_client(info.url) as mb:
-        _, (tid,) = mb.put_tasks([make_task("echo", args=("hi",))])
+        batch = mb.put_tasks([make_task("echo", args=("hi",))])
 
     assert server.stop()
     assert server.status() is None and not server.stop()
@@ -49,7 +49,7 @@ def test_start_is_idempotent_and_restart_keeps_url_and_tasks(server):
     again = server.start(bind="127.0.0.1")
     assert again.url == info.url and again.pid != info.pid
     with create_mailbox_client(again.url) as mb:
-        assert mb.status([tid])[0].state.value == "queued"  # kept on disk
+        assert mb.status(batch).counts[TaskState.QUEUED] == 1  # kept on disk
 
 
 def test_password_required(server):

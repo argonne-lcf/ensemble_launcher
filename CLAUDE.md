@@ -544,7 +544,7 @@ SSH tunnel helpers for HPC login→compute node are in `ensemble_launcher/mcp/ut
 ### Mailbox and the task CLI (`ensemble_launcher/mailbox/`)
 
 A persistent mailbox in front of a cluster node, so short-lived commands can run tasks:
-`el submit / run / status / wait / result / ls / cancel` put and read tasks in the mailbox,
+`el submit / run / status / wait / result / ls / cancel` put and read batches in the mailbox,
 and a `MailboxBridge` (`el bridge`, or started by `el start` when `LauncherConfig.mailbox`
 is set; `el stop` stops it first) takes them, sends them to the node, and writes results
 back. Design and the Redis layout, step by step: `ideas/04-mailbox.md`.
@@ -556,52 +556,69 @@ back. Design and the Redis layout, step by step: `ideas/04-mailbox.md`.
   with a `MailboxConfig` without `url` uses it, starting it if needed; `el stop` leaves it.
   Backends come in pairs under one registry name: a `MailboxClient` and, if EL can run its
   server, a `MailboxServer` (`server/base.py`; Redis: `server/redis.py`). Shared types (states,
-  state codes, records, claims) are in `schema.py`; `registry.py` and `bridge.py` sit at the top.
+  state codes, `BatchInfo`, `BatchResults`, claims, `ResultChunk`) are in `schema.py`;
+  `registry.py` and `bridge.py` sit at the top.
 - **Nothing between `el submit` and the node encodes or decodes a task, nor a result on the
   way back.** Every put is one batch, stored as the frames of one `TaskUpdate`
   (`put_tasks` = `TaskUpdate.from_tasks(...).to_byte_array()` + `put`; a single submit is a
   batch of one), one work-queue entry per batch. The bridge sends those frames as they are
   (`TaskUpdate.select` for a subset after a release), and writes results back as the
-  `IResultBatch` row they came in (`success` + payload, `encode_result_row` format). Don't
-  add a `decode_task` / `to_results()` on that path: that was three encodes per task.
-- **Ids**: a task's id is its `Task.uid` in hex (made by `Task`; key `t:{uid}` with the raw
-  16 bytes); a task is also `(batch, row)`. Batch ids (`new_batch_id`, 16 random bytes like a uid) are made by the CLI.
-  Inside Redis both are raw 16 bytes; the API and CLI use hex (the Redis client converts).
+  `IResultBatch` rows they came in (`encode_result_row` payloads; `IResultBatch.select` per
+  batch). Don't add a `decode_task` / `to_results()` on that path: that was three encodes
+  per task.
+- **The batch is the only unit: no Redis key per task.** One id: the batch id
+  (`new_batch_id`, 16 random bytes, made by the CLI; raw in Redis, hex in the API and CLI).
+  A task is `(batch, row)`; `el submit` is a batch of one, so its id is the batch id, and
+  commands take `--row R` for one task of a bigger batch. Results are appended per batch:
+  `b:{batch}:r:f` (payloads), `:r:o` (end offsets, int64), `:r:r` (their rows, int32);
+  success is the row's state (`done` / `failed`), and a row with no result row (cancelled,
+  dependency failed, lost) gets its reason from its state and the batch's `error`. Only the
+  batch has a doorbell (`:w`); waiting on some rows polls their state bytes. Don't
+  reintroduce per-task keys (`t:{uid}`, `w:{uid}`, `rdeps:{uid}`): finishing a task cost ~6
+  Redis calls inside the script, and a 1M-task complete held Redis for seconds (`BUSY`).
   **The bridge sends every attempt with fresh uids** (it replaces the uids frame and maps
   them back to rows): a node still holding a uid drops a resend of it and routes the result
   to the earlier sender, so a reclaimed task would never finish.
-- **State is a per-batch array** (`b:{batch}:s`, one byte per row, `schema.STATE_CODE`;
-  attempts one byte per row in `b:{batch}:a`), the only copy; per-state counts in
-  `b:{batch}` move with it. Readers slice rows out of the stored frames with `GETRANGE`
-  (`task_info`, `task`, `batch_tasks`).
+- **State is one bitmap per state** (`b:{batch}:s:{state}`, bit r = row r; a row is in
+  exactly one), the only copy; a count is its `BITCOUNT` (no counts stored). Attempts are a
+  thermometer (`:a{k}`: rows sent at least k times; `amax` in the hash). Rows travel as
+  bitmaps too (`_row_mask`; queue entries' `rows`), so a move is a few `BITOP`s in
+  C (`part = S_from AND rows`, then `S_from ^= part`, `S_to |= part`), never a Lua loop
+  over rows: a 1M-row take is milliseconds (it was 1.7 s as one byte per row). A take
+  returns frames only up to 1 MB; bigger ones are plain `GET`s (Lua copies hold Redis).
+  Readers slice rows out of the stored frames with `GETRANGE` (`task_info`, `task`);
+  `row_states` / `results` unpack the bitmaps over the rows' span.
 - **Ack late, on purpose**: a taken stream entry stays on the bridge's pending list until
   none of its rows is out (each `XACK` is followed by `XDEL`). Takeover of a dead bridge's
   entries is by **heartbeat** (`bridge:{consumer}` key), never by task age (`XAUTOCLAIM`
   would rerun long tasks). Delivery is at-least-once.
 - States: `queued -> submitted` in one move at take, sent right after (no `claimed`).
   `cancel` works until then. `--after` (dependencies) applies to a whole batch and takes
-  task or batch ids (a batch: all its tasks `done`). `el submit-batch` prints only the batch id.
+  batch ids only (met when all its tasks are `done`, failed at its first failure).
 - **A task's state changes only in one Lua script, `_MOVE`**, which works on
-  `(batch, rows)` only -- creation (a move from `new`), take, release, complete, cancel, and
-  settling dependent batches (`check_dependencies`: `held` / `failed` / `queued`; a task
-  finishing settles them in the same call). Callers with task ids look the row up first
-  (`t:{uid}`). The legal moves are `schema.TRANSITIONS` (its Lua table is generated from
-  it); what entering or leaving a state also does (queue entries and acks, held set,
-  `rdeps`, doorbells, expiry, batch counts) lives only there. Python only builds calls
+  `(batch, rows)` only -- creation (a move from `new`), take, release, complete (which also
+  appends the results), cancel, and settling dependent batches (`check_dependencies`:
+  `held` / `failed` / `queued`; a batch's outcome settles them in the same call). The legal
+  moves are `schema.TRANSITIONS` (its Lua table is generated from it); what entering or
+  leaving a state also does (queue entries and acks, held set, `rdeps_b`, the doorbell,
+  expiry, the batch's `error`) lives only there. `complete` sends one move per
+  `_ROWS_PER_SCRIPT` rows (10 000), so no call holds Redis for long. Python only builds calls
   (`_add_move`) and sends them (`_run`, plain `EVALSHA`). Don't write a state anywhere else.
 - **The bridge** uses `ClusterClient(...).connection` only (the client is never started):
   its own asyncio loop thread runs the connection; the caller's thread takes one entry and
-  sends it (no window, batch size or flush timer); a result thread turns received
-  `IResultBatch`es into `complete`s. Mailbox I/O never runs on the loop. A result for a uid
+  sends it (no window, batch size or flush timer); a result thread splits each received
+  `IResultBatch` per mailbox batch into `ResultChunk`s (nothing decoded) and `complete`s
+  what it has drained. Mailbox I/O never runs on the loop. A result for a uid
   not in flight (after a release, or a false "dead") is dropped. Peer loss releases
   everything in flight.
 - `el submit-batch` expands an ensemble (`--param`, `--relation`, or `-f`) with
   `expand_ensemble` (shared with `TaskFactory`; `linspace` is parsed, never `eval`ed) and
-  puts it as one batch; `b:{batch}:w` rings when the last task finishes. `status / wait /
-  ls / cancel --batch`.
+  puts it as one batch; `b:{batch}:w` rings when the last task finishes. `el submit -f`
+  does the same. `el ls` lists batches.
 - Benchmarks: `benchmarks/benchmark_mailbox_put_take.py` (put / take alone) and
-  `benchmark_mailbox_e2e.py` (`el submit-batch` -> mailbox -> `el bridge` -> worker); both
-  also time an old checkout put first on `PYTHONPATH` (run from outside the repo).
+  `benchmark_mailbox_e2e.py` (`el submit-batch` -> mailbox -> `el bridge` -> an echo node
+  and back -> results read); both also time an old checkout's put first on `PYTHONPATH`
+  (run from outside the repo).
 - `--call MODULE:FUNCTION` (`submit`, `run`, `submit-batch`) runs a function instead of a
   command, its arguments after `--`. Pickled **by reference** (`serialize_executable_by_value
   =False`): it must be importable on the cluster, because the default executor's process

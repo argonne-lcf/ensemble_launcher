@@ -17,7 +17,7 @@ Status: phases 1–5 implemented (branch `mailbox`); 6–7 open (section 14). Ne
   $ el submit --ppn 4 -- python sim.py --seed 3     # prints an id, returns at once
   3f2a9c0e...
   $ el run -- hostname                               # blocks, prints output; exit 0/1
-  $ el status 3f2a9c0e...  /  el wait ...  /  el result ...  /  el ls --state submitted
+  $ el status 3f2a9c0e...  /  el wait ...  /  el result ...  /  el ls
   ```
 
 ## 2. Pieces and data flow
@@ -29,7 +29,7 @@ Status: phases 1–5 implemented (branch `mailbox`); 6–7 open (section 14). Ne
 
 - **The mailbox** is the durable queue, kept by a server (Redis). Processes talk to it
   through a **`MailboxClient`** (package `ensemble_launcher/mailbox/`): `schema.py`
-  (`TaskState`, `MailboxRecord`, `Claim`, `Outcome`, `BatchInfo`), `client/base.py` (the
+  (`TaskState`, `BatchInfo`, `BatchResults`, `Claim`, `ResultChunk`), `client/base.py` (the
   client ABC), `client/redis.py` (`RedisMailboxClient`), `server/` (section 9.1),
   `registry.py` (`mailbox_registry`, same pattern as `executors/utils.py:
   executor_registry` and `comm: transport_registry`), `bridge.py` (`MailboxBridge`).
@@ -53,19 +53,22 @@ node and `el result` decodes a result.**
   (`TaskUpdate.from_tasks(tasks).to_byte_array()`: header, record, uids, meta, deep, deep
   offsets, deleted uids). A single `el submit` is a batch of one. The bridge sends those
   frames as they are; a node takes them like any `ClusterClient`'s.
-- **A task's id is its `Task.uid`**, 32 hex characters, made by `Task` (neither the CLI nor
-  the bridge makes ids). A task is also `(batch, row)`: its row in that TaskUpdate, which
-  never changes. A batch's id is `new_batch_id()` (16 random bytes, made like a `Task.uid`), made by
-  the CLI. Both kinds of id are raw 16 bytes inside Redis and 32 hex characters everywhere
-  else (printed, typed, in the API); the Redis client converts at its boundary.
-- Readers slice what they need out of the stored frames: `el status` / `el ls` read
+- **The batch is the only unit; there is one id, the batch's**: `new_batch_id()`, 16 random
+  bytes made by the CLI, raw inside Redis and 32 hex characters everywhere else (printed,
+  typed, in the API); the Redis client converts at its boundary. **A task is `(batch, row)`**,
+  its row in that TaskUpdate, which never changes. `el submit` is a batch of one, so its id
+  is all a user needs; for a bigger batch the commands take `--row R`. **Nothing in Redis is
+  per task** (no key per task): states, attempts and results are columns of the batch.
+- Readers slice what they need out of the stored frames: `el status --tasks` reads
   `task_id`, `nnodes`, `ppn`, ... from the meta frame (153 B per row, `GETRANGE`) with numpy
-  alone; `el run` / `el result` decode one task's deep record (`MailboxClient.task(id)`) to
-  find its output files.
-- **Results** are stored as the `IResultBatch` row they came back in (`comm/messages.py`): a
-  `success` byte plus the payload `cloudpickle.dumps((task_id, data, exception))`
-  (`encode_result_row` / `decode_result_row`). The bridge copies the payload out of the
-  received columns (`blob.record`); only `el result` / `el run` unpickle it.
+  alone; `el run` / `el result` decode one task's deep record (`MailboxClient.task(batch,
+  row)`) to find its output files.
+- **Results** are stored as the `IResultBatch` rows they came back in (`comm/messages.py`):
+  the payloads `cloudpickle.dumps((task_id, data, exception))` (`encode_result_row` /
+  `decode_result_row`), appended to the batch's result columns (section 6.2). The bridge
+  selects a batch's rows out of the received message (`IResultBatch.select`: column slices);
+  only `el result` / `el run` unpickle them. Success is the row's state, `done` or
+  `failed`.
 - **Each send gets fresh uids**: the bridge replaces the uids frame (its own frame: no task is
   decoded) with random ones and maps them back to rows. A resend under the original uids
   would be dropped by a node still holding them from an earlier send (a reclaimed entry, a
@@ -87,7 +90,8 @@ queued | held ──cancel──▶ cancelled
 queued | submitted ──attempts ≥ max, at take──▶ lost       ──format mismatch, at take──▶ failed
 ```
 
-- Terminal: `done`, `failed`, `cancelled`, `lost`. Only terminal states wake waiters.
+- Terminal: `done`, `failed`, `cancelled`, `lost`. The batch's doorbell rings once all its
+  rows are terminal.
 - `attempts` counts sends; a take of a task that already had `max_attempts` (default 3)
   makes it `lost` instead of sending it, so a task that kills its node can't loop forever.
 - **Take and submit are one move.** The bridge reads an entry (`XREADGROUP`), then one script
@@ -95,11 +99,11 @@ queued | submitted ──attempts ≥ max, at take──▶ lost       ──for
   A cancel between the read and that move wins: the row isn't moved and isn't sent (an entry
   left with nothing to send is dropped and the next one read). Once `submitted` a task can't
   be cancelled (it is on the cluster).
-- **Dependencies are per batch**: a batch is held while any dependency in its `after` list is
-  unfinished, and then queued (or failed) as a whole. A dependency is a task id or a batch
-  id (both what `el submit` / `el submit-batch` print). A batch dependency is met when all
-  its tasks are `done`, and fails as soon as one of them is failed, cancelled or lost. Its rows can still be cancelled one by
-  one while held or queued.
+- **Dependencies are per batch, on batches**: a batch is held while any batch in its `after`
+  list is unfinished, and then queued (or failed) as a whole. A dependency is met when all
+  its tasks are `done`, and fails as soon as one of them is failed, cancelled or lost. A
+  batch failed by a dependency keeps the reason as its `error`. Its rows can still be
+  cancelled one by one while held or queued.
 - **The legal moves are one table**, `schema.TRANSITIONS` (from -> allowed to), and every
   move goes through one Redis script, `_MOVE`, generated from it (section 6.3). Creating a
   batch is a move from `new` (never stored).
@@ -120,12 +124,18 @@ queued | submitted ──attempts ≥ max, at take──▶ lost       ──for
 
 ```python
 @dataclass
-class MailboxRecord:      # what readers get
-    id: str; batch: str; row: int; state: TaskState; attempts: int
-    submitted_at: float; finished_at: Optional[float]; after: List[str]   # the batch's
-    success: Optional[bool]; result: Optional[bytes]   # result row payload (section 3)
-    error: Optional[str]                               # failed without running
-    # .to_result() -> Result
+class BatchInfo:          # what status / wait / list give
+    id: str; n: int; counts: Dict[TaskState, int]
+    submitted_at: float; finished_at: Optional[float]; after: List[str]
+    error: Optional[str]  # why tasks failed without running (a dependency, a format mismatch)
+    # .finished, .summary()
+
+@dataclass
+class BatchResults:       # some rows of a batch: states, attempts, and their result rows
+    batch: str; rows, states, attempts, pos: np.ndarray
+    payload: bytes; offsets: np.ndarray   # the stored result rows, as a column
+    error: Optional[str]
+    # .state(i), .result(i) -> Result (one made from the state when none was stored)
 
 @dataclass(frozen=True)
 class Claim:              # an entry taken by a bridge: its rows just moved to submitted
@@ -135,28 +145,27 @@ class Claim:              # an entry taken by a bridge: its rows just moved to s
     # .frames_to_send() (frames, or TaskUpdate.select(rows)), .uids()
 
 @dataclass(frozen=True)
-class Outcome:            # how a submitted task ended: DONE / FAILED / LOST + its result row
-    batch: str; row: int; state: TaskState; success: bool; payload: bytes
-    entry: Optional[str]  # set on an entry's last outcome: the entry is acked with it
+class ResultChunk:        # results of one batch as they came back to a bridge
+    batch: str; rows: np.ndarray; states: bytes   # DONE / FAILED code per row
+    payload: bytes; offsets: np.ndarray           # their result rows, as a column
+    acks: List[str]       # entries with nothing left out once these are stored
 
 class MailboxClient(ABC):
     # producers
-    def put(self, frames, batch: str, after=()) -> List[str]      # task ids; durable on return
-    def put_tasks(self, tasks, after=(), batch=None) -> (batch, ids)  # encode + put
-    def cancel(self, ids) -> List[bool]                           # until it is submitted
+    def put(self, frames, batch: str, after=()) -> str           # the batch id; durable on return
+    def put_tasks(self, tasks, after=(), batch=None) -> str       # encode + put
+    def cancel(self, batch, rows=None) -> Optional[int]           # until it is submitted
     # readers
-    def status(self, ids, with_task=False) -> List[Optional[MailboxRecord]]
-    def wait(self, ids, timeout=None) -> List[Optional[MailboxRecord]]
-    def list(self, state=None, limit=100) -> List[MailboxRecord]
-    def task_info(self, records) -> List[dict]                   # meta fields per record
-    def task(self, id) -> Optional[Task]
-    # batches
-    def batch_status(self, batch) -> Optional[BatchInfo]
-    def batch_tasks(self, batch, state=None, offset=0, limit=None) -> List[(id, state)]
-    def wait_batch(self, batch, timeout=None); def cancel_batch(self, batch)
+    def status(self, batch) -> Optional[BatchInfo]
+    def row_states(self, batch, rows=None) -> (rows, state codes, attempts)
+    def results(self, batch, rows=None) -> Optional[BatchResults]
+    def wait(self, batch, timeout=None) -> Optional[BatchInfo]    # the batch's doorbell
+    def list(self, limit=100) -> List[BatchInfo]
+    def task_info(self, batch, rows) -> List[dict]                # meta fields per row
+    def task(self, batch, row) -> Optional[Task]
     # the bridge
     def take(self, consumer, block_s, max_attempts) -> Optional[Claim]
-    def complete(self, outcomes) -> None                          # terminal + wake + ack
+    def complete(self, results: [ResultChunk]) -> None             # terminal + store + ack
     def release(self, items: [(entry, batch, rows)]) -> None      # back to queued
     def heartbeat(self, consumer, ttl_s) -> bool                  # False: we were counted dead
     def reclaim(self, consumer, max_attempts) -> List[Claim]
@@ -167,15 +176,16 @@ What each method does:
 
 | Method | Called by | Does |
 |---|---|---|
-| `put` | CLI | Stores one batch: the frames, a `t:{uid}` per task, and makes its tasks `queued` (one work-queue entry for all of them), or `held` if a task in `after` is unfinished. Returns the task ids once durable. |
-| `cancel` | CLI | Moves tasks not on the cluster yet (`queued` / `held`) to `cancelled` and wakes their waiters. False for tasks already submitted, finished, or unknown. |
-| `status` | CLI | The current record of each id (None if unknown or expired), without the result unless `with_task`. Never blocks. |
-| `wait` | CLI `run` / `wait` | Blocks until every id is terminal (or `timeout`), then returns their records, results included. |
-| `list` | CLI `ls` | The newest `limit` records (newest batches first, last row first), optionally only those in one state. |
-| `task_info` / `task` | CLI | A record's task fields, from its meta row; the whole `Task`, from its meta and deep rows. |
-| `batch_tasks` | CLI | `(id, state)` of a batch's rows, from the state array and the uids frame: no per-task reads. |
+| `put` | CLI | Stores one batch: the frames and its hash, and makes its tasks `queued` (one work-queue entry for all of them), or `held` if a batch in `after` is unfinished. Returns once durable. |
+| `cancel` | CLI | Moves the batch's tasks (or `rows`) not on the cluster yet (`queued` / `held`) to `cancelled`: how many. |
+| `status` | CLI | The batch's counts (a `BITCOUNT` per state bitmap), times, dependencies and error. Never blocks. |
+| `row_states` | CLI | Per-row states and attempts, from the batch's bitmaps (a `GETRANGE` of the rows' span each). |
+| `results` | CLI `run` / `result` | States plus the stored result rows: all of a batch's in three `GET`s, or a few rows by `GETRANGE`. |
+| `wait` | CLI `run` / `wait` | Blocks on the batch's doorbell until every task is terminal (or `timeout`). |
+| `list` | CLI `ls` | The newest batches. |
+| `task_info` / `task` | CLI | A row's task fields, from its meta row; the whole `Task`, from its meta and deep rows. |
 | `take` | bridge | Reads one entry for `consumer` and moves its sendable rows to `submitted` (one more attempt each), waiting up to `block_s`. Returns the frames to send. |
-| `complete` | bridge | Stores each task's result row and terminal state, wakes its waiters, acks the entries named, and settles batches whose deps are now finished. |
+| `complete` | bridge | Moves rows to their terminal state, appends their result rows, acks the entries named, and settles batches whose deps are now known. One script call per 10 000 rows. |
 | `release` | bridge | Gives submitted rows back without a result (node lost, send failed, bridge stopping): they go back to `queued` as a new entry, and the old entries are acked. |
 | `heartbeat` | bridge, every few s | Says "this bridge is alive" for the next `ttl_s`. False if its previous beat had already expired (it was counted dead and its entries may have been taken). |
 | `reclaim` | bridge, at start and periodically | Finds bridges that stopped beating and takes over their entries; the rows still out are sent again. Never takes from a live bridge, however long its tasks run. |
@@ -201,11 +211,11 @@ survives a Redis restart when persistence is on). Each key has a type. We use si
 
 | Redis type | What it is | Python analogy | Commands we use |
 |---|---|---|---|
-| **hash** | one key holding field -> value pairs | a `dict[str, bytes]` | `HSET` write fields, `HGET` / `HMGET` / `HGETALL` read them, `HINCRBY` add to a number field |
+| **hash** | one key holding field -> value pairs | a `dict[str, bytes]` | `HSET` write fields, `HGET` / `HMGET` / `HGETALL` read them |
 | **list** | an ordered list; a reader can *block* until something is pushed | a `queue.Queue` | `LPUSH` push, `BLPOP` pop, waiting up to a timeout if empty; `BLMOVE l l` waits the same way but rotates the item in place instead of taking it (the doorbells) |
 | **set** | unordered unique members | a `set[str]` | `SADD` add, `SREM` remove, `SMEMBERS` read all |
 | **sorted set** | unique members, each with a number score, kept sorted by score | a `dict[str, float]` kept sorted | `ZADD` add, `ZREVRANGE` newest-first slice, `ZREMRANGEBYSCORE` drop old |
-| **string** | bytes (any length) | `bytes` | `SET` / `GET`, `GETRANGE` a slice, `BITFIELD` (below) |
+| **string** | bytes (any length) | `bytes` | `SET` / `GET`, `GETRANGE` a slice, `APPEND`, and as a bitmap `BITOP` / `BITCOUNT` (below) |
 | **stream** | an append-only log of entries, each with an id assigned by Redis | a log file you append to | `XADD` append, plus the consumer-group commands below |
 
 A **consumer group** on a stream is what makes it a work queue for several bridges:
@@ -224,86 +234,126 @@ A **consumer group** on a stream is what makes it a work queue for several bridg
   taken over and run twice while its bridge is alive.
 
 Other tools:
-- **`MULTI` ... `EXEC`** (a transaction): the commands between them run together, with no
-  other client's command in between, and all or none are applied. Used so a crash never
-  leaves a half-written task or result.
 - **pipeline**: send many commands in one network round trip (no atomicity). Used for speed.
 - **Lua script** (`EVAL`): a small script that runs inside Redis, atomically. Used where we
-  must *read and then decide* (cancel: "only if still queued").
-- **`BITFIELD`**: reads and writes fixed-width integers inside a string, by index
-  (`GET u8 #7`: the 8th byte). Used for the tasks' states and attempts, one byte per task,
-  one string each per batch.
+  must *read and then decide* (cancel: "only if still queued"). Nothing else runs while it
+  does, so a script's work must stay bounded.
+- **Bitmaps**: a string read as bits; bit r is row r, counted from the most significant
+  bit of byte 0 (`SETBIT` / `GETBIT` number them so; numpy `packbits` / `unpackbits` agree).
+  `BITOP AND|OR|XOR dest a b ...` combines whole bitmaps into `dest`, `BITCOUNT` counts the
+  set bits, both in C: about 0.2 ms for a million rows. They take keys only, never script
+  values. Used for the tasks' states (one bitmap per state) and attempts.
+- **`SETRANGE key off bytes`**: writes bytes at an offset (zeros before it). Used to load a
+  set of rows that arrives as a bitmap of only the bytes it spans.
 - **`GETRANGE key start end`**: a slice of a string. Used to read one task's uid or metadata
-  record out of its batch's stored TaskUpdate frames.
-- **`EXPIRE key seconds`**: Redis deletes the key after that time. Used to forget old
-  finished tasks.
+  record out of its batch's stored TaskUpdate frames, or one result row.
+- **`APPEND key bytes`**: adds bytes to the end of a string. Used for the result columns.
+- **`EXPIRE key seconds`**: Redis deletes the key after that time. Used to forget finished
+  batches.
 
 ### 6.2 The keys
 
-`{uid}` in a key is the task's 16 **raw** uid bytes (the API speaks hex): Lua builds the key
-from the batch's uids frame with `string.sub`, with no hex encoding per row.
+`{batch}` in a key is the batch's 16 **raw** id bytes (the API speaks hex). **No key is per
+task**: everything a task has is a cell of its batch's columns.
 
 | Key | Type | What it holds |
 |---|---|---|
-| `b:{batch}` | hash | **the batch**: `n`, `nf` (frames), `fmt`, `after` (the dependencies' raw uids, 16 bytes each, as in the uids frame), `after_b` (the batch dependencies' raw ids, 16 bytes each), `submitted_at`, and one count per state (`held`, `queued`, `submitted`, `done`, `failed`, `cancelled`, `lost`; they sum to `n`) |
+| `b:{batch}` | hash | **the batch**: `n`, `nf` (frames), `fmt`, `after_b` (the dependencies' raw batch ids, 16 bytes each), `submitted_at` (set by the creating move: the batch exists), `finished_at`, `error` (why tasks failed without running), `amax` (how many attempt bitmaps) |
 | `b:{batch}:f{i}` | string | **TaskUpdate frame `i`**, as put (2: uids, 16 B per row; 3: meta, 153 B per row; 4: deep; 5: deep offsets, `int64[n+1]`). Separate strings so a reader slices one row with `GETRANGE` |
-| `b:{batch}:s` | string | **the tasks' states**, one byte per row (`schema.STATE_CODE`; row r is byte r). The only copy of a task's state |
-| `b:{batch}:a` | string | the tasks' **attempts**, one byte per row |
-| `b:{batch}:w` | list | **the batch's doorbell**: one token once every task is terminal |
-| `t:{uid}` | hash | **a task's record**: `batch`, `row`; once terminal `success`, `result` (result row), `error` (why it failed without running), `finished_at` |
-| `w:{uid}` | list | **a task's doorbell**: empty until the task finishes, then one token |
-| `q` | stream + group `bridges` | **the work queue**: an entry is `batch` and `rows` (`""` = all of them, else a comma list, after a release) |
+| `b:{batch}:s:{state}` | bitmap | **the tasks in that state**, one per state (`held`, `queued`, `submitted`, `done`, `failed`, `cancelled`, `lost`): bit r set = row r is in it. A row is in exactly one; none = `new` (before create). The only copy of a task's state; a state's count is its `BITCOUNT` |
+| `b:{batch}:a{k}` | bitmap | the **attempts**, as a thermometer: bit r set = row r was sent at least k times (`k` = 1 .. `amax`) |
+| `b:{batch}:r:f` | string | **the result rows** (payloads), appended as they come back |
+| `b:{batch}:r:o` | string | their **end offsets** into `r:f`, `int64` each |
+| `b:{batch}:r:r` | string | the **row** of each stored result, `int32` each, in the order stored |
+| `b:{batch}:w` | list | **the batch's doorbell**: one token once every task is terminal (the only doorbell) |
+| `q` | stream + group `bridges` | **the work queue**: an entry is `batch` and `rows` (`""` = all of them, else a bitmap of them, after a release) |
 | `idx` | sorted set | **batch ids** by submit time, so `el ls` can show the newest |
 | `held` | set | **batches waiting on dependencies**; not in `q` yet |
-| `rdeps:{uid}` | set | the **batches waiting on a task**. Read when it finishes, to settle them |
 | `rdeps_b:{batch}` | set | the **batches waiting on a batch**. Read when its outcome is known (a task of it ended other than `done`, or all finished), to settle them |
 | `bridge:{consumer}` | string with expiry | **a bridge's heartbeat**: exists while that bridge is alive |
 
 Why frames per batch: the bridge sends what was put without touching it, and a batch of a
-million tasks is one stored message, one queue entry and one send. Why a per-batch array: a batch's
-states are `n` bytes, so `el status --batch B --tasks` and `el ls --batch` read them in
-one `GET`; per-state counts stay in `b:{batch}` (`HINCRBY`), so `batch_status` is O(1).
+million tasks is one stored message, one queue entry and one send. Why columns for results:
+finishing a task is a few bytes appended, with no Redis call of its own; per-task keys (a
+record, a doorbell, a dependents set, as an earlier version had) cost ~6 calls per task
+inside the script, and a million-task complete held Redis for seconds.
+
+Why a bitmap per state, not a byte per row (the version before): with bytes, a move had to
+look at each row in Lua -- read its byte, check the move, write it, add an attempt -- and a
+take of a million rows was one 1.7 s script call. With bitmaps the rows to move are a
+bitmap too (a *mask*), and a move is a few `BITOP`s over the batch, done in C, whatever the
+number of rows (section 6.3). The counts are `BITCOUNT`s, so they can't drift from the
+states. Attempts are a thermometer (`a1`, `a2`, ...) so that "one more attempt" and "sent
+max_attempts times" are bitmap operations too.
+
+Results come back in any order, so `r:r` says whose each one is; a reader of all
+rows inverts it with numpy, a reader of one row finds it in `r:r` and slices `r:o` / `r:f`.
 
 ### 6.3 Each operation, step by step
 
-**`_MOVE`: the one place a task's state changes**, creation and dependencies included. One
-Lua script, on **`(batch, rows)` only** (`rows` = `*` or a comma list); callers that hold
-task ids look the row up first (`HMGET t:{uid} batch row`; a row never changes, so there is
-no race). ARGV: `batch, to, rows, acks, ttl, now, max_attempts, fmt, create, error`, then
-optionally `to, success, payload, error` per row (complete). Per call:
+**`_MOVE`: the one place a task's state changes**, creation, results and dependencies
+included. One Lua script, on **`(batch, rows)`**, the rows as a bitmap: `''` = every row,
+else the bytes the rows span and the byte they start at (Python's `_row_mask`, so ten
+thousand rows together are ~1.25 KB whatever the batch's size). ARGV: `batch, to, rows,
+off, acks, ttl, now, max_attempts, fmt, create, error`, then for a complete the failed rows'
+bitmap and offset, the rows (int32, in the order of the results), their result rows and
+their offsets. The rows' bitmap is loaded into a temporary key (`b:{B}:t:...`, `SETRANGE`):
+`BITOP` takes keys only. Temporary keys are deleted before the call returns. Per call:
 
-1. **Guard, per row.** `from` is the row's state code (its byte); a row moves only if
-   `schema.TRANSITIONS` allows `from -> to`. `from == to` (`held -> held`,
-   `submitted -> submitted`) is an allowed no-op.
-2. **Write the states**: few rows (≤ 64) one `BITFIELD` per cell; more, the whole string is
-   read once and written once (`SET ... KEEPTTL`). The counts move by one `HINCRBY` per
-   state.
-3. **Terminal rows**: `HSET t:{uid} finished_at success result|error`, `EXPIRE`, `LPUSH
-   w:{uid}`; its `rdeps:{uid}` batches go on a work list. Once the batch's outcome is known
-   (a row ended other than `done`, or terminal counts reach `n`) its `rdeps_b:{batch}`
-   batches go on the work list too. The batch finishing rings `b:{batch}:w` and sets the
-   expiry of every batch key.
-4. **Dependents**, in the same call: each batch on the work list still in `held` goes
-   through `check_dependencies` (its `after` tasks' `t:` records and its `after_b`
-   batches' counts: one failed or gone ->
+1. **Move (`move`).** For every state f that may move to the target t
+   (`schema.TRANSITIONS`): `part = S_f AND M` -- the rows of M in f. That `AND` is the
+   guard: a row in a state that can't move to t is in no part and stays. All parts are
+   counted first (`BITCOUNT`), then applied: `S_f XOR part` clears them (part is inside
+   S_f), `S_t OR part` sets them. For the whole batch there is no mask: `S_t OR S_f`, then
+   `DEL S_f`. `from == to` (`submitted -> submitted` at a reclaim) counts as moved and
+   changes nothing. A release of rows 1, 2 and 5, row 2 already done:
+   ```
+   M           = 0110 0100   S_submitted = 0100 0111   S_queued = 1000 1000
+   part        = S_submitted AND M = 0100 0100     (rows 1, 5; row 2 stays done)
+   S_submitted = S_submitted XOR part = 0000 0011
+   S_queued    = S_queued OR part     = 1100 1100
+   ```
+2. **Attempts** (take): rows already sent `max_attempts` times are `L = M AND
+   a{max_attempts}`; they move to `lost` and leave M (`M XOR L`). The rows that moved to
+   `submitted` get one more: `a{k} |= a{k-1} AND moved` from the top down, then
+   `a1 |= moved`.
+3. **Results** (complete): the done rows are `M XOR F`, moved to `done`, F to `failed`. The
+   rows that just finished get their result rows appended to `r:f`, their offsets (shifted
+   by what `r:f` held, `struct.pack` in Lua) to `r:o`, their rows to `r:r`: three `APPEND`s
+   per call. Usually every row finished, and all is appended as it came; otherwise (a
+   duplicate, a row cancelled meanwhile) the finished bitmap is read once and only its rows
+   are kept, each once -- the one loop over rows left, and only in that case.
+4. **The batch**: a row failed without running keeps the reason once as `error`
+   (`HSETNX`). Once the batch's outcome is known (a row ended other than `done`, or the
+   terminal bitmaps' counts reach `n`) its `rdeps_b:{batch}` batches go on a work list. The
+   batch finishing sets `finished_at`, rings `b:{batch}:w` and sets the expiry of every
+   batch key.
+5. **Dependents**, in the same call: each batch on the work list still in `held` goes
+   through `check_dependencies` (its `after_b` batches' bitmap counts: one failed or gone ->
    all its held rows `failed` with `error="dependency X did not succeed"`; one unfinished ->
    stays held; else its held rows `queued` + `XADD`). A failure adds its own dependents: a
    whole cascade is one atomic call.
-5. **Entries** named in `acks` are `XACK`ed + `XDEL`ed.
-6. **Answer** `{nmoved, moved rows ('*' if all n), n}` (take: `+ frames`).
+6. **Entries** named in `acks` are `XACK`ed + `XDEL`ed.
+7. **Answer** `{nmoved, moved rows ('' if all n, else their bitmap), n}`; a take adds the
+   number of frames, and the frames themselves if they total 1 MB or less. Bigger frames
+   the bridge reads with plain `GET`s after the call: copying them through Lua holds Redis
+   (~0.2 s per 170 MB), a plain `GET` doesn't.
 
 | Caller | to | Notes |
 |---|---|---|
-| `put` (`create=1`) | `check_dependencies`: `queued` / `held` / `failed` | `queued` / `held`: the state array set in one `SET` (`string.rep`); refused if the batch exists |
+| `put` (`create=1`) | `check_dependencies`: `queued` / `held` / `failed` | that state's bitmap set to every row in one `SET`; refused if the batch exists |
 | `take` / `reclaim` | `submitted` | rows past `max_attempts` -> `lost`, all rows -> `failed` on a `fmt` mismatch; the others count an attempt; returns the frames. The entry is acked here only if nothing is left to send |
-| `complete` | per row `done` / `failed` / `lost` | `success`, `result`; acks the entries whose last row this is |
+| `complete` | per row `done` / `failed` | appends the result rows; acks the entries with nothing left out (with the batch's last chunk) |
 | `release` | `queued` | `XADD` one new entry with the moved rows; acks the old entries |
-| `cancel` / `cancel_batch` | `cancelled` | `error="cancelled"`; only held / queued rows move |
+| `cancel` | `cancelled` | the batch's rows, or some; only held / queued rows move |
 | a dependent batch (inside the script) | `queued` (`check_dependencies`) | |
 
 So a duplicate `complete` is refused and the first result stays; a late `release` can't
-requeue a finished task. Keys other than the batch's are built in the script: fine on one
-server, not Redis Cluster safe.
+requeue a finished task. A move is a few `BITOP`s over the batch's n/8 bytes, whatever the
+number of rows (a million-row take: a few ms); a small move on a big batch pays that scan
+too (~1 ms per call at 1M rows). `complete` sends one call per 10 000 rows
+(`_ROWS_PER_SCRIPT`), since storing results still loops over them (offsets) in Lua. Keys other than the batch's are built
+in the script: fine on one server, not Redis Cluster safe.
 
 **Sending moves.** `_add_move(p, batch, to, rows, ...)` adds one plain `EVALSHA` to a
 pipeline and `_run(build)` sends it: one round trip. Not a redis-py `Script`: in a pipeline
@@ -311,25 +361,24 @@ it sends `SCRIPT EXISTS` before every execute, a second round trip. If the serve
 scripts (restart, `SCRIPT FLUSH`) no script in the pipeline ran (the other commands in a
 pipeline are idempotent): they are loaded again and the pipeline rerun.
 
-**`put` (el submit / submit-batch)** — each `after` id must be a task (`EXISTS t:{uid}`) or a
-batch (`EXISTS b:{id}:s`), else `KeyError` before anything is written. Tasks are stored raw
-(`after`), batches as their ids (`after_b`): each in the form its keys use. Then one pipeline:
+**`put` (el submit / submit-batch)** — each `after` id must be a batch
+(`HEXISTS b:{id} submitted_at`), else `KeyError` before anything is written. Then one
+pipeline:
 1. `SET b:{B}:f{i}` per frame (plain commands, never script arguments, so a big deep frame
    isn't copied into Lua);
-2. `HSET b:{B} n nf fmt after after_b submitted_at`;
-3. `_INDEX` per 10 000 rows: `HSET t:{uid} batch row`, the uid sliced from the uids frame in
-   Lua (not a state change; chunked so no call blocks Redis long);
-4. the creating `_MOVE`, last, so no bridge can see the batch before its rows exist:
-   `ZADD idx`, then `held` (`SADD held`, `SADD rdeps:{dep}` / `rdeps_b:{dep}`), `queued` (`XADD q batch
-   rows=""`) or `failed`.
+2. `HSET b:{B} n nf fmt after_b`;
+3. the creating `_MOVE`, last, so no bridge can see the batch before its rows exist:
+   `HSET submitted_at`, `ZADD idx`, the state's bitmap, then `held` (`SADD held`, `SADD
+   rdeps_b:{dep}`), `queued` (`XADD q batch rows=""`) or `failed`.
 
 **`take` (bridge asks for work)** — `XREADGROUP GROUP bridges {consumer} COUNT 1 BLOCK ...
 STREAMS q >`, then the take `_MOVE` on that entry's rows (`XREADGROUP` blocks, so it can't
 run inside a script). An entry left with nothing to send (cancelled, finished) is acked by the
 move and the next one read, within `block_s`.
 
-**`complete` (bridge got results)** — one `_MOVE` per batch per drain, per-row targets and
-result rows, acking the entries that are now done.
+**`complete` (bridge got results)** — per batch per drain, one `_MOVE` per 10 000 rows with
+per-row targets and result rows; the entries that are now done are acked by the batch's last
+one.
 
 **`release` (node lost, send failed, bridge stop)** — one `_MOVE` per batch, to `queued`:
 one new entry with those rows (any bridge can take it), the old entries acked.
@@ -348,41 +397,43 @@ dead bridges only, however long tasks run:
 4. Two live bridges reclaiming the same dead one at once is safe: `XCLAIM` gives each entry
    to one of them.
 
-**`cancel` (el cancel)** — `HMGET t:{uid} batch row` per id, then one `_MOVE` to
-`cancelled` per batch. The batch's entry may still be in `q` or read by a bridge; the take
-move skips cancelled rows.
+**`cancel` (el cancel)** — one `_MOVE` to `cancelled` on the batch's rows (all, or
+`--row`s). The batch's entry may still be in `q` or read by a bridge; the take move skips
+cancelled rows.
 
-**`wait` (el wait / el run)**, per task (`wait_batch` is the same on `b:{B}:w`, both
-through `_wait_for_doorbell`):
-1. One pipeline for all ids: `EXISTS t:{uid}` and `LMOVE w:{uid} w:{uid} RIGHT LEFT` (the
-   non-blocking rotate: has it rung?). Only tasks that exist and haven't finished go to 2.
-2. `BLMOVE w:{uid} w:{uid} RIGHT LEFT {timeout}` until it returns the token or the deadline
-   passes: a move from the list to itself, so it blocks while the list is empty, returns at
-   once if the bell already rang, and leaves the token (and its expiry) for every other
-   waiter. In chunks of at most 2 s (redis-py's socket timeout).
-3. The records, results included.
+**`wait` (el wait / el run)** — the batch exists (`HGET n`), then
+`BLMOVE b:{B}:w b:{B}:w RIGHT LEFT {timeout}` until it returns the token or the deadline
+passes: a move from the list to itself, so it blocks while the list is empty (or the key
+missing), returns at once if the bell already rang, and leaves the token (and its expiry)
+for every other waiter. In chunks of at most 2 s (redis-py's socket timeout). Waiting for
+some rows only (`el wait B --row R`) polls their state bytes (50 ms, backing off to 0.5 s):
+the bell rings for the whole batch.
 
-**`status` (el status)**: one call of the read script `_READ`: per uid `HMGET t:{uid}`, then
-its state and attempts from the batch's arrays (`BITFIELD GET u8`) and the batch's `after` /
-`submitted_at`.
+**`status` (el status)**: one pipeline: `HMGET b:{B}` (n, times, error), `HGET after_b`,
+and a `BITCOUNT` per state bitmap (the counts).
 
-**`list` (el ls)**: `ZREVRANGE idx` (newest batches), each batch's state array (one
-`GET`), the wanted rows' uids (`GETRANGE`), then `status`.
+**`row_states` / `results` (el status --tasks / el wait --row / el result / el run)**:
+`HMGET b:{B} n submitted_at amax error` (`results` adds `GET` of `:r:r`, `:r:o` and, all
+rows, `:r:f`), then one pipeline of `GETRANGE` over the rows' byte span of every state and
+attempt bitmap, unpacked with numpy (a row's attempts are the sum of its bits). A few rows
+read their result rows by `GETRANGE`.
+
+**`list` (el ls)**: `ZREVRANGE idx` (newest batches), then `status` each.
 
 ### 6.4 One task's life through the keys
 
 ```
-el submit "hostname"     b:B, b:B:f0..6, t:{u} = {batch: B, row: 0}, b:B:s = [queued]
+el submit "hostname"     b:B, b:B:f0..6, b:B:s:queued = 1
                          q: [e1 -> (B, all)]
-bridge A take            q: e1 pending for A; b:B:s = [submitted], b:B:a = [1]
+bridge A take            q: e1 pending for A; b:B:s:submitted = 1 (queued: 0), b:B:a1 = 1
                          -> frames sent as they are (fresh uids frame)
   -- node lost --
-bridge A release         XACK e1; q: [e2 -> (B, "0")]; b:B:s = [queued]
-bridge A take            q: e2 pending for A; b:B:s = [submitted], b:B:a = [2]
+bridge A release         XACK e1; q: [e2 -> (B, rows 1000 0000)]; b:B:s:queued = 1
+bridge A take            q: e2 pending for A; b:B:s:submitted = 1, b:B:a2 = 1
   -- result arrives --
-bridge A complete        b:B:s = [done]; t:{u} += {success, result}; w:{u} = [1];
+bridge A complete        b:B:s:done = 1; b:B:r:f += result row, :r:o += [end], :r:r += [0];
                          b:B:w = [1] (batch finished); XACK e2
-el wait {u}              the bell rang -> prints the result
+el wait B                the bell rang; el result B prints the result
 ```
 
 If bridge A had died instead, `e2` would stay pending for A. 30 s later `bridge:A`
@@ -399,9 +450,10 @@ leave `e2` alone.
   `reclaim` to find.
 - **`XACK` doesn't delete the entry from the stream**, only from the pending list. So every
   `XACK` is followed by `XDEL`, and `q` holds only outstanding work.
-- Results are stored in `t:{uid}` as they are (phase 6: payloads past a size cap go to
-  files). Terminal tasks expire after `result_ttl` (default 7 days); a finished batch's
-  keys (frames included) expire with it; `idx` drops expired batches when `list` runs.
+- Results are stored in the batch's result columns as they came (phase 6: payloads past a
+  size cap go to files). A finished batch's keys (frames and results included) expire
+  together after `result_ttl` (default 7 days); `idx` drops expired batches when `list`
+  runs.
 - Library: redis-py, sync client, imported lazily. Extra `mailbox = ["redis"]` in
   `pyproject.toml`.
 
@@ -435,8 +487,9 @@ Three threads:
    While the node is known to be gone (`peer_lost`), it doesn't take: sends would only fail
    and use up attempts.
 2. **The result thread**: received frames -> `Message.from_byte_array` (an `IResultBatch`:
-   two struct unpacks, nothing unpickled) -> per row `(uid, success, payload)` ->
-   `Outcome(batch, row, ...)`, acking the entry with its last row -> one `complete` per
+   two struct unpacks, nothing unpickled) -> per uid its `(batch, row)` from the in-flight
+   map -> per mailbox batch one `ResultChunk` (`IResultBatch.select` of its rows: column
+   slices; states from `success`; the entries with nothing left out) -> one `complete` per
    drain. A uid not in flight is **dropped** (`dropped_results`): that happens only after a
    release or a false "dead", and the task runs again elsewhere. The connection's
    `peer_lost` puts a marker here: everything in flight is released.
@@ -527,30 +580,31 @@ The mailbox outlives clusters: tasks can be queued with no cluster running, and 
 
 | Command | Does | Exit code |
 |---|---|---|
-| `el submit [opts] -- CMD WORDS...` (opts: `--nnodes --ppn --ngpus --env K=V... --cwd --name --tag --executor --after ID... --stdout --stderr`) | build `Task`, `put_tasks` (a batch of one), print its id (its uid) | 0; 2 on bad options |
+Every id is a batch id (what `el submit` / `submit-batch` print); `--row R` (repeatable)
+narrows a command to some tasks of a bigger batch.
+
+| Command | Does | Exit code |
+|---|---|---|
+| `el submit [opts] -- CMD WORDS...` (opts: `--nnodes --ppn --ngpus --env K=V... --cwd --name --tag --executor --after ID... --stdout --stderr`) | build `Task`, `put_tasks` (a batch of one), print its id | 0; 2 on bad options |
 | `el submit / run / submit-batch --call MODULE:FUNCTION [opts] -- ARGS...` | a Python function call instead of a command: `ARGS` are its arguments (`NAME=VALUE`: keyword; each value JSON if it parses, else text; `{NAME}` filled in a batch). Imported in the CLI and pickled by reference, so it must be importable on the cluster too (an installed package or a module on its `PYTHONPATH`); one that can't be pickled by name (a lambda, a nested function) is refused. `run` / `result` print its return value | 2 on a bad spec / not importable / `--stdout` given |
-| `el submit -f ensemble.json` | the existing ensemble file format (the loader `EnsembleLauncher` uses), as one batch; one id per line | |
+| `el submit -f ensemble.json` | the existing ensemble file format (the loader `EnsembleLauncher` uses), as one batch; its id | |
 | `el run [same opts] [--timeout S] -- CMD WORDS...` | `put` + `wait` + print the task's stdout/stderr files, or the exception | 0 done; 1 failed / lost / cancelled; 124 timeout |
-| `el status ID... [--json]` | id, task_id, state, attempts, nnodes×ppn, age (from meta) | 1 if an id is unknown |
-| `el wait ID... [--timeout S]` | block until terminal | 0 if all `done`, else 1; 124 timeout |
-| `el result ID` | stdout file for command tasks, else `repr(data)`; the exception if failed | 0 done, else 1 |
-| `el ls [--state S] [--limit N]` | recent tasks | |
-| `el cancel ID...` | cancel queued/held ones | 1 if any were past that |
-| `el submit-batch [opts] [--param NAME=V1,V2... \| NAME=linspace(a,b,n)]... [--relation many-to-many\|one-to-one] [--after ID...] -- CMD {NAME}...` | expand the ensemble (`expand_ensemble`, shared with `TaskFactory`); `{NAME}` / `{index}` filled in the command, `--cwd`, `--name`, `--stdout`, `--stderr`; one `put_tasks(..., batch=B)`; print only the batch id (`el ls --batch B` lists its task ids) | 0; 2 on bad params |
+| `el submit-batch [opts] [--param NAME=V1,V2... \| NAME=linspace(a,b,n)]... [--relation many-to-many\|one-to-one] [--after ID...] -- CMD {NAME}...` | expand the ensemble (`expand_ensemble`, shared with `TaskFactory`); `{NAME}` / `{index}` filled in the command, `--cwd`, `--name`, `--stdout`, `--stderr`; one `put_tasks(..., batch=B)`; print the batch id | 0; 2 on bad params |
 | `el submit-batch -f ensemble.json` | the ensemble file format, as one batch | |
-| `el status --batch B [--tasks] [--json]` | `15 tasks: 2 queued, 4 submitted, 9 done` (O(1)); `--tasks` adds the rows (`batch_tasks`) | 1 if unknown |
-| `el wait --batch B [--timeout S]` | block on the batch's doorbell, print the summary | 0 all done, 1 not, 124 timeout |
-| `el ls --batch B [--state S] [--limit N] [--offset K]` | the batch's tasks in order | |
-| `el cancel --batch B` | cancel its queued/held tasks, print `cancelled k of n` | 0 |
+| `el status ID [--row R...] [--tasks] [--json]` | `15 tasks: 2 queued, 4 submitted, 9 done` (O(1)) and the batch's error; `--tasks` / `--row` add a line per task (row, name, state, attempts, shape) | 1 if unknown |
+| `el wait ID [--row R...] [--timeout S]` | block on the doorbell and print the summary; with `--row`, poll those rows and print their states | 0 all done, 1 not, 124 timeout |
+| `el result ID [--row R...]` | stdout file for command tasks, else `repr(data)`; the exception if failed. More than one task: each headed `== row R: STATE ==` | 0 all done, else 1 |
+| `el ls [--limit N]` | recent ids: tasks, age, states | |
+| `el cancel ID [--row R...]` | cancel queued/held tasks, print `cancelled k of n` | 0; 1 if unknown, or a `--row` had started |
 | `el bridge --mailbox URL --checkpoint-dir DIR [--node N]` | run a bridge in the foreground | |
 
 - The first command word is the executable and the rest are its `args`, passed through as
   given (`run_cmd` splits only the executable string, then appends `args`). No shell:
   pipes / redirects need `bash -c 'echo a | wc -c'`, which works because the script stays
   one argument.
-- `--stdout` / `--stderr` default to `{cwd}/.el/out/{id}.{out,err}` (absolute paths; `id`
-  is the task's uid), set on the `Task` before encoding (deep fields), so the bridge never
-  rewrites a task. Shared file system assumed. `--name` defaults to the id too.
+- `--stdout` / `--stderr` default to `{cwd}/.el/out/{batch}.{row}.{out,err}` (absolute
+  paths), set on the `Task` before encoding (deep fields), so the bridge never rewrites a
+  task. Shared file system assumed. `el submit`'s `--name` defaults to the id.
 - A failed command's exception text carries its return code (`run_cmd` raises
   `Command failed with return code N`).
 - Ctrl-C in `el run` stops waiting, prints the id, and leaves the task running.

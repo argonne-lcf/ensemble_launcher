@@ -68,22 +68,24 @@ def test_submit_wait_result_status_ls(served):
     r = _el("submit", "--name", "first", "--", "echo", "hello world")
     assert r.exit_code == 0, r.output
     a = r.stdout.strip()
+    assert len(a) == 32 and int(a, 16) >= 0  # the id: a batch of one
     b = _el("submit", "--after", a, "--", "echo", "second").stdout.strip()
 
-    r = _el("wait", a, b, "--timeout", "30")
+    r = _el("wait", b, "--timeout", "30")
     assert r.exit_code == 0, r.output
-    assert r.stdout.split() == [a, "done", b, "done"]
+    assert r.stdout.strip() == "1 tasks: 1 done"
 
     r = _el("result", a)
     assert r.exit_code == 0 and r.stdout == "hello world\n"
+    assert os.path.exists(os.path.join(".el", "out", f"{a}.0.out"))
 
-    r = _el("status", "--json", a, b)
-    rows = json.loads(r.stdout)
-    assert [x["name"] for x in rows] == ["first", b]
-    assert [x["state"] for x in rows] == ["done", "done"]
-    assert rows[1]["after"] == [a]
+    out = json.loads(_el("status", "--json", "--tasks", b).stdout)
+    assert out["counts"] == {"done": 1} and out["after"] == [a]
+    assert [(t["row"], t["name"], t["state"]) for t in out["tasks"]] == [(0, b, "done")]
+    assert json.loads(_el("status", "--json", "--tasks", a).stdout)["tasks"][0]["name"] == "first"
 
     assert _el("status", "t-unknown").exit_code == 1
+    assert _el("status").exit_code == 2  # no id
 
     r = _el("ls", "--limit", "2")
     assert r.exit_code == 0 and b in r.stdout and a in r.stdout
@@ -93,10 +95,13 @@ def test_cancel(served):
     s = _el("submit", "--", "sleep", "3").stdout.strip()
     d = _el("submit", "--after", s, "--", "true").stdout.strip()
     r = _el("cancel", d)
-    assert r.exit_code == 0 and "cancelled" in r.stdout
+    assert r.exit_code == 0 and r.stdout.strip() == "cancelled 1 of 1"
     time.sleep(0.5)  # the bridge has taken s
-    assert _el("cancel", s).exit_code == 1
+    r = _el("cancel", s)
+    assert r.exit_code == 0 and r.stdout.strip() == "cancelled 0 of 1"
+    assert _el("cancel", s, "--row", "0").exit_code == 1  # that row had started
     assert _el("wait", d, "--timeout", "5").exit_code == 1  # cancelled is not done
+    assert _el("cancel", "nope").exit_code == 1
 
 
 def test_submit_rejects_unknown_dependency_and_bad_env(served):
@@ -113,41 +118,43 @@ def _batch(*args):
     return batch
 
 
-def _task_ids(batch):
-    """The batch's task ids, in submit order (from el ls --batch)."""
-    r = _el("ls", "--batch", batch, "--limit", "1000000")
-    assert r.exit_code == 0, r.output
-    return [line.split()[0] for line in r.stdout.splitlines()[1:]]
-
-
-def test_submit_batch_wait_status_ls(served):
+def test_submit_batch_wait_status_result(served):
     batch = _batch("--param", "x=1,2,3", "--name", "echo-{x}", "--", "echo", "{x}")
-    ids = _task_ids(batch)
-    assert len(ids) == 3 and len(set(ids)) == 3  # task ids: their uids
-    assert all(len(i) == 32 and int(i, 16) >= 0 for i in ids + [batch])
-
-    r = _el("wait", "--batch", batch, "--timeout", "60")
+    r = _el("wait", batch, "--timeout", "60")
     assert r.exit_code == 0, r.output
     assert r.stdout.strip() == "3 tasks: 3 done"
-    assert [_el("result", i).stdout for i in ids] == ["1\n", "2\n", "3\n"]
 
-    r = _el("status", "--batch", batch, "--json", "--tasks")
-    out = json.loads(r.stdout)
+    r = _el("result", batch)
+    assert r.exit_code == 0
+    assert r.stdout == "== row 0: done ==\n1\n== row 1: done ==\n2\n== row 2: done ==\n3\n"
+    assert _el("result", batch, "--row", "1").stdout == "2\n"
+    assert _el("result", batch, "--row", "7").exit_code == 1  # out of range
+
+    out = json.loads(_el("status", batch, "--json", "--tasks").stdout)
     assert out["n"] == 3 and out["finished"] and out["counts"] == {"done": 3}
     assert [t["name"] for t in out["tasks"]] == ["echo-1", "echo-2", "echo-3"]
+    out = json.loads(_el("status", batch, "--json", "--row", "2").stdout)
+    assert [t["row"] for t in out["tasks"]] == [2]
 
-    r = _el("ls", "--batch", batch, "--limit", "2", "--offset", "1")
-    assert [line.split()[0] for line in r.stdout.splitlines()[1:]] == ids[1:]
+
+def test_wait_for_some_rows(served):
+    batch = _batch("-p", "x=0,3", "--", "sleep", "{x}")
+    t0 = time.monotonic()
+    r = _el("wait", batch, "--row", "0", "--timeout", "30")
+    assert r.exit_code == 0, r.output
+    assert r.stdout.strip() == "row 0 done" and time.monotonic() - t0 < 2.5
+    r = _el("wait", batch, "--row", "1", "--timeout", "0.2")
+    assert r.exit_code == 124 and r.stdout.strip() == "row 1 submitted"
+    assert _el("wait", batch, "--timeout", "30").exit_code == 0
 
 
 def test_submit_batch_relations(served):
-    ids = _task_ids(_batch("--relation", "one-to-one", "-p", "a=1,2", "-p", "b=x,y", "--",
-                           "echo", "{a}{b}"))  # fmt: skip
-    assert len(ids) == 2
-    ids = _task_ids(_batch("-p", "a=1,2", "-p", "b=x,y", "--", "echo", "{a}{b}"))
-    assert len(ids) == 4
-    assert _el("wait", *ids, "--timeout", "60").exit_code == 0
-    assert [_el("result", i).stdout for i in ids] == ["1x\n", "1y\n", "2x\n", "2y\n"]
+    b = _batch("--relation", "one-to-one", "-p", "a=1,2", "-p", "b=x,y", "--", "echo", "{a}{b}")
+    assert json.loads(_el("status", b, "--json").stdout)["n"] == 2
+    b = _batch("-p", "a=1,2", "-p", "b=x,y", "--", "echo", "{a}{b}")
+    assert _el("wait", b, "--timeout", "60").exit_code == 0
+    assert [_el("result", b, "--row", str(i)).stdout for i in range(4)] == [
+        "1x\n", "1y\n", "2x\n", "2y\n"]  # fmt: skip
 
 
 def test_submit_batch_bad_input(served):
@@ -157,35 +164,37 @@ def test_submit_batch_bad_input(served):
                "--", "echo", "{a}{b}").exit_code == 2  # lengths differ  # fmt: skip
     assert _el("submit-batch", "-p", "a=linspace(1,2)", "--", "echo", "{a}").exit_code == 2
     assert _el("submit-batch", "-p", "a=1").exit_code == 2  # no command
-    assert _el("status", "--batch", "nope").exit_code == 1
-    assert _el("status").exit_code == 2  # neither ids nor --batch
 
 
 def test_cancel_batch(served):
     s = _el("submit", "--", "sleep", "30").stdout.strip()
     batch = _batch("--after", s, "-p", "x=1,2,3", "--", "echo", "{x}")
-    r = _el("cancel", "--batch", batch)
-    assert r.exit_code == 0 and r.stdout.strip() == "cancelled 3 of 3"
-    r = _el("wait", "--batch", batch, "--timeout", "5")
+    r = _el("cancel", batch, "--row", "1")
+    assert r.exit_code == 0 and r.stdout.strip() == "cancelled 1 of 1"
+    r = _el("cancel", batch)
+    assert r.exit_code == 0 and r.stdout.strip() == "cancelled 2 of 3"
+    r = _el("wait", batch, "--timeout", "5")
     assert r.exit_code == 1 and r.stdout.strip() == "3 tasks: 3 cancelled"
+    r = _el("result", batch, "--row", "0")
+    assert r.exit_code == 1 and "cancelled" in r.stderr
     _el("cancel", s)
 
 
 def test_after_batch(served):
-    """--after takes a batch id: the dependent runs once every task of the batch is done,
-    and fails if one of them didn't succeed."""
+    """--after takes an id: the dependent runs once every task of it is done, and fails if
+    one of them didn't succeed."""
     first = _batch("-p", "x=1,2", "--", "echo", "{x}")
     then = _el("submit", "--after", first, "--", "echo", "then").stdout.strip()
     r = _el("wait", then, "--timeout", "60")
     assert r.exit_code == 0, r.output
     assert _el("result", then).stdout == "then\n"
-    rec = json.loads(_el("status", "--json", then).stdout)[0]
-    assert rec["after"] == [first]
 
     bad = _batch("-p", "x=0,1", "--", "sh", "-c", "exit {x}")  # the second task fails
     dep = _batch("--after", bad, "-p", "y=1,2", "--", "echo", "{y}")
-    r = _el("wait", "--batch", dep, "--timeout", "60")
+    r = _el("wait", dep, "--timeout", "60")
     assert r.exit_code == 1 and r.stdout.strip() == "2 tasks: 2 failed"
+    r = _el("status", dep)
+    assert f"error: dependency {bad} did not succeed" in r.stdout
 
 
 def test_submit_batch_from_file(served, tmp_path):
@@ -193,13 +202,13 @@ def test_submit_batch_from_file(served, tmp_path):
         "nnodes": 1, "relation": "many-to-many", "cmd_template": "echo {a} {b}",
         "a": [1, 2], "b": ["x", "y"]}}}))  # fmt: skip
     batch = _batch("-f", "ens.json")
-    ids = _task_ids(batch)
-    r = _el("wait", "--batch", batch, "--timeout", "60")
+    r = _el("wait", batch, "--timeout", "60")
     assert r.exit_code == 0 and r.stdout.strip() == "4 tasks: 4 done"
-    assert _el("result", ids[3]).stdout == "2 y\n"
-    # el submit -f is unchanged: one id per line
+    assert _el("result", batch, "--row", "3").stdout == "2 y\n"
+    # el submit -f: the same, one batch
     r = _el("submit", "-f", "ens.json")
-    assert r.exit_code == 0 and len(r.stdout.split()) == 4
+    assert r.exit_code == 0 and len(r.stdout.split()) == 1
+    assert _el("wait", r.stdout.strip(), "--timeout", "60").exit_code == 0
 
 
 def test_call_function(served):
@@ -225,9 +234,9 @@ def test_call_function(served):
 
 def test_call_batch(served):
     batch = _batch("--call", "math:pow", "-p", "x=1,2,3", "--", "{x}", "2")
-    ids = _task_ids(batch)
-    assert _el("wait", "--batch", batch, "--timeout", "60").exit_code == 0
-    assert [_el("result", i).stdout.strip() for i in ids] == ["1.0", "4.0", "9.0"]
+    assert _el("wait", batch, "--timeout", "60").exit_code == 0
+    assert [_el("result", batch, "-r", str(i)).stdout.strip() for i in range(3)] == [
+        "1.0", "4.0", "9.0"]  # fmt: skip
 
 
 def test_call_bad_input(served, tmp_path):

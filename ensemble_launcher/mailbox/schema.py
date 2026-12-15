@@ -1,10 +1,12 @@
-"""What the mailbox holds, shared by clients, servers and the bridge: task states, ids, the
-record readers get, and a bridge's claims and outcomes.
+"""What the mailbox holds, shared by clients, servers and the bridge: task states, ids, what
+readers get, and a bridge's claims and result chunks.
 
-Tasks are stored as the frames of the `TaskUpdate` they were put in, one per put (a batch),
-and results as the `IResultBatch` row they came back in (`messages.encode_result_row`), so
-neither the mailbox nor the bridge decodes a task or a result. A task's id is its
-`Task.uid`, as 32 hex characters. Design: ``ideas/04-mailbox.md``.
+The unit is the batch: every put is the frames of one `TaskUpdate`, stored as they are, and
+its results are stored as the `IResultBatch` rows they came back in
+(`messages.encode_result_row` payloads), appended per batch. Neither the mailbox nor the
+bridge decodes a task or a result. A batch's id is 16 random bytes as 32 hex characters
+(`new_batch_id`); a task is ``(batch, row)``, its row in that TaskUpdate. Design:
+``ideas/04-mailbox.md``.
 """
 
 import enum
@@ -64,13 +66,17 @@ def new_batch_id() -> str:
 
 @dataclass
 class BatchInfo:
-    """A batch as `batch_status` reads it: its size and how many of its tasks are in each
-    state (they sum to ``n``)."""
+    """A batch as `status` reads it: its size, how many of its tasks are in each state (they
+    sum to ``n``), when it was put and finished, the batches it waits for, and ``error``: why
+    its tasks failed without running (a dependency did not succeed, a format mismatch)."""
 
     id: str
     n: int
     counts: Dict[TaskState, int]
     submitted_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    after: List[str] = field(default_factory=list)
+    error: Optional[str] = None
 
     @property
     def finished(self) -> bool:
@@ -83,37 +89,47 @@ class BatchInfo:
 
 
 @dataclass
-class MailboxRecord:
-    """A task as readers see it: where it is (``batch``, ``row`` in the batch's TaskUpdate),
-    its state, and its result row (``success`` / ``result``) once it is terminal. The task
-    itself: `MailboxClient.task` / `task_info`."""
+class BatchResults:
+    """Rows of one batch as `results` reads them: per row its state and attempts, and the
+    result rows stored for them, as columns (``payload`` + ``offsets``: the result of
+    ``rows[i]`` is ``payload[offsets[pos[i]] : offsets[pos[i] + 1]]``, ``pos[i]`` -1 when the
+    row has none). A row finished without a result row when it never ran (cancelled, a
+    dependency failed, lost); `result` then builds one from its state."""
 
-    id: str
     batch: str
-    row: int
-    state: TaskState
-    attempts: int = 0
-    submitted_at: Optional[float] = None
-    finished_at: Optional[float] = None
-    after: List[str] = field(default_factory=list)  # the batch's dependencies
-    success: Optional[bool] = None
-    result: Optional[bytes] = None
-    error: Optional[str] = None  # why it failed without running (cancelled, a dep failed)
+    rows: np.ndarray  # int64, the rows read, in the order asked
+    states: np.ndarray  # uint8 state codes (STATE_CODE), aligned with rows
+    attempts: np.ndarray  # uint8, aligned with rows
+    pos: np.ndarray  # int64, each row's result in payload / offsets (-1: none)
+    payload: bytes
+    offsets: np.ndarray  # int64, len(stored results) + 1, from 0
+    error: Optional[str] = None  # the batch's error
 
-    @property
-    def terminal(self) -> bool:
-        return self.state in TERMINAL
+    def __len__(self) -> int:
+        return len(self.rows)
 
-    def to_result(self):
-        """The task's `Result` (None until it has one)."""
+    def state(self, i: int) -> TaskState:
+        """The state of ``rows[i]``."""
+        return CODE_STATE[int(self.states[i])]
+
+    def result(self, i: int):
+        """The `Result` of ``rows[i]`` (None while it is not finished)."""
         from ensemble_launcher.comm.messages import Result, decode_result_row
 
-        if self.result is None:
-            if self.error is None:
-                return None
-            return Result(task_id=self.id, success=False, exception=self.error)
-
-        return decode_result_row(bool(self.success), self.result)
+        state = self.state(i)
+        if state not in TERMINAL:
+            return None
+        k = int(self.pos[i])
+        if k >= 0:
+            data = self.payload[int(self.offsets[k]) : int(self.offsets[k + 1])]
+            return decode_result_row(state == TaskState.DONE, data)
+        if state == TaskState.CANCELLED:
+            why = "cancelled"
+        elif state == TaskState.LOST:
+            why = f"lost after {int(self.attempts[i])} attempt(s)"
+        else:
+            why = self.error or state.value
+        return Result(task_id=f"{self.batch}:{int(self.rows[i])}", success=False, exception=why)
 
 
 @dataclass(frozen=True)
@@ -143,17 +159,38 @@ class Claim:
 
 
 @dataclass(frozen=True)
-class Outcome:
-    """How one submitted task ended: ``state`` DONE, FAILED or LOST; ``success`` /
-    ``payload`` its result row as it came back. ``entry``: set on the last outcome of an
-    entry, so the entry is acked with it."""
+class ResultChunk:
+    """Results of one batch that came back to a bridge, as it got them: ``rows``, their
+    states (``states``: one `STATE_CODE` byte per row, DONE or FAILED) and their result rows
+    as a column (``payload``, ``offsets``: len(rows) + 1 int64, from 0). ``acks``: the
+    work-queue entries with nothing left out once these are stored."""
 
     batch: str
-    row: int
-    state: TaskState
-    success: bool
+    rows: np.ndarray  # int64
+    states: bytes
     payload: bytes
-    entry: Optional[str] = None
+    offsets: np.ndarray
+    acks: List[str] = field(default_factory=list)
+
+    def select(self, lo: int, hi: int, acks: List[str]) -> "ResultChunk":
+        """Rows ``lo .. hi-1`` as a chunk of their own, with ``acks``."""
+        start, end = int(self.offsets[lo]), int(self.offsets[hi])
+        return ResultChunk(self.batch, self.rows[lo:hi], self.states[lo:hi],
+                           self.payload[start:end], self.offsets[lo : hi + 1] - start, acks)  # fmt: skip
+
+    @staticmethod
+    def concat(chunks: List["ResultChunk"]) -> "ResultChunk":
+        """Chunks of one batch as one (rows in order given)."""
+        if len(chunks) == 1:
+            return chunks[0]
+        offs, base = [np.zeros(1, dtype=np.int64)], 0
+        for c in chunks:
+            offs.append(c.offsets[1:] + base)
+            base += int(c.offsets[-1])
+        return ResultChunk(chunks[0].batch, np.concatenate([c.rows for c in chunks]),
+                           b"".join(c.states for c in chunks),
+                           b"".join(c.payload for c in chunks), np.concatenate(offs),
+                           [a for c in chunks for a in c.acks])  # fmt: skip
 
 
 def info_dict(meta_values: tuple) -> Dict[str, Any]:

@@ -1,35 +1,35 @@
 """Redis backend: `RedisMailboxClient`, a client of a mailbox kept on a Redis server. Layout
 and the reasoning per operation: ``ideas/04-mailbox.md`` section 6.
 
-Keys (prefix ``el:``; ``{uid}`` is the task's 16 raw uid bytes, so Lua builds the key from
-the batch's uids frame without hex-encoding it):
+Keys (prefix ``el:``; ``{batch}`` is the batch's 16 raw id bytes). Everything belongs to a
+batch: there is no key per task.
 
-- ``b:{batch}``      hash: ``n``, ``nf`` (frames), ``fmt``, ``after`` (the task
-                     dependencies' raw uids, 16 bytes each), ``after_b`` (the batch
-                     dependencies' raw ids, 16 bytes each), ``submitted_at``, and
-                     per-state counts
+- ``b:{batch}``      hash: ``n``, ``nf`` (frames), ``fmt``, ``after_b`` (the dependencies'
+                     raw batch ids, 16 bytes each), ``submitted_at`` (set when the batch
+                     exists), ``finished_at``, ``error`` (why tasks failed without
+                     running), ``amax`` (how many attempt bitmaps there are)
 - ``b:{batch}:f{i}`` the batch's TaskUpdate frame ``i`` (2: uids, 3: meta, 4: deep, 5: deep
                      offsets), as put; readers slice one row out with ``GETRANGE``
-- ``b:{batch}:s``    the tasks' states: one byte per row (`schema.STATE_CODE`)
-- ``b:{batch}:a``    the tasks' attempts: one byte per row
+- ``b:{batch}:s:{state}`` one bitmap per state: bit r set = row r is in that state (a row
+                     is in exactly one). Counts are their ``BITCOUNT``s
+- ``b:{batch}:a{k}`` bitmap: bit r set = row r was sent at least k times
+- ``b:{batch}:r:f``  the result rows (`encode_result_row` payloads), appended as they come
+- ``b:{batch}:r:o``  end offsets into ``r:f``, int64 LE, one per stored result
+- ``b:{batch}:r:r``  the row of each stored result, int32 LE, in the order stored
 - ``b:{batch}:w``    the batch's doorbell (list), rung once every task is terminal
-- ``t:{uid}``        hash: ``batch``, ``row``; once terminal ``success``, ``result``,
-                     ``error``, ``finished_at``
-- ``w:{uid}``        the task's doorbell
 - ``q``              work queue (stream, group ``bridges``): an entry is ``batch`` and
-                     ``rows`` ("" = all of them, else a comma list)
+                     ``rows`` ("" = all of them, else a bitmap of them)
 - ``idx``            batch ids by submit time (sorted set); ``held`` batches waiting on deps
-                     (set); ``rdeps:{uid}`` batches waiting on a task (set);
-                     ``rdeps_b:{batch}`` batches waiting on a batch (set)
+                     (set); ``rdeps_b:{batch}`` batches waiting on a batch (set)
 - ``bridge:{consumer}`` a bridge's heartbeat (string with expiry)
 
 **A task's state changes in one place, the `_MOVE` script**: creating a batch (a move from
-``new``), taking, releasing, completing, cancelling, and settling the batches that wait on a
-task. It works on ``(batch, rows)`` only; callers holding task ids look up the row first
-(``t:{uid}``; a task's row never changes). The legal moves are `schema.TRANSITIONS`; what
-entering or leaving each state also does (queue entries, held set, dependents, doorbells,
-expiry, batch counts) is written once, there. Python only builds the calls (`_add_move`)
-and sends them (`_run`).
+``new``), taking, releasing, completing (which also stores the results), cancelling, and
+settling the batches that wait on a batch. It works on ``(batch, rows)``, the rows as a
+bitmap: a move is a few ``BITOP``s over the batch, with no loop over rows. The legal moves
+are `schema.TRANSITIONS`; what entering or leaving each state also does (queue entries,
+held set, dependents, doorbells, expiry) is written once, there. Python only builds the
+calls (`_add_move`) and sends them (`_run`).
 """
 
 import time
@@ -40,14 +40,13 @@ import numpy as np
 
 from ensemble_launcher.mailbox.client.base import MailboxClient
 from ensemble_launcher.mailbox.schema import (
-    CODE_STATE,
     STATE_CODE,
     TERMINAL,
     TRANSITIONS,
     BatchInfo,
+    BatchResults,
     Claim,
-    MailboxRecord,
-    Outcome,
+    ResultChunk,
     TaskState,
     info_dict,
 )
@@ -55,7 +54,9 @@ from ensemble_launcher.mailbox.schema import (
 _PREFIX = "el:"
 _GROUP = "bridges"
 _WAIT_CHUNK_S = 2.0
-_INDEX_CHUNK = 10000  # rows per `_INDEX` call: no single call blocks Redis for long
+# Rows per `complete` move: storing a result costs a little Lua work (no Redis call of its
+# own), and a bounded call never holds the server for long.
+_ROWS_PER_SCRIPT = 10000
 _UID = 16
 _FRAME_UIDS, _FRAME_META, _FRAME_DEEP, _FRAME_DEEP_OFF = 2, 3, 4, 5
 
@@ -110,7 +111,8 @@ local P, GROUP = '"""
 -- bkey(b): the key of batch b's hash, 'el:b:<batch id>'. Batch ids reach the scripts raw
 -- (16 bytes, like task uids; Python converts from and to the 32-hex form users see). The
 -- batch's other keys are this plus a suffix: ':s' (states), ':a' (attempts), ':w'
--- (doorbell), ':f<i>' (frame i).
+-- (doorbell), ':f<i>' (frame i), ':r:f' / ':r:o' / ':r:r' (results, their end offsets,
+-- their rows).
 local function bkey(b) return P .. 'b:' .. b end
 """
 )
@@ -118,29 +120,38 @@ local function bkey(b) return P .. 'b:' .. b end
 # _MOVE: move rows of one batch from one state to another, and do everything that entering
 # or leaving a state implies. One call does one of four things, chosen by its arguments:
 #
-#   create  (ARGV 9 = '1')        a put: the batch's frames and hash are written already;
-#                                 give every row its first state (queued, held or failed)
+#   create  (ARGV 10 = '1')        a put: the batch's frames and hash are written already;
+#                                  give every row its first state (queued, held or failed)
 #   take    (ARGV 2 = 'submitted') a bridge took the batch's work-queue entry: move the
-#                                 rows to submitted (or failed / lost) and return the frames
-#   per row (ARGV 2 = '')         complete: each row has its own target state and result
-#   one target (anything else)    release (-> queued), cancel (-> cancelled), ...
+#                                  rows to submitted (or failed / lost) and return the frames
+#   complete (ARGV 2 = '')         each row to done or failed, and the rows that finish get
+#                                  their result rows appended
+#   one target (anything else)     release (-> queued), cancel (-> cancelled)
+#
+# States are bitmaps, one per state: bit r of 'b:<batch>:s:<state>' is set when row r is in
+# that state (a row is in exactly one). A set of rows is a bitmap too (a "mask"), so a move
+# is a few BITOPs over the whole batch, done in C: no Lua loop over rows.
 #
 # ARGV (all strings):
 #   1 batch id, raw (16 bytes)
-#   2 to: the target state for every row; '' = per row (from ARGV 11..)
-#   3 rows: '*' = every row of the batch, else a comma list of row numbers ('0,5,7')
-#   4 acks: comma list of work-queue entry ids to acknowledge. For a take, the taken entry:
+#   2 to: the target state for every row; '' = complete
+#   3 rows: a bitmap of the rows (bit r = row r), starting at byte ARGV 4; '' = every row
+#   4 the byte offset of ARGV 3 (Python sends only the bytes the rows span)
+#   5 acks: comma list of work-queue entry ids to acknowledge. For a take, the taken entry:
 #     acked here only if no row was sent (otherwise the bridge acks it when its rows finish)
-#   5 ttl: seconds a finished task's keys are kept
-#   6 now: the time, stored as finished_at
-#   7 max_attempts (take): a row already sent this many times becomes 'lost'
-#   8 fmt (take): the bridge's task format; a batch put in another format is failed
-#   9 create: '1' to create the batch
-#   10 error: the error text for rows moved to a terminal state without per-row fields
-#   11.. per row, four values each, aligned with the rows list: to, success, payload, error
+#   6 ttl: seconds a finished batch's keys are kept
+#   7 now: the time, stored as submitted_at / finished_at
+#   8 max_attempts (take): a row already sent this many times becomes 'lost'
+#   9 fmt (take): the bridge's task format; a batch put in another format is failed
+#   10 create: '1' to create the batch
+#   11 error: why rows moved to 'failed' without running; kept as the batch's 'error'
+#   12.. complete only: 12 the failed rows' bitmap ('' = none), 13 its byte offset, 14 the
+#     rows in the order of the results, int32 little endian, 15 their result rows,
+#     concatenated, 16 their offsets into 15, int64 little endian, one more than rows
 #
-# Answer: {number of rows moved, the moved rows ('*' if all n, else a comma list), n,
-# then for a take that sent rows: every frame of the batch}. Create answers {1}.
+# Answer: {number of rows moved, the moved rows ('' if all n, else their bitmap from byte
+# 0), n, then for a take that sent rows: the number of frames, then the frames if they
+# are small (1 MB in all)}. Create answers {1}.
 #
 # Keys are built inside the script from the prefix (not passed in KEYS): fine on one Redis
 # server, but not Redis Cluster safe.
@@ -150,36 +161,35 @@ _MOVE = (
 -- The state tables below are generated from mailbox/schema.py when the module loads, so
 -- Python and Lua can never disagree on states or legal moves.
 
+-- STATES: every state a stored row can be in ('new' is no bit set: only before create).
+local STATES = {"""
+    + ", ".join(f"'{s.value}'" for s in TaskState if s != TaskState.NEW)
+    + """}
 -- TERMINAL[state] is true for the states a task never leaves: done, failed, cancelled, lost.
 local TERMINAL = """
     + _lua_set(TERMINAL)
     + """
 -- ALLOWED[from][to] is true when a task may move from state `from` to state `to`
--- (schema.TRANSITIONS). A move that isn't allowed is skipped, not an error: e.g. completing
--- a task that was cancelled meanwhile does nothing.
+-- (schema.TRANSITIONS). A row whose move isn't allowed is skipped, not an error: e.g.
+-- completing a task that was cancelled meanwhile does nothing.
 local ALLOWED = {"""
     + ", ".join(f"{f.value}={_lua_set(t)}" for f, t in TRANSITIONS.items())
     + """}
--- CODE[name]: the state's number, as stored in the state array (one byte per row).
--- NAME[number]: the reverse. Both from schema.STATE_CODE.
-local CODE = {"""
-    + ", ".join(f"{s.value}={c}" for s, c in STATE_CODE.items())
-    + """}
-local NAME = {"""
-    + ", ".join(f"[{c}]='{s.value}'" for s, c in STATE_CODE.items())
-    + """}
--- A move of more than WHOLE rows reads and writes the per-row arrays as whole strings (one
--- GET, one SET); fewer rows use one BITFIELD command per row. Same result, different cost.
-local WHOLE = 64
+
+-- A take returns the batch's frames in its answer only up to this many bytes in all.
+local INLINE_FRAMES = 1048576
 
 -- The arguments, named (see the comment above _MOVE in Python for each).
-local batch, to, rows_arg, acks = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
-local ttl, now = tonumber(ARGV[5]), ARGV[6]
-local max_attempts, fmt = tonumber(ARGV[7]), ARGV[8]
-local create, common_err = ARGV[9] == '1', ARGV[10]
--- Batches that wait (--after) on a task that finished during this call. move_rows adds
--- them; the end of the script settles each one (queue it, fail it, or keep it held).
+local batch, to, rows_arg, rows_off = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4])
+local acks, ttl, now = ARGV[5], tonumber(ARGV[6]), ARGV[7]
+local max_attempts, fmt = tonumber(ARGV[8]), ARGV[9]
+local create, common_err = ARGV[10] == '1', ARGV[11]
+-- Batches that wait (--after) on a batch whose outcome became known during this call.
+-- after_change adds them; the end of the script settles each one (queue it, fail it, or
+-- keep it held).
 local work = {}
+-- Temporary keys made by this call (tmp): deleted before it returns.
+local temps = {}
 
 -- split('a,b,c') -> {'a', 'b', 'c'}: a comma-separated string as a list of strings.
 -- An empty string gives an empty list. (string.gmatch loops over every run of non-commas.)
@@ -189,306 +199,251 @@ local function split(s)
   return out
 end
 
--- all_rows(n) -> {0, 1, ..., n-1}: every row number of a batch of n tasks, as a list.
--- (The list itself is 1-based, so row r is stored at index r + 1.)
-local function all_rows(n)
-  local rows = {}
-  for r = 0, n - 1 do rows[r + 1] = r end
-  return rows
-end
-
--- parse_rows(s, n): the rows argument as a list of row numbers. '*' means every row of the
--- batch (all_rows(n)); otherwise s is a comma list, e.g. '0,5,7' -> {0, 5, 7}.
-local function parse_rows(s, n)
-  if s == '*' then return all_rows(n) end
-  local rows = {}
-  for x in string.gmatch(s, '[^,]+') do table.insert(rows, tonumber(x)) end
-  return rows
-end
-
 -- tohex(u): raw bytes as hex text, e.g. the bytes 0x0a 0xff -> '0aff'. Only for error
--- messages: users know a task or a batch by its id, the 16 raw bytes in hex. (gsub replaces every byte '.' by
--- its two hex digits.)
+-- messages: users know a batch by its id, the 16 raw bytes in hex. (gsub replaces every
+-- byte '.' by its two hex digits.)
 local function tohex(u)
   return (u:gsub('.', function(c) return string.format('%02x', string.byte(c)) end))
 end
 
--- The two per-row arrays of a batch -- states (key ':s') and attempts (key ':a') -- are
--- Redis strings used as arrays of small numbers, one byte per row: row r is byte r of the
--- string (Lua's index r + 1, strings being 1-based). Bytes past the end read as 0. These
--- four functions read and change them:
---
---   local a = open_arr(key, nrows)   open the array for a move of nrows rows
---   arr_get(a, r)                    the value of row r
---   arr_set(a, r, v)                 set row r to v (remembered, not yet written)
---   arr_flush(a)                     write every change made with arr_set
---
--- For a few rows each get / set is one BITFIELD command on the key ('u8' '#r': the r-th
--- byte), cheap for a handful of rows. For more than WHOLE rows the whole string is read
--- once by open_arr and written once by arr_flush, because one BITFIELD per row would be
--- slow for, say, 100 000 rows.
+-- Bitmaps. Redis strings used as arrays of bits: row r is bit r, counted from the most
+-- significant bit of byte 0 (as SETBIT / GETBIT number them). Missing bytes, or a missing
+-- key, read as zeros. BITOP AND / OR / XOR dest a b ... combine whole bitmaps into dest,
+-- and BITCOUNT counts the set bits, both in C. They take keys only, never Lua strings, so
+-- a set of rows that arrives as an argument, and the results in between, are stored in
+-- temporary keys first.
+--   skey(b, s)  the bitmap of the rows of batch b in state s
+--   akey(b, k)  the rows of batch b sent at least k times (attempts, see add_attempt)
+--   tmp(b, n)   a temporary key, deleted at the end of the call
+local function skey(b, s) return bkey(b) .. ':s:' .. s end
+local function akey(b, k) return bkey(b) .. ':a' .. k end
+local function tmp(b, name)
+  local k = bkey(b) .. ':t:' .. name
+  temps[k] = true
+  return k
+end
+local function count(k) return redis.call('BITCOUNT', k) end
 
--- open_arr(key, nrows): a handle on the array at `key`, for a move of `nrows` rows. The
--- handle (a table) holds the key, whether it works on the whole string (`whole`, and then
--- the string itself in `s`), and the pending changes (`changes`: row -> new value;
--- `nchanged`: how many rows).
-local function open_arr(key, nrows)
-  local a = {key = key, whole = nrows > WHOLE, changes = {}, nchanged = 0}
-  if a.whole then a.s = redis.call('GET', key) or '' end
-  return a
+-- all_mask(n): the bitmap of every row of a batch of n: n one bits, then zeros to the end
+-- of the last byte (so no bit past the last row is ever set).
+local function all_mask(n)
+  local s = string.rep('\\255', math.floor(n / 8))
+  if n % 8 > 0 then s = s .. string.char(256 - 2 ^ (8 - n % 8)) end
+  return s
 end
 
--- arr_get(a, r): the current stored value of row r (0 if the string is shorter): byte
--- r + 1 of the string open_arr fetched, or one BITFIELD GET. Note it returns the *stored*
--- value: a change made with arr_set is not seen until flushed.
-local function arr_get(a, r)
-  if a.whole then return string.byte(a.s, r + 1) or 0 end
-  return redis.call('BITFIELD', a.key, 'GET', 'u8', '#' .. r)[1]
+-- load_mask(b, name, mask, off): a set of rows given as an argument (bitmap bytes starting
+-- at byte `off`), stored in a temporary key. SETRANGE pads the bytes before `off` with
+-- zeros. An empty mask gives an empty set.
+local function load_mask(b, name, mask, off)
+  local k = tmp(b, name)
+  redis.call('DEL', k)
+  if mask ~= '' then redis.call('SETRANGE', k, off, mask) end
+  return k
 end
 
--- arr_set(a, r, v): remember that row r becomes v. Nothing is written yet (arr_flush does
--- it). Setting the same row twice keeps the last value and counts the row once.
-local function arr_set(a, r, v)
-  if a.changes[r] == nil then a.nchanged = a.nchanged + 1 end
-  a.changes[r] = v
-end
-
--- arr_flush(a): write every remembered change to Redis.
---   Few rows: BITFIELD key SET u8 #<row> <value> SET ... -- one command carries many SETs,
---   cut into chunks of 1000 SETs (4000 arguments) so no argument list gets huge.
---   Whole mode: copy the string into a list of byte values (grown with zeros if a changed
---   row is past its end), put the new values in it, then turn it back into one string and
---   SET it. string.char can only take so many arguments at once, so the string is rebuilt
---   4000 bytes at a time and joined. KEEPTTL: a finished batch's expiry is not reset.
-local function arr_flush(a)
-  if a.nchanged == 0 then return end
-  if not a.whole then
-    local args = {}
-    for r, v in pairs(a.changes) do
-      table.insert(args, 'SET'); table.insert(args, 'u8')
-      table.insert(args, '#' .. r); table.insert(args, v)
-      if #args >= 4000 then redis.call('BITFIELD', a.key, unpack(args)); args = {} end
-    end
-    if #args > 0 then redis.call('BITFIELD', a.key, unpack(args)) end
-    return
-  end
-  -- need: the string length the changes require (the highest changed row + 1)
-  local s, need = a.s, #a.s
-  for r in pairs(a.changes) do
-    if r + 1 > need then need = r + 1 end
-  end
-  local bytes = {}
-  for i = 1, need do bytes[i] = string.byte(s, i) or 0 end
-  for r, v in pairs(a.changes) do bytes[r + 1] = v end
-  local parts = {}
-  for i = 1, need, 4000 do
-    table.insert(parts, string.char(unpack(bytes, i, math.min(i + 3999, need))))
-  end
-  redis.call('SET', a.key, table.concat(parts), 'KEEPTTL')
-end
-
--- uid_reader(b, nrows): returns a function uid_of(r) giving the uid of row r of batch b
--- (16 raw bytes). The uids are frame 2 of the batch's TaskUpdate, key ':f2', 16 bytes per
--- row back to back, so row r is bytes 16r .. 16r + 15. For a few rows each call is one
--- GETRANGE on that key; for more than WHOLE rows the frame is fetched once and sliced
--- locally (string.sub is 1-based and inclusive, hence the + 1 and + 16).
-local function uid_reader(b, nrows)
-  local fk = bkey(b) .. ':f2'
-  if nrows > WHOLE then
-    local col = redis.call('GET', fk) or ''
-    return function(r) return string.sub(col, r * 16 + 1, r * 16 + 16) end
-  end
-  return function(r) return redis.call('GETRANGE', fk, r * 16, r * 16 + 15) end
-end
-
--- check_dependencies(b): may batch b run yet? It has two kinds of dependencies, each in a
--- field of its hash, both as raw 16-byte ids back to back (the uids frame's layout):
---   'after'    tasks. A task's hash 't:<raw uid>' tells whether it exists ('batch' set),
---              has finished ('finished_at' set) and succeeded ('success' = '1').
---   'after_b'  batches. A batch is judged by its counts: met when all its n tasks are
---              'done', failed as soon as one is failed / cancelled / lost (it can then
---              never be all done).
--- Either field may be empty (no dependency of that kind). Returns one of:
---   'failed', reason                 a dependency is unknown / expired, or did not succeed
---   'held', nil, pending, pending_b  some have not finished: pending = those tasks' raw
---                                    uids, pending_b = those batches' raw ids
---   'queued'                         every dependency succeeded (or there are none)
+-- check_dependencies(b): may batch b run yet? Its dependencies are batches, in the field
+-- 'after_b' of its hash as raw 16-byte ids back to back (empty: none). A batch is judged by
+-- its state bitmaps: met when all its n tasks are 'done', failed as soon as one is failed /
+-- cancelled / lost (it can then never be all done). Returns one of:
+--   'failed', reason        a dependency is unknown / expired, or did not succeed
+--   'held', nil, pending_b  some have not finished: pending_b = those batches' raw ids
+--   'queued'                every dependency succeeded (or there are none)
 local function check_dependencies(b)
-  local pending = {}
-  local after = redis.call('HGET', bkey(b), 'after') or ''
-  -- i = 1, 17, 33, ...: the first byte of each 16-byte uid (Lua strings are 1-based)
-  for i = 1, #after, 16 do
-    local u = string.sub(after, i, i + 15)
-    local h = redis.call('HMGET', P .. 't:' .. u, 'batch', 'finished_at', 'success')
-    if not h[1] or (h[2] and h[3] ~= '1') then
-      return 'failed', 'dependency ' .. tohex(u) .. ' did not succeed'
-    end
-    if not h[2] then table.insert(pending, u) end
-  end
   local pending_b = {}
   local after_b = redis.call('HGET', bkey(b), 'after_b') or ''
-  -- i = 1, 17, 33, ...: the first byte of each 16-byte batch id
+  -- i = 1, 17, 33, ...: the first byte of each 16-byte batch id (Lua strings are 1-based)
   for i = 1, #after_b, 16 do
     local d = string.sub(after_b, i, i + 15)
-    local h = redis.call('HMGET', bkey(d), 'n', 'done', 'failed', 'cancelled', 'lost')
-    if not h[1] then
-      return 'failed', 'dependency batch ' .. tohex(d) .. ' is gone'
+    local h = redis.call('HMGET', bkey(d), 'n', 'submitted_at')
+    if not h[1] or not h[2] then
+      return 'failed', 'dependency ' .. tohex(d) .. ' is gone'
     end
-    local bad = (tonumber(h[3]) or 0) + (tonumber(h[4]) or 0) + (tonumber(h[5]) or 0)
-    if bad > 0 then
-      return 'failed', 'dependency batch ' .. tohex(d) .. ' did not succeed'
+    if count(skey(d, 'failed')) + count(skey(d, 'cancelled')) + count(skey(d, 'lost')) > 0 then
+      return 'failed', 'dependency ' .. tohex(d) .. ' did not succeed'
     end
-    if (tonumber(h[2]) or 0) < tonumber(h[1]) then table.insert(pending_b, d) end
+    if count(skey(d, 'done')) < tonumber(h[1]) then table.insert(pending_b, d) end
   end
-  if #pending > 0 or #pending_b > 0 then return 'held', nil, pending, pending_b end
+  if #pending_b > 0 then return 'held', nil, pending_b end
   return 'queued'
 end
 
--- batch_keys(b): every key that belongs to batch b -- its hash, its state, attempts and
--- doorbell keys, and its nf frame keys (':f0' .. ':f<nf-1>'). Used to give them all an
--- expiry once every task of the batch has finished.
+-- batch_keys(b): every key that belongs to batch b -- its hash, doorbell, result keys,
+-- state bitmaps, attempt bitmaps ('amax' of them) and its nf frame keys. Used to give them
+-- all an expiry once every task of the batch has finished.
 local function batch_keys(b)
   local bk = bkey(b)
-  local keys = {bk, bk .. ':s', bk .. ':a', bk .. ':w'}
-  local nf = tonumber(redis.call('HGET', bk, 'nf') or '0')
-  for i = 0, nf - 1 do table.insert(keys, bk .. ':f' .. i) end
+  local keys = {bk, bk .. ':w', bk .. ':r:f', bk .. ':r:o', bk .. ':r:r'}
+  for _, s in ipairs(STATES) do table.insert(keys, skey(b, s)) end
+  local h = redis.call('HMGET', bk, 'nf', 'amax')
+  for k = 1, tonumber(h[2] or '0') do table.insert(keys, akey(b, k)) end
+  for i = 0, tonumber(h[1] or '0') - 1 do table.insert(keys, bk .. ':f' .. i) end
   return keys
 end
 
--- move_rows(b, rows, target, fields): THE state change. Every other piece of code that
--- changes a task's state goes through here.
---   b       the batch id
---   rows    list of row numbers to move
---   target  function(i) -> the state rows[i] should move to
---   fields  function(i) -> for a row moving to a terminal state, its result as
---           {success '1'/'0', payload, error}, or nil to use the defaults (success when the
---           target is 'done', and the call's common error text)
--- Steps:
---   1. For each row: skip it if it is out of range or listed twice; read its current state;
---      keep it only if ALLOWED[current][target]. Remember the kept rows (moved), their
---      targets (moved_to) and their position in the argument list (moved_i, for fields()).
---      A row whose state actually changes gets its new code set in the state array, and the
---      per-state counts in the batch hash are adjusted (delta: state -> +n / -n).
---      A move to the same state (e.g. submitted -> submitted) counts as moved but changes
---      nothing.
---   2. Write the state array and the counts.
---   3. For each row that just became terminal: write its result into its task hash
---      't:<uid>' and give that an expiry; ring the task's doorbell 'w:<uid>' (a list push
---      that wakes anyone blocked waiting for the task); and collect the batches that wait
---      on this task ('rdeps:<uid>') into `work`, to settle at the end of the script.
---   4. Batches that wait on this whole batch ('rdeps_b:<batch>') are collected into
---      `work` too, when the batch's outcome is now known: a row ended other than 'done'
---      (the dependents fail), or every row has finished. The set is then deleted.
---   5. If every row of the batch is now terminal: ring the batch doorbell ':w' and give
---      all the batch's keys an expiry.
--- Returns two lists: the rows moved and the state each moved to.
-local function move_rows(b, rows, target, fields)
+-- after_change(b, t): rows of batch b just moved to state t. Only a terminal t matters:
+--   1. A row moved to 'failed' without a result (common_err set): the reason is kept once,
+--      as the batch's 'error'.
+--   2. Batches that wait on this batch ('rdeps_b:<batch>') are collected into `work` when
+--      its outcome is now known: a row ended other than 'done' (the dependents fail), or
+--      every row has finished. The set is then deleted.
+--   3. If every row of the batch is now terminal: note finished_at, ring the batch
+--      doorbell ':w' and give all the batch's keys an expiry.
+local function after_change(b, t)
+  if not TERMINAL[t] then return end
   local bk = bkey(b)
-  local n = tonumber(redis.call('HGET', bk, 'n') or '0')
-  local moved, moved_to, moved_i = {}, {}, {}
-  if n == 0 then return moved, moved_to end  -- unknown batch (or already expired)
-  local st = open_arr(bk .. ':s', #rows)
-  local delta, nterm = {}, 0
-  for i, r in ipairs(rows) do
-    -- st.changes[r] ~= nil: the row is listed twice (e.g. `el cancel A A`); moving it again
-    -- would read its old state (not yet written) and count the move twice
-    if st.changes[r] == nil then
-      local from, t = NAME[arr_get(st, r)], target(i)
-      -- ALLOWED[from] is nil for a terminal state: it has no moves
-      if ALLOWED[from] and ALLOWED[from][t] then
-        table.insert(moved, r); table.insert(moved_to, t); table.insert(moved_i, i)
-        if from ~= t then
-          arr_set(st, r, CODE[t])
-          delta[from] = (delta[from] or 0) - 1
-          delta[t] = (delta[t] or 0) + 1
-          if TERMINAL[t] then nterm = nterm + 1 end
-        end
-      end
-    end
-  end
-  arr_flush(st)
-  for s, d in pairs(delta) do redis.call('HINCRBY', bk, s, d) end
-  if nterm == 0 then return moved, moved_to end
-
-  local uid_of = uid_reader(b, nterm)
-  local bad = false  -- a row of this batch just ended other than 'done'
-  for i, r in ipairs(moved) do
-    local t = moved_to[i]
-    -- st.changes[r]: the state really changed (not a same-state move)
-    if TERMINAL[t] and st.changes[r] then
-      if t ~= 'done' then bad = true end
-      local u = uid_of(r)
-      local tk, w = P .. 't:' .. u, P .. 'w:' .. u
-      local f = fields(moved_i[i])
-      if f then
-        redis.call('HSET', tk, 'finished_at', now, 'success', f[1], 'result', f[2],
-                   'error', f[3])
-      else
-        redis.call('HSET', tk, 'finished_at', now, 'success', t == 'done' and '1' or '0',
-                   'error', common_err)
-      end
-      redis.call('EXPIRE', tk, ttl)
-      redis.call('LPUSH', w, '1')
-      redis.call('EXPIRE', w, ttl)
-      local rd = P .. 'rdeps:' .. u
-      for _, d in ipairs(redis.call('SMEMBERS', rd)) do table.insert(work, d) end
-      redis.call('DEL', rd)
-    end
-  end
-  -- finished rows of the batch = the sum of its terminal-state counts
-  local h = redis.call('HMGET', bk, 'done', 'failed', 'cancelled', 'lost')
-  local fin = (tonumber(h[1]) or 0) + (tonumber(h[2]) or 0)
-            + (tonumber(h[3]) or 0) + (tonumber(h[4]) or 0)
-  if bad or fin == n then
+  if t == 'failed' and common_err ~= '' then redis.call('HSETNX', bk, 'error', common_err) end
+  local n = tonumber(redis.call('HGET', bk, 'n'))
+  local fin = count(skey(b, 'done')) + count(skey(b, 'failed'))
+            + count(skey(b, 'cancelled')) + count(skey(b, 'lost'))
+  if t ~= 'done' or fin == n then
     local rd = P .. 'rdeps_b:' .. b
     for _, d in ipairs(redis.call('SMEMBERS', rd)) do table.insert(work, d) end
     redis.call('DEL', rd)
   end
   if fin == n then
+    redis.call('HSET', bk, 'finished_at', now)
     redis.call('LPUSH', bk .. ':w', '1')
     for _, k in ipairs(batch_keys(b)) do redis.call('EXPIRE', k, ttl) end
   end
-  return moved, moved_to
 end
 
--- Ready-made `target` / `fields` arguments for move_rows:
---   same(t)  every row moves to state t
---   none     no per-row result fields (use the defaults)
-local function same(t) return function() return t end end
-local function none() return nil end
-
--- rows_str(rows, n): the rows for the answer to Python: '*' when the list holds all n rows
--- of the batch (saves sending a long list), else the rows joined with commas.
-local function rows_str(rows, n)
-  if #rows == n then return '*' end
-  return table.concat(rows, ',')
+-- move(b, M, t, name): THE state change. Every other piece of code that changes a task's
+-- state goes through here.
+--   b     the batch id
+--   M     the key of the rows to move (a bitmap); nil = every row of the batch
+--   t     the target state
+--   name  if given, the moved rows are left in the temporary key tmp(b, name)
+-- For every state f that may move to t (ALLOWED[f][t]), the rows to move are
+-- part = S_f AND M -- the rows of M that are in f (temporary key 'part_<f>'). That AND is the guard: a row in a state
+-- that can't move to t is in no such part and stays. Then S_f XOR part clears them from f
+-- (part is inside S_f) and S_t OR part sets them in t. Without M, part is all of S_f:
+-- S_t OR S_f, then S_f is deleted. A move to the same state (submitted -> submitted at a
+-- reclaim) counts as moved but changes nothing.
+-- Returns the moved rows' key (or nil) and how many moved.
+local function move(b, M, t, name)
+  local tk = skey(b, t)
+  local moved = name and tmp(b, name)
+  if moved then redis.call('DEL', moved) end
+  -- First every from-state's part and its count, then the changes: a part counted after
+  -- S_t had changed would count rows twice (queued -> submitted, then submitted ->
+  -- submitted would see them again).
+  local parts, nmoved, changed = {}, 0, 0
+  for _, f in ipairs(STATES) do
+    if ALLOWED[f] and ALLOWED[f][t] then
+      local src = skey(b, f)
+      if M then
+        src = tmp(b, 'part_' .. f)
+        redis.call('BITOP', 'AND', src, skey(b, f), M)
+      end
+      local c = count(src)
+      if c > 0 then
+        nmoved = nmoved + c
+        if moved then redis.call('BITOP', 'OR', moved, moved, src) end
+        if f ~= t then table.insert(parts, {f, src, c}) end
+      end
+    end
+  end
+  for _, x in ipairs(parts) do
+    local f, src, c = x[1], x[2], x[3]
+    local fk = skey(b, f)
+    redis.call('BITOP', 'OR', tk, tk, src)
+    if M then redis.call('BITOP', 'XOR', fk, fk, src) else redis.call('DEL', fk) end
+    changed = changed + c
+  end
+  if changed > 0 then after_change(b, t) end
+  return moved, nmoved
 end
 
--- enqueue(b, rows, n): add an entry to the work queue (the stream 'el:q', id chosen by
--- Redis with '*') so a bridge takes these rows of batch b. The entry's 'rows' field is ''
--- when it is the whole batch, else the comma list of rows.
-local function enqueue(b, rows, n)
-  redis.call('XADD', P .. 'q', '*', 'batch', b, 'rows', #rows == n and '' or table.concat(rows, ','))
+-- add_attempt(b, moved, upto): the rows in `moved` were sent once more. Attempts are a
+-- thermometer: bit r of akey(b, k) is set when row r was sent at least k times, so "sent
+-- max_attempts times already" is the bitmap akey(b, max_attempts) itself. One more attempt
+-- sets the next bit up: akey(k) |= akey(k - 1) AND moved, from the top down (so each step
+-- reads akey(k - 1) before it changes), and akey(1) |= moved. The moved rows are below
+-- max_attempts (the take made the others lost), so `upto` = max_attempts is high enough.
+-- 'amax' in the batch hash is the highest one ever written, for readers.
+local function add_attempt(b, moved, upto)
+  local carry = tmp(b, 'carry')
+  for k = upto, 2, -1 do
+    redis.call('BITOP', 'AND', carry, akey(b, k - 1), moved)
+    redis.call('BITOP', 'OR', akey(b, k), akey(b, k), carry)
+  end
+  redis.call('BITOP', 'OR', akey(b, 1), akey(b, 1), moved)
+  if upto > tonumber(redis.call('HGET', bkey(b), 'amax') or '0') then
+    redis.call('HSET', bkey(b), 'amax', upto)
+  end
 end
 
--- settle(b): batch b is held (waiting on dependencies) and one of them just finished.
+-- store_results(b, nfinished, md, mf, rows_bin, payload, offs): append the result rows of
+-- the rows that just finished to the batch's result columns. Row rows[i] (int32 i of
+-- rows_bin) has result bytes offs[i] .. offs[i + 1] - 1 of payload (offs: int64 little
+-- endian, one more than rows). md / mf: the keys of the rows that just moved to done /
+-- failed, nfinished how many. The offsets are stored shifted by what ':r:f' already holds,
+-- so they stay offsets into it.
+--   Usually every row finished here, and everything is appended as it came.
+--   Otherwise (a duplicate, a row cancelled or finished earlier) only the rows whose bit
+--   is set in md OR mf are kept, each once: the one loop over rows in this script, at most
+--   _ROWS_PER_SCRIPT long and only in that case.
+local function store_results(b, nfinished, md, mf, rows_bin, payload, offs)
+  if nfinished == 0 then return end
+  local bk = bkey(b)
+  local nrows = #rows_bin / 4
+  local base = redis.call('STRLEN', bk .. ':r:f')
+  local off = function(i) return (struct.unpack('<i8', offs, 8 * (i - 1) + 1)) end
+  local ends, acc = {}, 0
+  if nfinished == nrows then
+    for i = 1, nrows do table.insert(ends, struct.pack('<i8', base + off(i + 1))) end
+    redis.call('APPEND', bk .. ':r:f', payload)
+    redis.call('APPEND', bk .. ':r:o', table.concat(ends))
+    redis.call('APPEND', bk .. ':r:r', rows_bin)
+    return
+  end
+  local fin = tmp(b, 'finished')
+  redis.call('BITOP', 'OR', fin, md, mf)
+  local fs = redis.call('GET', fin) or ''
+  local pieces, rws, seen = {}, {}, {}
+  for i = 1, nrows do
+    local r = (struct.unpack('<i4', rows_bin, 4 * (i - 1) + 1))
+    local byte = string.byte(fs, math.floor(r / 8) + 1) or 0
+    if not seen[r] and bit.band(byte, bit.rshift(128, r % 8)) ~= 0 then
+      seen[r] = true
+      local s, e = off(i), off(i + 1)
+      table.insert(pieces, string.sub(payload, s + 1, e))
+      acc = acc + (e - s)
+      table.insert(ends, struct.pack('<i8', base + acc))
+      table.insert(rws, struct.pack('<i4', r))
+    end
+  end
+  redis.call('APPEND', bk .. ':r:f', table.concat(pieces))
+  redis.call('APPEND', bk .. ':r:o', table.concat(ends))
+  redis.call('APPEND', bk .. ':r:r', table.concat(rws))
+end
+
+-- enqueue(b, moved, c, n): add an entry to the work queue (the stream 'el:q', id chosen by
+-- Redis with '*') so a bridge takes the c rows of batch b in the bitmap `moved`. The
+-- entry's 'rows' field is '' when it is the whole batch, else that bitmap.
+local function enqueue(b, moved, c, n)
+  local rows = ''
+  if c < n then rows = redis.call('GET', moved) end
+  redis.call('XADD', P .. 'q', '*', 'batch', b, 'rows', rows)
+end
+
+-- settle(b): batch b is held (waiting on dependencies) and one of them just settled.
 -- Check again: if a dependency is still running, keep it held; otherwise take it off the
 -- held set and move all its rows to queued (and add a work-queue entry for them), or to
--- failed (with the reason as the error) if a dependency did not succeed. Failing it can
--- finish other tasks, which add their own dependents to `work` in turn.
+-- failed (with the reason as the batch's error) if a dependency did not succeed. Failing it
+-- settles the batches waiting on it, which after_change adds to `work` in turn.
 local function settle(b)
   if redis.call('SISMEMBER', P .. 'held', b) == 0 then return end
   local verdict, why = check_dependencies(b)
   if verdict == 'held' then return end
   redis.call('SREM', P .. 'held', b)
-  local n = tonumber(redis.call('HGET', bkey(b), 'n') or '0')
-  local rows = all_rows(n)
   if verdict == 'queued' then
-    local moved = move_rows(b, rows, same('queued'), none)
-    if #moved > 0 then enqueue(b, moved, n) end
+    local moved, c = move(b, nil, 'queued', 'moved')
+    if c > 0 then enqueue(b, moved, c, tonumber(redis.call('HGET', bkey(b), 'n'))) end
   else
     common_err = why
-    move_rows(b, rows, same('failed'), none)
+    move(b, nil, 'failed')
   end
 end
 
@@ -507,183 +462,127 @@ local bk = bkey(batch)
 local out
 
 -- CREATE (a put). Python has already written the batch's frames and its hash ('n' rows,
--- 'after', ...). Here the batch gets its state array, which also marks it as existing
--- (Python refused the put if the batch existed). check_dependencies decides the first state of every row:
---   failed: a dependency did not succeed. The state array starts as all zeros (= 'new')
---           and move_rows moves every row to failed, so results, counts and doorbells are
---           written exactly as for any failure.
---   queued / held: no row can have finished yet, so the state array is built directly as
---           one string: the state's code repeated n times (one byte per row), and the
---           state's count is set to n. A queued
---           batch gets one work-queue entry for all its rows; a held one goes in the
---           'held' set and is registered with every unfinished dependency -- a task's
---           'rdeps:<uid>', a batch's 'rdeps_b:<batch>' -- so that its finishing settles it.
+-- 'after_b', ...). Here the batch gets 'submitted_at', which marks it as existing (Python
+-- refused the put if the batch existed), and its first state: check_dependencies decides
+-- it, and that state's bitmap is set to every row.
+--   queued: one work-queue entry for all its rows;
+--   held:   in the 'held' set, and registered with every unfinished dependency's
+--           'rdeps_b:<batch>', so that its finishing settles it;
+--   failed: a dependency did not succeed; after_change writes the error, rings the
+--           doorbell and settles dependents, as for any failure.
 -- The batch is also added to 'idx' (batch ids by time, for `el ls`).
 if create then
   local n = tonumber(redis.call('HGET', bk, 'n'))
-  local verdict, why, pending, pending_b = check_dependencies(batch)
+  local verdict, why, pending_b = check_dependencies(batch)
   redis.call('ZADD', P .. 'idx', now, batch)
+  redis.call('HSET', bk, 'submitted_at', now)
+  redis.call('SET', skey(batch, verdict), all_mask(n))
   if verdict == 'failed' then
-    redis.call('SET', bk .. ':s', string.rep('\\0', n))
     common_err = why
-    move_rows(batch, all_rows(n), same('failed'), none)
+    after_change(batch, 'failed')
+  elseif verdict == 'held' then
+    redis.call('SADD', P .. 'held', batch)
+    for _, d in ipairs(pending_b) do redis.call('SADD', P .. 'rdeps_b:' .. d, batch) end
   else
-    local c = CODE[verdict]
-    redis.call('SET', bk .. ':s', string.rep(string.char(c), n))
-    redis.call('HSET', bk, verdict, n)
-    if verdict == 'held' then
-      redis.call('SADD', P .. 'held', batch)
-      for _, u in ipairs(pending) do redis.call('SADD', P .. 'rdeps:' .. u, batch) end
-      for _, d in ipairs(pending_b) do redis.call('SADD', P .. 'rdeps_b:' .. d, batch) end
-    else
-      redis.call('XADD', P .. 'q', '*', 'batch', batch, 'rows', '')
-    end
+    redis.call('XADD', P .. 'q', '*', 'batch', batch, 'rows', '')
   end
   out = {1}
 else
   local n = tonumber(redis.call('HGET', bk, 'n') or '0')
-  local rows = parse_rows(rows_arg, n)
-  if to == 'submitted' then
+  -- M: the rows to move (nil = every row)
+  local M = nil
+  if rows_arg ~= '' then M = load_mask(batch, 'rows', rows_arg, rows_off) end
+  if n == 0 then
+    -- the batch is unknown or expired: nothing to move
+    ack(split(acks))
+    out = {0, '', 0}
+  elseif to == 'submitted' then
     -- TAKE. A bridge took this batch's work-queue entry (the rows it lists) and will send
-    -- them to the node right after. Each row's target is decided first:
-    --   failed     the batch was put in another task format than the bridge reads (fmt)
-    --   lost       the row was already sent max_attempts times (its attempts byte)
-    --   submitted  otherwise
-    -- move_rows applies them; a row that is no longer queued (e.g. cancelled since the
-    -- entry was added) is simply not moved. Every row that did move to submitted gets one
-    -- more attempt (a byte: max_attempts is below 256).
-    -- Answer: if no row is to be sent, the entry is acked here and {0, '', n} returned.
-    -- Otherwise {count, rows, n, frame 0, frame 1, ...}: the bridge sends the frames
-    -- (selecting the rows if not all of them went) and acks the entry once those finish.
-    local fmt_ok = fmt == redis.call('HGET', bk, 'fmt')
-    local at = open_arr(bk .. ':a', #rows)
-    local targets, errs = {}, {}
-    for i, r in ipairs(rows) do
-      local tries = arr_get(at, r)
-      if not fmt_ok then
-        targets[i] = 'failed'
-        errs[i] = 'task format mismatch: ' .. redis.call('HGET', bk, 'fmt') .. ' != ' .. fmt
-      elseif tries >= max_attempts then
-        targets[i] = 'lost'
-        errs[i] = 'lost after ' .. tries .. ' attempt(s)'
-      else
-        targets[i] = 'submitted'
+    -- them to the node right after:
+    --   the batch was put in another task format than the bridge reads (fmt): its rows
+    --     move to failed;
+    --   rows already sent max_attempts times (in akey(max_attempts)) move to lost;
+    --   the others move to submitted, and get one more attempt.
+    -- A row that is no longer queued (e.g. cancelled since the entry was added) is
+    -- simply not moved. Answer: if no row is to be sent, the entry is acked here and
+    -- {0, '', n} returned. Otherwise {count, rows, n, nf, frames...}: the bridge sends the
+    -- frames (selecting the rows if not all of them went) and acks the entry once those
+    -- finish. The frames come in the answer only if they total INLINE_FRAMES bytes or
+    -- less; bigger ones the bridge reads with plain GETs after this call, since copying
+    -- hundreds of MB through Lua holds Redis (about 0.2 s per 170 MB). They never change
+    -- while rows of the batch are out.
+    local put_fmt = redis.call('HGET', bk, 'fmt') or ''
+    local moved, sent = nil, 0
+    if put_fmt ~= fmt then
+      common_err = 'task format mismatch: ' .. put_fmt .. ' != ' .. fmt
+      move(batch, M, 'failed')
+    else
+      local upto = math.max(max_attempts, 1)
+      local spent = akey(batch, upto)
+      if max_attempts < 1 or count(spent) > 0 then
+        -- some rows may be out of attempts: L = the rows of M among them
+        if M == nil then M = load_mask(batch, 'rows', all_mask(n), 0) end
+        local L = tmp(batch, 'lost')
+        if max_attempts < 1 then
+          redis.call('BITOP', 'OR', L, M)
+        else
+          redis.call('BITOP', 'AND', L, M, spent)
+        end
+        if count(L) > 0 then
+          move(batch, L, 'lost')
+          redis.call('BITOP', 'XOR', M, M, L)
+        end
       end
+      moved, sent = move(batch, M, 'submitted', 'moved')
+      if sent > 0 then add_attempt(batch, moved, upto) end
     end
-    local moved, moved_to = move_rows(batch, rows,
-      function(i) return targets[i] end,
-      function(i) return errs[i] and {'0', '', errs[i]} or nil end)
-    local sent = {}
-    for i, r in ipairs(moved) do
-      if moved_to[i] == 'submitted' then
-        table.insert(sent, r)
-        arr_set(at, r, arr_get(at, r) + 1)
-      end
-    end
-    arr_flush(at)
-    if #sent == 0 then
+    if sent == 0 then
       ack(split(acks))
       out = {0, '', n}
     else
-      out = {#sent, rows_str(sent, n), n}
       local nf = tonumber(redis.call('HGET', bk, 'nf'))
-      for i = 0, nf - 1 do table.insert(out, redis.call('GET', bk .. ':f' .. i)) end
-    end
-  else
-    -- EVERY OTHER MOVE. With a target state (ARGV 2) every row moves to it: release
-    -- (back to queued, when a send failed or the node was lost), cancel, and so on. With
-    -- ARGV 2 = '' each row has its own target and result fields in ARGV 11.. (four values
-    -- per row: to, success, payload, error) -- that is how results are written (complete).
-    -- A release puts the rows that moved back on the work queue as a new entry. The
-    -- entries in `acks` are then acknowledged (their rows are finished or re-queued).
-    local target, fields = same(to), none
-    if to == '' then
-      -- row i's four values start at ARGV[11 + 4 * (i - 1)]
-      target = function(i) return ARGV[11 + (i - 1) * 4] end
-      fields = function(i)
-        local j = 11 + (i - 1) * 4
-        return {ARGV[j + 1], ARGV[j + 2], ARGV[j + 3]}
+      out = {sent, sent == n and '' or redis.call('GET', moved), n, nf}
+      -- small frames come back here (one round trip); big ones the bridge reads itself
+      local size = 0
+      for i = 0, nf - 1 do size = size + redis.call('STRLEN', bk .. ':f' .. i) end
+      if size <= INLINE_FRAMES then
+        for i = 0, nf - 1 do table.insert(out, redis.call('GET', bk .. ':f' .. i)) end
       end
     end
-    local moved = move_rows(batch, rows, target, fields)
-    if to == 'queued' and #moved > 0 then enqueue(batch, moved, n) end  -- release
+  elseif to == '' then
+    -- COMPLETE. M: the rows with a result; F: those that failed (inside M), so the done
+    -- ones are M XOR F. The rows that finish get their result rows appended; the entries
+    -- in `acks` (nothing of them left out) are acknowledged.
+    local F = load_mask(batch, 'failed_rows', ARGV[12], tonumber(ARGV[13]))
+    local D = tmp(batch, 'done_rows')
+    redis.call('BITOP', 'XOR', D, M, F)
+    local md, cd = move(batch, D, 'done', 'moved_done')
+    local mf, cf = move(batch, F, 'failed', 'moved_failed')
+    store_results(batch, cd + cf, md, mf, ARGV[14], ARGV[15], ARGV[16])
     ack(split(acks))
-    out = {#moved, rows_str(moved, n), n}
-  end
-end
-
--- Settle the batches waiting on tasks that finished in this call. settle() can finish more
--- tasks (failing a batch), which push their own dependents onto `work`, so loop until it
--- is empty. All of it happens inside this one atomic call.
-while #work > 0 do settle(table.remove(work)) end
-return out
-"""
-)
-
-# _INDEX: write the task index 't:<raw uid>' -> {batch (raw), row} for rows lo .. hi-1 of a batch
-# being put. The uids come from the batch's uids frame (key ':f2', 16 bytes per row), which
-# Python wrote just before, so the uids are never sent twice. Python calls this in chunks
-# of _INDEX_CHUNK rows so no single call blocks Redis for long. It is not a state change
-# (the batch has no states yet: _MOVE create runs after the last chunk). ARGV: batch, lo,
-# hi (batch raw). Answer: the number of rows indexed.
-_INDEX = (
-    _LUA_COMMON
-    + """
-local b, lo, hi = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
--- One read of the rows' uids: bytes 16*lo .. 16*hi - 1 of the uids frame (GETRANGE's end
--- is inclusive).
-local col = redis.call('GETRANGE', bkey(b) .. ':f2', lo * 16, hi * 16 - 1)
-for r = lo, hi - 1 do
-  -- row r's uid starts at byte 16 * (r - lo) of `col` (+ 1: Lua strings are 1-based)
-  local k = (r - lo) * 16
-  redis.call('HSET', P .. 't:' .. string.sub(col, k + 1, k + 16), 'batch', b, 'row', r)
-end
-return hi - lo
-"""
-)
-
-# _READ: read the records of tasks given by raw uid, in one call. A task's facts are spread
-# over keys: its own hash 't:<uid>' (batch, row, and once finished success / error /
-# finished_at / result), the batch's state and attempts arrays (one cell per row), and the
-# batch hash (after, submitted_at, shared by the batch's tasks). This gathers them.
-# ARGV: with_result ('1' to include the result payload, which can be big), then the raw
-# uids. Answer: a flat list, _READ_FIELDS values per uid, in order: batch (raw), row, state code,
-# attempts, success, error, finished_at, after, submitted_at, result, after_b. A value that
-# is missing is false (None in Python); an unknown task gives eleven falses.
-_READ_FIELDS = 11
-_READ = (
-    _LUA_COMMON
-    + """
-local with_result = ARGV[1] == '1'
-local out = {}
-for i = 2, #ARGV do
-  local tk = P .. 't:' .. ARGV[i]
-  -- h[1..6] = batch, row, success, error, finished_at, result. Without with_result the
-  -- 6th field asked for is 'batch' again, a cheap placeholder that is never returned.
-  local h = redis.call('HMGET', tk, 'batch', 'row', 'success', 'error', 'finished_at',
-                       with_result and 'result' or 'batch')
-  if not h[1] then  -- unknown task (never put, or expired): eleven falses keep the alignment
-    for _ = 1, 11 do table.insert(out, false) end
+    out = {cd + cf, '', n}
   else
-    -- the task's state and attempts (one byte each) at its row of the batch's
-    -- arrays, then the per-batch fields
-    local bk, r = bkey(h[1]), tonumber(h[2])
-    local code = redis.call('BITFIELD', bk .. ':s', 'GET', 'u8', '#' .. r)[1]
-    local tries = redis.call('BITFIELD', bk .. ':a', 'GET', 'u8', '#' .. r)[1]
-    local b = redis.call('HMGET', bk, 'after', 'submitted_at', 'after_b')
-    table.insert(out, h[1]); table.insert(out, r); table.insert(out, code)
-    table.insert(out, tries); table.insert(out, h[3] or false); table.insert(out, h[4] or false)
-    table.insert(out, h[5] or false); table.insert(out, b[1] or false)
-    table.insert(out, b[2] or false)
-    table.insert(out, with_result and (h[6] or false) or false)
-    table.insert(out, b[3] or false)
+    -- EVERY OTHER MOVE: every row to `to`. Release (back to queued, when a send failed or
+    -- the node was lost) puts the rows that moved back on the work queue as a new entry;
+    -- cancel only moves them. The entries in `acks` are then acknowledged.
+    local moved, c = move(batch, M, to, 'moved')
+    if to == 'queued' and c > 0 then enqueue(batch, moved, c, n) end  -- release
+    ack(split(acks))
+    out = {c, '', n}
   end
 end
+
+-- Settle the batches waiting on batches settled in this call. settle() can fail more
+-- batches, which push their own dependents onto `work`, so loop until it is empty. All of
+-- it happens inside this one atomic call.
+while #work > 0 do settle(table.remove(work)) end
+-- The temporary keys go before anyone can see them.
+for k in pairs(temps) do redis.call('DEL', k) end
 return out
 """
 )
 
-_SCRIPTS = {"move": _MOVE, "index": _INDEX, "read": _READ}
+_SCRIPTS = {"move": _MOVE}
 
 
 def _to_str(v) -> Optional[str]:
@@ -711,12 +610,26 @@ def _bhex(raw) -> str:
     return bytes(raw).hex()
 
 
-def _states(arr: bytes, n: int) -> np.ndarray:
-    """Per-row state codes of a batch's state array (one byte per row; missing rows: 0)."""
-    codes = np.frombuffer(arr, dtype=np.uint8)
-    out = np.zeros(n, dtype=np.uint8)
-    out[: min(n, len(codes))] = codes[:n]
-    return out
+# The states a stored row can be in (one bitmap each); NEW is no bit set.
+_STATES = [s for s in TaskState if s != TaskState.NEW]
+
+
+def _row_mask(rows) -> Tuple[bytes, int]:
+    """Rows as the script takes them: a bitmap (bit r = row r, most significant bit first,
+    as Redis numbers bits) covering only the bytes the rows span, and the byte it starts
+    at. Never empty: an empty bitmap means every row."""
+    rows = np.unique(np.asarray(rows, dtype=np.int64))
+    if len(rows) == 0:
+        raise ValueError("no rows")
+    lo = int(rows[0]) // 8
+    bits = np.zeros((int(rows[-1]) // 8 - lo + 1) * 8, dtype=np.uint8)
+    bits[rows - lo * 8] = 1
+    return np.packbits(bits).tobytes(), lo
+
+
+def _mask_rows(mask: bytes, n: int) -> np.ndarray:
+    """The rows of a bitmap from byte 0 (a take's answer, a queue entry)."""
+    return np.flatnonzero(np.unpackbits(np.frombuffer(mask, dtype=np.uint8))[:n])
 
 
 class RedisMailboxClient(MailboxClient):
@@ -754,14 +667,6 @@ class RedisMailboxClient(MailboxClient):
         return _PREFIX + ":".join(parts)
 
     @staticmethod
-    def _task_key(uid: bytes) -> bytes:
-        return _PREFIX.encode() + b"t:" + uid
-
-    @staticmethod
-    def _doorbell_key(uid: bytes) -> bytes:
-        return _PREFIX.encode() + b"w:" + uid
-
-    @staticmethod
     def _batch_key(batch: str, suffix: str = "") -> bytes:
         """The key of batch ``batch`` (its 32-hex id) plus ``suffix``: ``el:b:<16 raw
         bytes><suffix>``."""
@@ -771,16 +676,28 @@ class RedisMailboxClient(MailboxClient):
 
     def _add_move(self, p, batch: str, to: Optional[TaskState], rows="*", *, acks=(),
                   max_attempts: int = 0, fmt: str = "", create: bool = False, error: str = "",
-                  per_row: Sequence[tuple] = ()) -> None:  # fmt: skip
-        """Queue one `_MOVE` on pipeline ``p``: ``rows`` (``"*"`` or row numbers) of ``batch``
-        to ``to`` (None: per row, from ``per_row`` = ``(to, success, payload, error)`` each);
-        ``acks``: work-queue entries to ack. The batch goes to the script raw."""
-        if not isinstance(rows, str):
-            rows = ",".join(str(int(r)) for r in rows)
-        flat = [x for t, ok, payload, err in per_row for x in (t.value, int(ok), payload, err)]
-        p.evalsha(self._sha["move"], 0, _braw(batch), to.value if to is not None else "", rows,
-                  ",".join(acks), self.result_ttl, time.time(), max_attempts, fmt,
-                  int(create), error, *flat)  # fmt: skip
+                  results: Optional[ResultChunk] = None) -> None:  # fmt: skip
+        """Queue one `_MOVE` on pipeline ``p``: ``rows`` of ``batch`` to ``to``, or with
+        ``results`` (a complete) each of its rows to done / failed, storing the result rows;
+        ``acks``: work-queue entries to ack. ``rows``: ``"*"`` (all), row numbers (never
+        empty), or a queue entry's bitmap (bytes). The batch goes to the script raw."""
+        extra = ()
+        if results is not None:
+            rows = np.asarray(results.rows, dtype=np.int64)
+            failed = rows[np.frombuffer(results.states, dtype=np.uint8)
+                          == STATE_CODE[TaskState.FAILED]]  # fmt: skip
+            fmask, foff = _row_mask(failed) if len(failed) else (b"", 0)
+            extra = (fmask, foff, rows.astype("<i4").tobytes(), results.payload,
+                     np.ascontiguousarray(results.offsets, dtype="<i8").tobytes())  # fmt: skip
+        if isinstance(rows, str):
+            mask, off = b"", 0  # "*"
+        elif isinstance(rows, bytes):
+            mask, off = rows, 0
+        else:
+            mask, off = _row_mask(rows)
+        p.evalsha(self._sha["move"], 0, _braw(batch), to.value if to is not None else "", mask,
+                  off, ",".join(acks), self.result_ttl, time.time(), max_attempts, fmt,
+                  int(create), error, *extra)  # fmt: skip
 
     def _run(self, build: Callable) -> list:
         """``build(p)`` on a pipeline, executed: one round trip. Plain ``EVALSHA`` (a redis-py
@@ -800,143 +717,200 @@ class RedisMailboxClient(MailboxClient):
 
     @staticmethod
     def _moved_rows(res) -> Optional[np.ndarray]:
-        """The moved rows of a `_MOVE` answer: None for all (``'*'``)."""
-        s = _to_str(res[1]) or ""
-        if s == "*":
-            return None
-        return np.array([int(x) for x in s.split(",") if x], dtype=np.int64)
+        """The moved rows of a take's answer: None for all (``''``), else from its bitmap."""
+        mask, n = bytes(res[1] or b""), int(res[2])
+        return None if not mask else _mask_rows(mask, n)
 
     # ------------------------------------------------------------------ producers
 
-    def put(self, frames, batch, after=()) -> List[str]:
+    def put(self, frames, batch, after=()) -> str:
         from ensemble_launcher.comm.messages import TaskUpdate
         from ensemble_launcher.ensemble.ensemble import TASK_FORMAT
 
         frames = [bytes(f) for f in frames]
-        update = TaskUpdate.from_byte_array(frames)
-        n = update.ntasks
+        n = TaskUpdate.from_byte_array(frames).ntasks
         if n == 0:
             raise ValueError("a batch needs at least one task")
-        uids = update.uids()
         if _uid(batch) is None:
             raise ValueError(f"a batch id is 32 hex characters (new_batch_id), not {batch!r}")
         after = list(after)
-        dep_uids, dep_batches = [], []
-        # A dep is a task or a batch already in the mailbox (both ids are 32 hex characters:
-        # which one is found by looking), checked before anything is written. Both are
-        # stored raw, 16 bytes each: tasks in 'after', batches in 'after_b'.
+        # Dependencies are batches already in the mailbox, checked before anything is
+        # written; stored raw, 16 bytes each, in 'after_b'.
         if after:
-            raw = [_uid(d) for d in after]
-            bad = [d for d, u in zip(after, raw) if u is None]
+            bad = [d for d in after if _uid(d) is None]
             if bad:
                 raise KeyError(f"unknown dependency {bad[0]}")
             with self.r.pipeline(transaction=False) as p:
-                for d, u in zip(after, raw):
-                    p.exists(self._task_key(u))
-                    p.exists(self._batch_key(d, ":s"))
+                for d in after:
+                    p.hexists(self._batch_key(d), "submitted_at")
                 found = p.execute()
-            for i, (d, u) in enumerate(zip(after, raw)):
-                if found[2 * i]:
-                    dep_uids.append(u)
-                elif found[2 * i + 1]:
-                    dep_batches.append(u)
-                else:
+            for d, ok in zip(after, found):
+                if not ok:
                     raise KeyError(f"unknown dependency {d}")
         bk = self._batch_key(batch)
-        if self.r.exists(bk, bk + b":s"):
+        if self.r.exists(bk):
             raise ValueError(f"batch {batch} already exists")
 
         def build(p):
             for i, f in enumerate(frames):
                 p.set(self._batch_key(batch, f":f{i}"), f)
             p.hset(bk, mapping={"n": n, "nf": len(frames), "fmt": TASK_FORMAT,
-                                "after": b"".join(dep_uids), "after_b": b"".join(dep_batches),
-                                "submitted_at": time.time()})  # fmt: skip
-            for lo in range(0, n, _INDEX_CHUNK):
-                p.evalsha(self._sha["index"], 0, _braw(batch), lo, min(lo + _INDEX_CHUNK, n))
+                                "after_b": b"".join(_uid(d) for d in after)})  # fmt: skip
             self._add_move(p, batch, TaskState.QUEUED, create=True)
 
         self._run(build)
-        return [u.hex() for u in uids]
+        return batch
 
-    def _locate(self, ids: Sequence[str]) -> List[Optional[Tuple[str, int]]]:
-        """``(batch, row)`` per task id (None: unknown or expired)."""
-        uids = [_uid(i) for i in ids]
-        with self.r.pipeline(transaction=False) as p:
-            for u in uids:
-                if u is not None:
-                    p.hmget(self._task_key(u), "batch", "row")
-            found = iter(p.execute())
-        out = []
-        for u in uids:
-            h = next(found) if u is not None else (None, None)
-            out.append(None if h[0] is None else (_bhex(h[0]), int(h[1])))
-        return out
-
-    def cancel(self, ids) -> List[bool]:
-        ids = list(ids)
-        where = self._locate(ids)
-        by_batch: Dict[str, List[int]] = defaultdict(list)
-        for loc in where:
-            if loc is not None:
-                by_batch[loc[0]].append(loc[1])
-        batches = list(by_batch)
-        res = self._run(lambda p: [
-            self._add_move(p, b, TaskState.CANCELLED, by_batch[b], error="cancelled")
-            for b in batches
-        ])  # fmt: skip
-        moved = set()
-        for b, r in zip(batches, res):
-            rows = self._moved_rows(r)
-            moved.update((b, int(x)) for x in (by_batch[b] if rows is None else rows))
-        return [loc is not None and loc in moved for loc in where]
+    def cancel(self, batch: str, rows=None) -> Optional[int]:
+        n = self._size(batch)
+        if n is None:
+            return None
+        if rows is not None:
+            rows = np.asarray(list(rows), dtype=np.int64)
+            rows = rows[(rows >= 0) & (rows < n)]
+            if len(rows) == 0:
+                return 0
+        else:
+            rows = "*"
+        (res,) = self._run(
+            lambda p: self._add_move(p, batch, TaskState.CANCELLED, rows, error="cancelled")
+        )
+        return int(res[0])
 
     # ------------------------------------------------------------------ readers
 
-    def _records(self, ids, with_task: bool) -> List[Optional[MailboxRecord]]:
-        ids = list(ids)
-        uids = [_uid(i) for i in ids]
-        known = [u for u in uids if u is not None]
-        flat = []
-        if known:
-            flat = self._run(lambda p: p.evalsha(self._sha["read"], 0, int(with_task), *known))[0]
-        rows = iter([flat[i : i + _READ_FIELDS] for i in range(0, len(flat), _READ_FIELDS)])
-        out = []
-        for id, u in zip(ids, uids):
-            v = next(rows) if u is not None else [None]
-            # unknown (or expired), or code 0: indexed by a put not finished yet
-            if not v[0] or not v[2]:
-                out.append(None)
-                continue
-            batch, row, code, tries, succ, err, fin, after, sub, result, after_b = v
-            deps = after + after_b  # raw ids, 16 bytes each
-            succ = _to_str(succ)
-            out.append(MailboxRecord(
-                id=id,
-                batch=_bhex(batch),
-                row=int(row),
-                state=CODE_STATE[int(code)],
-                attempts=int(tries),
-                submitted_at=float(sub) if sub else None,
-                finished_at=float(fin) if fin else None,
-                after=[bytes(deps[i : i + _UID]).hex() for i in range(0, len(deps), _UID)],
-                success=None if succ is None else succ == "1",
-                result=result or None,
-                error=_to_str(err) or None,
-            ))  # fmt: skip
-        return out
+    def _head(self, batch: str, p=None):
+        """``HMGET n submitted_at amax error`` of the batch, on pipeline ``p`` if given."""
+        fields = ("n", "submitted_at", "amax", "error")
+        if p is not None:
+            return p.hmget(self._batch_key(batch), fields)
+        return self.r.hmget(self._batch_key(batch), fields)
 
-    def status(self, ids, with_task: bool = False):
-        return self._records(ids, with_task)
+    @staticmethod
+    def _exists(head) -> bool:
+        """Whether a batch exists, from its `_head`: put and created (``submitted_at``)."""
+        return head[0] is not None and head[1] is not None
+
+    def _size(self, batch: str) -> Optional[int]:
+        """The batch's task count (None: unknown, expired, or a put not finished yet)."""
+        head = self._head(batch)
+        return int(head[0]) if self._exists(head) else None
+
+    def _states_of(self, batch: str, rows: np.ndarray, amax: int):
+        """The state codes (`STATE_CODE`) and attempts of ``rows`` (in range), as two uint8
+        arrays aligned with them: one pipeline of ``GETRANGE``s over the bytes the rows span,
+        of every state bitmap and attempt bitmap."""
+        codes = np.full(len(rows), STATE_CODE[TaskState.NEW], dtype=np.uint8)
+        tries = np.zeros(len(rows), dtype=np.uint8)
+        if len(rows) == 0:
+            return codes, tries
+        lo, hi = int(rows.min()) // 8, int(rows.max()) // 8
+        keys = [self._batch_key(batch, f":s:{s.value}") for s in _STATES]
+        keys += [self._batch_key(batch, f":a{k}") for k in range(1, amax + 1)]
+        with self.r.pipeline(transaction=False) as p:
+            for k in keys:
+                p.getrange(k, lo, hi)
+            vals = p.execute()
+        idx = rows - lo * 8
+        width = (hi - lo + 1) * 8
+
+        def bits(v):
+            b = np.zeros(width, dtype=bool)
+            got = np.unpackbits(np.frombuffer(v or b"", dtype=np.uint8)).astype(bool)
+            b[: len(got)] = got[:width]
+            return b[idx]
+
+        for s, v in zip(_STATES, vals[: len(_STATES)]):
+            codes[bits(v)] = STATE_CODE[s]
+        for v in vals[len(_STATES) :]:
+            tries += bits(v)
+        return codes, tries
+
+    @staticmethod
+    def _rows_in(rows, n: int) -> np.ndarray:
+        rows = np.arange(n) if rows is None else np.asarray(rows, dtype=np.int64)
+        return rows[(rows >= 0) & (rows < n)]
+
+    def status(self, batch: str) -> Optional[BatchInfo]:
+        with self.r.pipeline(transaction=False) as p:
+            p.hmget(self._batch_key(batch), "n", "submitted_at", "finished_at", "error")
+            p.hget(self._batch_key(batch), "after_b")  # raw ids: read on its own
+            for s in _STATES:
+                p.bitcount(self._batch_key(batch, f":s:{s.value}"))
+            (n, sub, fin, err), after_b, *counts = p.execute()
+        if n is None or sub is None:
+            return None
+        after_b = after_b or b""
+        return BatchInfo(
+            id=batch,
+            n=int(n),
+            counts={s: int(c) for s, c in zip(_STATES, counts)},
+            submitted_at=float(sub),
+            finished_at=float(fin) if fin else None,
+            after=[after_b[i : i + _UID].hex() for i in range(0, len(after_b), _UID)],
+            error=_to_str(err) or None,
+        )
+
+    def row_states(self, batch: str, rows=None):
+        head = self._head(batch)
+        if not self._exists(head):
+            return None
+        rows = self._rows_in(rows, int(head[0]))
+        codes, tries = self._states_of(batch, rows, int(head[2] or 0))
+        return rows, codes, tries
+
+    def results(self, batch: str, rows=None) -> Optional[BatchResults]:
+        bk = self._batch_key(batch)
+        whole = rows is None
+        with self.r.pipeline(transaction=False) as p:
+            self._head(batch, p)
+            p.get(bk + b":r:r")
+            p.get(bk + b":r:o")
+            if whole:
+                p.get(bk + b":r:f")
+            res = p.execute()
+        head, stored_rows, ends = res[:3]
+        if not self._exists(head):
+            return None
+        n = int(head[0])
+        rows = self._rows_in(rows, n)
+        codes, tries = self._states_of(batch, rows, int(head[2] or 0))
+        # where row r's result is: its position in the stored order (-1: none). Every stored
+        # row is there once: a row's result is stored only when it first finishes.
+        stored_rows = np.frombuffer(stored_rows or b"", dtype="<i4")
+        ends = np.frombuffer(ends or b"", dtype="<i8")
+        k = min(len(stored_rows), len(ends))  # equal, unless read during an append
+        where = np.full(n, -1, dtype=np.int64)
+        where[stored_rows[:k]] = np.arange(k)
+        offsets = np.concatenate([np.zeros(1, dtype=np.int64), ends[:k]])
+        pos = where[rows]
+        if whole:
+            payload = res[3] or b""
+        else:
+            # only the rows asked: one GETRANGE each, repacked as a column of their own
+            have = np.flatnonzero(pos >= 0)
+            with self.r.pipeline(transaction=False) as p:
+                for i in have:
+                    j = int(pos[i])
+                    p.getrange(bk + b":r:f", int(offsets[j]), int(offsets[j + 1]) - 1)
+                pieces = p.execute() if len(have) else []
+            payload = b"".join(pieces)
+            offsets = np.zeros(len(pieces) + 1, dtype=np.int64)
+            np.cumsum([len(x) for x in pieces], out=offsets[1:])
+            pos = np.full(len(rows), -1, dtype=np.int64)
+            pos[have] = np.arange(len(have))
+        return BatchResults(batch=batch, rows=rows, states=codes, attempts=tries, pos=pos,
+                            payload=payload, offsets=offsets,
+                            error=_to_str(head[3]) or None)  # fmt: skip
 
     def _wait_for_doorbell(self, bell, deadline: Optional[float]) -> bool:
         """Block until doorbell ``bell`` has rung or ``deadline`` passes; whether it rang.
-        The caller first checks that the task (or batch) exists: an unknown one's bell
-        never rings. ``BLMOVE bell bell`` is a move from the list to itself: it blocks while
-        the list is empty (or the key missing) and, once rung, rotates the token in place, so
-        the token, the key and its expiry stay and every waiter sees it; a bell already rung
-        returns at once. In bounded chunks: the client's socket timeout would cut an endless
-        block, and a ring still wakes us at once."""
+        The caller first checks that the batch exists: an unknown one's bell never rings.
+        ``BLMOVE bell bell`` is a move from the list to itself: it blocks while the list is
+        empty (or the key missing) and, once rung, rotates the token in place, so the token,
+        the key and its expiry stay and every waiter sees it; a bell already rung returns at
+        once. In bounded chunks: the client's socket timeout would cut an endless block, and
+        a ring still wakes us at once."""
         while True:
             block = _WAIT_CHUNK_S
             if deadline is not None:
@@ -946,63 +920,42 @@ class RedisMailboxClient(MailboxClient):
             if self.r.blmove(bell, bell, block, "RIGHT", "LEFT") is not None:
                 return True
 
-    def wait(self, ids, timeout: Optional[float] = None):
-        ids = list(ids)
+    def wait(self, batch: str, timeout: Optional[float] = None) -> Optional[BatchInfo]:
         deadline = None if timeout is None else time.monotonic() + timeout
-        # One round trip: does each task exist, and has its bell rung (LMOVE: the
-        # non-blocking rotate)? Only tasks that exist and haven't finished are waited on.
-        uids = [u for u in (_uid(i) for i in ids) if u is not None]
+        # One round trip: does the batch exist, and has its bell rung (LMOVE: the
+        # non-blocking rotate)? Only an unfinished batch is waited on.
+        bell = self._batch_key(batch, ":w")
         with self.r.pipeline(transaction=False) as p:
-            for u in uids:
-                p.exists(self._task_key(u))
-                p.lmove(self._doorbell_key(u), self._doorbell_key(u), "RIGHT", "LEFT")
-            res = p.execute()
-        open_uids = [u for u, exists, rung in zip(uids, res[::2], res[1::2]) if exists and not rung]
-        for u in open_uids:
-            if not self._wait_for_doorbell(self._doorbell_key(u), deadline):
-                break  # timed out
-        return self._records(ids, with_task=True)
+            p.hexists(self._batch_key(batch), "submitted_at")
+            p.lmove(bell, bell, "RIGHT", "LEFT")
+            exists, rung = p.execute()
+        if not exists:
+            return None
+        if rung is None:
+            self._wait_for_doorbell(bell, deadline)
+        return self.status(batch)
 
-    def list(self, state=None, limit: int = 100) -> List[MailboxRecord]:
-        out: List[MailboxRecord] = []
-        start, page = 0, 20
+    def list(self, limit: int = 100) -> List[BatchInfo]:
+        out: List[BatchInfo] = []
+        start, page = 0, 50
         while len(out) < limit:
             raw = self.r.zrevrange(self._idx, start, start + page - 1)
             if not raw:
                 break
-            batches = [_bhex(b) for b in raw]
             start += page
-            with self.r.pipeline(transaction=False) as p:
-                for b in batches:
-                    p.hget(self._batch_key(b), "n")
-                    p.get(self._batch_key(b, ":s"))
-                res = p.execute()
-            gone = [b for b, n in zip(raw, res[::2]) if n is None]
+            gone = []
+            for b in raw:
+                info = self.status(_bhex(b))
+                if info is None:
+                    gone.append(b)
+                elif len(out) < limit:
+                    out.append(info)
             if gone:
                 self.r.zrem(self._idx, *gone)  # expired batches
                 start -= len(gone)
-            for b, n, bits in zip(batches, res[::2], res[1::2]):
-                if n is None:
-                    continue
-                codes = _states(bits, int(n))
-                rows = np.arange(int(n))[::-1]  # newest first
-                if state is not None:
-                    rows = rows[codes[rows] == STATE_CODE[state]]
-                rows = rows[: limit - len(out)]
-                if len(rows) == 0:
-                    continue
-                with self.r.pipeline(transaction=False) as p:
-                    for r in rows:
-                        p.getrange(self._batch_key(b, f":f{_FRAME_UIDS}"), int(r) * _UID,
-                                   int(r) * _UID + _UID - 1)  # fmt: skip
-                    ids = [u.hex() for u in p.execute()]
-                out.extend(r for r in self._records(ids, with_task=False)
-                           if r is not None and (state is None or r.state == state))  # fmt: skip
-                if len(out) >= limit:
-                    break
-        return out[:limit]
+        return out
 
-    def task_info(self, records) -> List[Dict]:
+    def task_info(self, batch: str, rows) -> List[Dict]:
         from ensemble_launcher.ensemble.ensemble import (
             META_DTYPE,
             decode_meta_array,
@@ -1010,96 +963,40 @@ class RedisMailboxClient(MailboxClient):
         )
 
         size = META_DTYPE.itemsize
+        rows = [int(r) for r in rows]
         with self.r.pipeline(transaction=False) as p:
-            for rec in records:
-                if rec is not None:
-                    p.getrange(self._batch_key(rec.batch, f":f{_FRAME_META}"), rec.row * size,
-                               rec.row * size + size - 1)  # fmt: skip
-            metas = iter(p.execute())
-        return [
-            info_dict(meta_row_values(decode_meta_array(next(metas)), 0)) if rec is not None else {}
-            for rec in records
-        ]
+            for r in rows:
+                p.getrange(
+                    self._batch_key(batch, f":f{_FRAME_META}"), r * size, r * size + size - 1
+                )
+            metas = p.execute()
+        return [info_dict(meta_row_values(decode_meta_array(m), 0)) if m else {} for m in metas]
 
-    def task(self, id: str):
+    def task(self, batch: str, row: int):
         from ensemble_launcher.ensemble.ensemble import META_DTYPE, decode_task
 
-        (loc,) = self._locate([id])
-        if loc is None:
+        n = self._size(batch)
+        if n is None or not 0 <= row < n:
             return None
-        batch, row = loc
         size = META_DTYPE.itemsize
         with self.r.pipeline(transaction=False) as p:
+            p.getrange(
+                self._batch_key(batch, f":f{_FRAME_UIDS}"), row * _UID, row * _UID + _UID - 1
+            )
             p.getrange(
                 self._batch_key(batch, f":f{_FRAME_META}"), row * size, row * size + size - 1
             )
             p.getrange(self._batch_key(batch, f":f{_FRAME_DEEP_OFF}"), row * 8, row * 8 + 15)
-            meta, off = p.execute()
+            uid, meta, off = p.execute()
         start, end = np.frombuffer(off, dtype=np.int64)
         deep = self.r.getrange(self._batch_key(batch, f":f{_FRAME_DEEP}"), int(start), int(end) - 1)
-        return decode_task(_uid(id), meta, deep)
-
-    # ------------------------------------------------------------------ batches
-
-    def batch_status(self, batch: str) -> Optional[BatchInfo]:
-        # Only the fields used: 'after' / 'after_b' hold raw ids, which don't decode as text.
-        states = [s for s in TaskState if s != TaskState.NEW]
-        fields = ["n", "submitted_at"] + [s.value for s in states]
-        with self.r.pipeline(transaction=False) as p:
-            p.hmget(self._batch_key(batch), fields)
-            p.exists(self._batch_key(batch, ":s"))
-            vals, has_states = p.execute()
-        if vals[0] is None or not has_states:
-            return None
-        counts = {s: int(v or 0) for s, v in zip(states, vals[2:])}
-        return BatchInfo(id=batch, n=int(vals[0]), counts=counts,
-                         submitted_at=float(vals[1]) if vals[1] else None)  # fmt: skip
-
-    def batch_tasks(self, batch, state=None, offset: int = 0, limit=None):
-        with self.r.pipeline(transaction=False) as p:
-            p.hget(self._batch_key(batch), "n")
-            p.get(self._batch_key(batch, ":s"))
-            n, bits = p.execute()
-        if n is None or bits is None:
-            return []
-        codes = _states(bits, int(n))
-        rows = np.arange(offset, int(n))
-        if state is not None:
-            rows = rows[codes[rows] == STATE_CODE[state]]
-        if limit is not None:
-            rows = rows[:limit]
-        if len(rows) == 0:
-            return []
-        fk = self._batch_key(batch, f":f{_FRAME_UIDS}")
-        if len(rows) > 1000:
-            col = self.r.get(fk) or b""
-            uids = [col[int(r) * _UID : int(r) * _UID + _UID] for r in rows]
-        else:
-            with self.r.pipeline(transaction=False) as p:
-                for r in rows:
-                    p.getrange(fk, int(r) * _UID, int(r) * _UID + _UID - 1)
-                uids = p.execute()
-        return [(u.hex(), CODE_STATE[int(codes[r])]) for u, r in zip(uids, rows)]
-
-    def wait_batch(self, batch: str, timeout: Optional[float] = None) -> Optional[BatchInfo]:
-        deadline = None if timeout is None else time.monotonic() + timeout
-        if self.batch_status(batch) is None:
-            return None
-        self._wait_for_doorbell(self._batch_key(batch, ":w"), deadline)
-        return self.batch_status(batch)
-
-    def cancel_batch(self, batch: str) -> Optional[Tuple[int, int]]:
-        info = self.batch_status(batch)
-        if info is None:
-            return None
-        (res,) = self._run(
-            lambda p: self._add_move(p, batch, TaskState.CANCELLED, "*", error="cancelled")
-        )
-        return int(res[0]), info.n
+        return decode_task(uid, meta, deep)
 
     # ------------------------------------------------------------------ the bridge
 
-    def _take_entries(self, entries: List[Tuple[str, str, str]], max_attempts: int) -> List[Claim]:
+    def _take_entries(
+        self, entries: List[Tuple[str, str, bytes]], max_attempts: int
+    ) -> List[Claim]:
         """Claims for ``(entry, batch, rows)`` this consumer now owns: the take move per
         entry. An entry with nothing left to send is acked by the move and gives no claim."""
         from ensemble_launcher.ensemble.ensemble import TASK_FORMAT
@@ -1109,19 +1006,35 @@ class RedisMailboxClient(MailboxClient):
                            max_attempts=max_attempts, fmt=TASK_FORMAT)
             for entry, batch, rows in entries
         ])  # fmt: skip
-        claims = []
-        for (entry, batch, _), r in zip(entries, res):
-            if int(r[0]) == 0:
-                continue
-            claims.append(Claim(entry=entry, batch=batch, frames=list(r[3:]),
+        sent = [(e, r) for e, r in zip(entries, res) if int(r[0]) > 0]
+        if not sent:
+            return []
+        # Big frames don't come in the answer: read with plain GETs, which don't hold Redis
+        # while it writes them out.
+        big = [(batch, int(r[3])) for (_, batch, _), r in sent if len(r) == 4]
+        fetched = []
+        if big:
+            with self.r.pipeline(transaction=False) as p:
+                for batch, nf in big:
+                    for i in range(nf):
+                        p.get(self._batch_key(batch, f":f{i}"))
+                fetched = p.execute()
+        claims, at = [], 0
+        for (entry, batch, _), r in sent:
+            nf = int(r[3])
+            if len(r) == 4:
+                frames, at = fetched[at : at + nf], at + nf
+            else:
+                frames = list(r[4:])
+            claims.append(Claim(entry=entry, batch=batch, frames=frames,
                                 rows=self._moved_rows(r), n=int(r[2])))  # fmt: skip
         return claims
 
     @staticmethod
-    def _entries(items) -> List[Tuple[str, str, str]]:
+    def _entries(items) -> List[Tuple[str, str, bytes]]:
         """``(entry, batch, rows)`` of stream items. An item without fields is an entry
         deleted from the stream, which Redis < 7 still hands to XCLAIM: skipped."""
-        return [(_to_str(entry), _bhex(fields[b"batch"]), _to_str(fields[b"rows"]))
+        return [(_to_str(entry), _bhex(fields[b"batch"]), bytes(fields[b"rows"]))
                 for entry, fields in items if fields]  # fmt: skip
 
     def take(self, consumer: str, block_s: float, max_attempts: int) -> Optional[Claim]:
@@ -1140,15 +1053,21 @@ class RedisMailboxClient(MailboxClient):
                 return claims[0]
             # nothing to send in that entry (cancelled, finished): try the next one
 
-    def complete(self, outcomes: Sequence[Outcome]) -> None:
-        by_batch: Dict[str, List[Outcome]] = defaultdict(list)
-        for o in outcomes:
-            by_batch[o.batch].append(o)
+    def complete(self, results: Sequence[ResultChunk]) -> None:
+        # One move per _ROWS_PER_SCRIPT rows, so no call holds the server for long. A batch's
+        # acks go with its last move: an entry is acked only once all its rows are stored.
+        by_batch: Dict[str, List[ResultChunk]] = defaultdict(list)
+        for c in results:
+            by_batch[c.batch].append(c)
+        moves = []
+        for chunks in by_batch.values():
+            c = ResultChunk.concat(chunks)
+            n = len(c.rows)
+            for lo in range(0, n, _ROWS_PER_SCRIPT):
+                hi = min(lo + _ROWS_PER_SCRIPT, n)
+                moves.append(c.select(lo, hi, c.acks if hi == n else []))
         self._run(lambda p: [
-            self._add_move(p, b, None, [o.row for o in os],
-                           acks=[o.entry for o in os if o.entry],
-                           per_row=[(o.state, o.success, o.payload, "") for o in os])
-            for b, os in by_batch.items()
+            self._add_move(p, c.batch, None, acks=c.acks, results=c) for c in moves
         ])  # fmt: skip
 
     def release(self, items) -> None:
@@ -1159,7 +1078,7 @@ class RedisMailboxClient(MailboxClient):
             rs.extend(int(r) for r in rows)
         self._run(lambda p: [
             self._add_move(p, b, TaskState.QUEUED, rs, acks=entries)
-            for b, (entries, rs) in by_batch.items()
+            for b, (entries, rs) in by_batch.items() if rs
         ])  # fmt: skip
 
     def heartbeat(self, consumer: str, ttl_s: float) -> bool:
@@ -1173,7 +1092,7 @@ class RedisMailboxClient(MailboxClient):
             for c in others:
                 p.exists(self._key("bridge", c))
             alive = p.execute()
-        entries: List[Tuple[str, str, str]] = []
+        entries: List[Tuple[str, str, bytes]] = []
         for c, is_alive in zip(others, alive):
             if is_alive:
                 continue
