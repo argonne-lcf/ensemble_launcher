@@ -223,7 +223,7 @@ class _HandleBase:
 
     async def lost(self, actor_id: Optional[str] = None) -> str:
         """Return once the actor is lost (no heartbeat for ``heartbeat_timeout``, or
-        `mark_lost`), with why."""
+        `_mark_lost`), with why."""
         tid = self._target(actor_id)
         await self._lost_events.setdefault(tid, asyncio.Event()).wait()
         return self._lost_reasons.get(tid, "lost")
@@ -237,10 +237,10 @@ class _HandleBase:
     def _on_stopped(self, actor_id: str) -> None:
         """The actor confirmed `stop`: it is gone, so it is lost (reason ``"stopped"``,
         failing calls still waiting on it) and no longer pinged."""
-        self.mark_lost(actor_id, "stopped")
+        self._mark_lost(actor_id, "stopped")
         self._watched.discard(actor_id)
 
-    def mark_lost(self, actor_id: str, reason: str = "actor is lost") -> None:
+    def _mark_lost(self, actor_id: str, reason: str = "actor is lost") -> None:
         """Declare an actor lost now: fail its pending calls with `ActorLost`."""
         ev = self._lost_events.setdefault(actor_id, asyncio.Event())
         if ev.is_set():
@@ -285,7 +285,7 @@ class _HandleBase:
             now = loop.time()
             for tid in list(self._watched):
                 if now - self._last_seen.get(tid, now) > self._heartbeat_timeout:
-                    self.mark_lost(tid, f"no heartbeat for {self._heartbeat_timeout}s")
+                    self._mark_lost(tid, f"no heartbeat for {self._heartbeat_timeout}s")
                 _, payload = _make_payload(_HEARTBEAT_SENTINEL)
                 self._queue(payload, tid, priority=_HEARTBEAT_PRIORITY + self._send_counter)
 
@@ -420,7 +420,6 @@ class PrivateActorHandle(_HandleBase):
         self,
         conn: ServerConnection,
         actions: Dict[str, inspect.Signature],
-        flush_interval: float = 0.01,
         send_timeout: float = 5.0,
         send_retries: int = 3,
         default_target_id: Optional[str] = None,
@@ -441,7 +440,6 @@ class PrivateActorHandle(_HandleBase):
             heartbeat_timeout=heartbeat_timeout,
         )
         self._ready_timeout = ready_timeout
-        self._flush_interval = flush_interval
         self._ready_actors: set = set()
         self._ready_events: Dict[str, asyncio.Event] = {}
         self._ready_condition: asyncio.Condition = asyncio.Condition()
@@ -503,7 +501,7 @@ class PrivateActorHandle(_HandleBase):
 
     def _ready_deadline_passed(self, actor_id: str) -> None:
         if actor_id not in self._ready_actors:
-            self.mark_lost(actor_id, f"not ready after {self._ready_timeout}s")
+            self._mark_lost(actor_id, f"not ready after {self._ready_timeout}s")
 
     async def wait_actor_ready(self, actor_id: str) -> None:
         """Return once ``actor_id`` has signalled ready; raise `ActorLost` if it is lost

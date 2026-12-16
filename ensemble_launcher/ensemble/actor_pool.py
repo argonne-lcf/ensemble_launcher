@@ -62,7 +62,6 @@ class Member:
     name: str
     launch_number: int  # the pool's launch counter when it was launched (name suffix)
     target_id: str
-    future: Any  # the cluster task's concurrent.futures.Future
     state: MemberState = MemberState.STARTING
     inflight: int = 0
     idle_since: float = 0.0
@@ -199,13 +198,10 @@ class ActorPool(PrivateActor):
             await self._child_handle.wait_for_ready(
                 expected=self._autoscale.min_actors, timeout=self._child_ready_timeout
             )
-            self.logger.info(f"ActorPool '{self._name}': {self._ready_count()} children ready")
+            self.logger.info(f"ActorPool '{self._name}': {len(self._ready())} children ready")
             if self._autoscale.mode == "load":
                 self._scaler_task = asyncio.create_task(self._scale_loop())
         except Exception as e:
-            for m in self._members.values():
-                if m.future.done() and m.future.exception() is not None:
-                    self.logger.error(f"child {m.name} failed: {m.future.exception()}")
             if self._child_handle is not None:
                 await self._child_handle.close()
             self.logger.error(f"on_start failed with Exception {e!r}")
@@ -217,9 +213,6 @@ class ActorPool(PrivateActor):
 
     def _ready(self) -> List[Member]:
         return [m for m in self._members.values() if m.state is MemberState.READY]
-
-    def _ready_count(self) -> int:
-        return len(self._ready())
 
     def _spawn(self, coro) -> asyncio.Task:
         task = asyncio.create_task(coro)
@@ -254,11 +247,9 @@ class ActorPool(PrivateActor):
         task = child.create_task(
             task_id=task_id, nnodes=tkw.pop("nnodes"), ppn=tkw.pop("ppn"), **tkw
         )
-        future = self._cluster_client.submit(task)
+        self._cluster_client.submit(task)
 
-        member = Member(
-            name=name, launch_number=k, target_id=f"{name}:{self._server_secret}", future=future
-        )
+        member = Member(name=name, launch_number=k, target_id=f"{name}:{self._server_secret}")
         self._members[name] = member
         member.watcher = self._spawn(self._watch_member(member))
         self.logger.info(f"launched {name}")
@@ -298,7 +289,7 @@ class ActorPool(PrivateActor):
             m.watcher.cancel()
         self._child_handle.forget(m.target_id)
         self._server_conn.remove_expected_remote(m.name)
-        self._wake_scaler.set()
+        self._wake_scaler_loop()
 
     async def _retire_member(self, m: Member):
         """Mark it retiring and send it `stop`. Its confirmation makes the handle declare it
@@ -323,7 +314,7 @@ class ActorPool(PrivateActor):
         """Take a free call slot; the child it belongs to."""
         while True:
             if self._free_slots_by_child.empty():
-                self._wake_scaler.set()  # no slot free: the scaler may launch
+                self._wake_scaler_loop()  # no slot free: the scaler may launch
             name = await self._free_slots_by_child.get()
             if self._is_ready(name):  # else its child left: skip the stale slot
                 return self._members[name]
@@ -366,6 +357,12 @@ class ActorPool(PrivateActor):
     # ------------------------------------------------------------------ #
     #  Scaling                                                             #
     # ------------------------------------------------------------------ #
+
+    def _wake_scaler_loop(self) -> None:
+        """Run a scaling check now instead of at the next ``scale_interval`` (load mode;
+        manual mode has no loop)."""
+        if self._scaler_task is not None:
+            self._wake_scaler.set()
 
     async def _scale_loop(self):
         while True:
