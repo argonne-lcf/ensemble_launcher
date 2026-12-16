@@ -37,13 +37,13 @@ def test_actor_pool_construction():
         name="pool",
         client_conn=client,
         actor_class=AddPrivateActor,
-        n_actors=3,
+        autoscale=AutoscaleConfig(min_actors=3, max_actors=3),
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir="/tmp/test_ckpt",
     )
 
-    assert pool._n_children == 3
+    assert pool._autoscale.min_actors == 3
     assert pool._actor_class is AddPrivateActor
     assert pool._actor_kwargs == {}
     assert pool._task_kwargs == {"nnodes": 1, "ppn": 1}
@@ -52,8 +52,8 @@ def test_actor_pool_construction():
 
 
 def test_actor_pool_has_actions():
-    assert "get_n_actors" in ActorPool.__actions__
-    assert "get_actor_ids" in ActorPool.__actions__
+    for name in ("get_status", "add_actors", "remove_actors", "call_all"):
+        assert name in ActorPool.__actions__
     assert "stop" in ActorPool.__actions__
 
 
@@ -65,7 +65,7 @@ def test_actor_pool_create_task():
         name="pool3",
         client_conn=client,
         actor_class=AddPrivateActor,
-        n_actors=2,
+        autoscale=AutoscaleConfig(min_actors=2, max_actors=2),
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir="/tmp/test_ckpt",
@@ -118,7 +118,7 @@ def _start_cluster(ckpt_dir, ncpus=12):
 
 
 @pytest.mark.asyncio
-async def test_actor_pool_get_n_actors_and_ids():
+async def test_actor_pool_get_status():
     ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
     process = _start_cluster(ckpt_dir)
 
@@ -132,7 +132,7 @@ async def test_actor_pool_get_n_actors_and_ids():
         name="pool_info",
         client_conn=client,
         actor_class=AddPrivateActor,
-        n_actors=2,
+        autoscale=AutoscaleConfig(min_actors=2, max_actors=2),
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir=ckpt_dir,
@@ -147,11 +147,13 @@ async def test_actor_pool_get_n_actors_and_ids():
     await handle.open()
     await handle.wait_for_ready(expected=1)
 
-    n = await asyncio.wait_for(handle.get_n_actors(), timeout=30.0)
-    assert n == 2
-
-    ids = await asyncio.wait_for(handle.get_actor_ids(), timeout=30.0)
-    assert ids == ["pool_info-child-0", "pool_info-child-1"]
+    status = await asyncio.wait_for(handle.get_status(), timeout=30.0)
+    assert status == {
+        "ready": ["pool_info-child-0", "pool_info-child-1"],
+        "starting": [],
+        "retiring": [],
+        "lost": {},
+    }
 
     await asyncio.wait_for(handle.stop(), timeout=30.0)
     await handle.close()
@@ -165,7 +167,7 @@ async def test_actor_pool_get_n_actors_and_ids():
 # ---------------------------------------------------------------------------
 
 
-async def _start_pool(name, ckpt_dir, n_actors=1, autoscale=None, **pool_kwargs):
+async def _start_pool(name, ckpt_dir, autoscale=None, **pool_kwargs):
     """Submit a pool of WorkPrivateActors to the cluster and open a handle that has the
     wrapped actor's actions."""
     transport = transport_registry.get("zmq")["transport"]()
@@ -175,7 +177,6 @@ async def _start_pool(name, ckpt_dir, n_actors=1, autoscale=None, **pool_kwargs)
         name=name,
         client_conn=client,
         actor_class=WorkPrivateActor,
-        n_actors=n_actors,
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir=ckpt_dir,
@@ -203,23 +204,34 @@ async def _stop_pool(handle, cluster_client, process):
         process.join(timeout=10.0)
 
 
+async def _ready_names(handle):
+    return (await asyncio.wait_for(handle.get_status(), timeout=10.0))["ready"]
+
+
+async def _ready_count(handle):
+    return len(await _ready_names(handle))
+
+
 async def _wait_for_size(handle, n, timeout):
+    """Wait until ``n`` actors are ready and none is starting or retiring."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    size = None
+    status = None
     while loop.time() < deadline:
-        size = await asyncio.wait_for(handle.get_n_actors(), timeout=10.0)
-        if size == n:
+        status = await asyncio.wait_for(handle.get_status(), timeout=10.0)
+        if len(status["ready"]) == n and not status["starting"] and not status["retiring"]:
             return
         await asyncio.sleep(0.2)
-    raise AssertionError(f"pool size {size}, wanted {n}")
+    raise AssertionError(f"pool status {status}, wanted {n} ready")
 
 
 @pytest.mark.asyncio
 async def test_actor_pool_handle_looks_like_the_actor():
     ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
     process = _start_cluster(ckpt_dir)
-    handle, cc = await _start_pool("pool_mirror", ckpt_dir, n_actors=2)
+    handle, cc = await _start_pool(
+        "pool_mirror", ckpt_dir, autoscale=AutoscaleConfig(min_actors=2, max_actors=2)
+    )
     try:
         assert await asyncio.wait_for(handle.add(3, 4), timeout=30.0) == 7
         results = await asyncio.wait_for(
@@ -243,7 +255,7 @@ async def test_actor_pool_scales_up_and_down():
     )
     handle, cc = await _start_pool("pool_scale", ckpt_dir, autoscale=autoscale)
     try:
-        assert await asyncio.wait_for(handle.get_n_actors(), timeout=10.0) == 1
+        assert await _ready_count(handle) == 1
 
         loop = asyncio.get_running_loop()
         t0 = loop.time()
@@ -254,10 +266,13 @@ async def test_actor_pool_scales_up_and_down():
         assert results == [3.0, 3.0, 3.0]
         # One actor would take 9 s; three run them side by side (plus their startup).
         assert elapsed < 8.0, elapsed
-        assert await asyncio.wait_for(handle.get_n_actors(), timeout=10.0) == 3
+        assert await _ready_count(handle) == 3
 
         # Idle past idle_timeout: back to min_actors.
         await _wait_for_size(handle, 1, timeout=15.0)
+        # Manual resizing is for mode="manual" only.
+        with pytest.raises(ActorCallError):
+            await asyncio.wait_for(handle.add_actors(1), timeout=10.0)
         assert await asyncio.wait_for(handle.add(2, 2), timeout=30.0) == 4
     finally:
         await _stop_pool(handle, cc, process)
@@ -280,12 +295,55 @@ async def test_actor_pool_replaces_a_lost_child():
         child_orphan_timeout=3.0,
     )
     try:
-        before = await asyncio.wait_for(handle.get_actor_ids(), timeout=10.0)
+        before = await _ready_names(handle)
         with pytest.raises(ActorLost):
             await asyncio.wait_for(handle.freeze(8.0), timeout=15.0)
         await _wait_for_size(handle, 1, timeout=30.0)
-        after = await asyncio.wait_for(handle.get_actor_ids(), timeout=10.0)
+        after = await _ready_names(handle)
         assert set(after).isdisjoint(before)
+        lost = (await asyncio.wait_for(handle.get_status(), timeout=10.0))["lost"]
+        assert list(lost) == before and "no heartbeat" in lost[before[0]]
         assert await asyncio.wait_for(handle.add(5, 5), timeout=30.0) == 10
+    finally:
+        await _stop_pool(handle, cc, process)
+
+
+@pytest.mark.asyncio
+async def test_actor_pool_manual_mode():
+    ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
+    process = _start_cluster(ckpt_dir)
+    # idle_timeout is tiny: manual mode must still never retire idle actors.
+    autoscale = AutoscaleConfig(mode="manual", min_actors=1, max_actors=3, idle_timeout=0.1)
+    handle, cc = await _start_pool("pool_manual", ckpt_dir, autoscale=autoscale)
+    try:
+        first = await asyncio.wait_for(handle.call_all("add", (1, 1)), timeout=30.0)
+        assert list(first.values()) == [2]
+
+        status = await asyncio.wait_for(handle.add_actors(2), timeout=10.0)
+        assert len(status["starting"]) == 2
+        await _wait_for_size(handle, 3, timeout=30.0)
+        await asyncio.sleep(2.0)  # idle, but kept
+        assert await _ready_count(handle) == 3
+
+        everyone = await asyncio.wait_for(handle.call_all("add", (2, 3)), timeout=30.0)
+        assert len(everyone) == 3 and set(everyone.values()) == {5}
+        assert first.keys() <= everyone.keys()
+
+        # Capped at max_actors.
+        status = await asyncio.wait_for(handle.add_actors(5), timeout=10.0)
+        assert status["starting"] == [] and len(status["ready"]) == 3
+
+        status = await asyncio.wait_for(handle.remove_actors(1), timeout=10.0)
+        assert len(status["retiring"]) == 1
+        await _wait_for_size(handle, 2, timeout=30.0)
+        # Newest first: the first actor stays.
+        assert first.keys() <= set(await _ready_names(handle))
+
+        # Floored at min_actors.
+        status = await asyncio.wait_for(handle.remove_actors(10), timeout=10.0)
+        assert len(status["retiring"]) == 1
+        await _wait_for_size(handle, 1, timeout=30.0)
+        assert (await asyncio.wait_for(handle.get_status(), timeout=10.0))["lost"] == {}
+        assert await asyncio.wait_for(handle.add(4, 4), timeout=30.0) == 8
     finally:
         await _stop_pool(handle, cc, process)

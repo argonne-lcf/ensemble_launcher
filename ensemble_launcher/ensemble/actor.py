@@ -146,6 +146,7 @@ class _HandleBase:
         self._watched: Set[str] = set()
         self._last_seen: Dict[str, float] = {}
         self._lost_events: Dict[str, asyncio.Event] = {}
+        self._lost_reasons: Dict[str, str] = {}
         self.logger = None
 
     # ------------------------------ lifecycle ------------------------------ #
@@ -220,15 +221,24 @@ class _HandleBase:
         ev = self._lost_events.get(self._target(actor_id))
         return ev is not None and ev.is_set()
 
-    async def lost(self, actor_id: Optional[str] = None) -> None:
-        """Return once the actor is lost (no heartbeat for ``heartbeat_timeout``)."""
+    async def lost(self, actor_id: Optional[str] = None) -> str:
+        """Return once the actor is lost (no heartbeat for ``heartbeat_timeout``, or
+        `mark_lost`), with why."""
         tid = self._target(actor_id)
         await self._lost_events.setdefault(tid, asyncio.Event()).wait()
+        return self._lost_reasons.get(tid, "lost")
 
     def forget(self, actor_id: str) -> None:
-        """Stop watching an actor (after a deliberate stop, so it isn't reported lost)."""
+        """Stop tracking an actor for good (its owner is done with it): no more pings, and a
+        late ready signal from it is ignored."""
         self._watched.discard(actor_id)
         self._last_seen.pop(actor_id, None)
+
+    def _on_stopped(self, actor_id: str) -> None:
+        """The actor confirmed `stop`: it is gone, so it is lost (reason ``"stopped"``,
+        failing calls still waiting on it) and no longer pinged."""
+        self.mark_lost(actor_id, "stopped")
+        self._watched.discard(actor_id)
 
     def mark_lost(self, actor_id: str, reason: str = "actor is lost") -> None:
         """Declare an actor lost now: fail its pending calls with `ActorLost`."""
@@ -236,6 +246,7 @@ class _HandleBase:
         if ev.is_set():
             return
         ev.set()
+        self._lost_reasons[actor_id] = reason
         if self.logger is not None:
             self.logger.warning(f"actor {actor_id} lost: {reason}")
         for req_id, (fut, tid, name) in list(self._pending.items()):
@@ -300,7 +311,7 @@ class _HandleBase:
             else:
                 fut.set_exception(_error_from_info(action_name, tid, result))
         if action_name == "stop" and ok and tid is not None:
-            self.forget(tid)
+            self._on_stopped(tid)
 
     async def _recv_loop(self):
         try:
@@ -415,7 +426,11 @@ class PrivateActorHandle(_HandleBase):
         default_target_id: Optional[str] = None,
         heartbeat_interval: Optional[float] = 1.0,
         heartbeat_timeout: float = 10.0,
+        ready_timeout: Optional[float] = 600.0,
     ):
+        """``ready_timeout``: an actor waited for (`wait_actor_ready`, or a call to it) that
+        has not signalled ready that long after the first wait is lost, like one that stops
+        answering heartbeats. ``None``: wait for ever."""
         super().__init__(
             conn,
             actions,
@@ -425,10 +440,13 @@ class PrivateActorHandle(_HandleBase):
             heartbeat_interval=heartbeat_interval,
             heartbeat_timeout=heartbeat_timeout,
         )
+        self._ready_timeout = ready_timeout
         self._flush_interval = flush_interval
         self._ready_actors: set = set()
         self._ready_events: Dict[str, asyncio.Event] = {}
         self._ready_condition: asyncio.Condition = asyncio.Condition()
+        self._ready_deadlines: Dict[str, asyncio.TimerHandle] = {}  # see `_start_ready_deadline`
+        self._forgotten: Set[str] = set()  # a late ready signal from these is ignored
 
     def __getattr__(self, name):
         _actions = self.__dict__.get("_actions")
@@ -471,15 +489,47 @@ class PrivateActorHandle(_HandleBase):
     async def _before_send(self, target_id: Optional[str]) -> None:
         if target_id is None:
             raise ValueError("a private actor handle needs a target id")
-        if target_id not in self._ready_actors:
-            await self._ready_events.setdefault(target_id, asyncio.Event()).wait()
+        await self.wait_actor_ready(target_id)
+
+    def _start_ready_deadline(self, actor_id: str) -> None:
+        """First wait for an actor not ready yet: with ``ready_timeout`` set, it is lost if
+        it has not signalled ready by then, so one that fails to start is reported like one
+        that dies later."""
+        if self._ready_timeout is None or actor_id in self._ready_deadlines:
+            return
+        self._ready_deadlines[actor_id] = asyncio.get_running_loop().call_later(
+            self._ready_timeout, self._ready_deadline_passed, actor_id
+        )
+
+    def _ready_deadline_passed(self, actor_id: str) -> None:
+        if actor_id not in self._ready_actors:
+            self.mark_lost(actor_id, f"not ready after {self._ready_timeout}s")
 
     async def wait_actor_ready(self, actor_id: str) -> None:
-        """Return once ``actor_id`` has signalled ready."""
-        if actor_id not in self._ready_actors:
-            await self._ready_events.setdefault(actor_id, asyncio.Event()).wait()
+        """Return once ``actor_id`` has signalled ready; raise `ActorLost` if it is lost
+        first."""
+        if actor_id in self._ready_actors:
+            return
+        ready = self._ready_events.setdefault(actor_id, asyncio.Event())
+        lost = self._lost_events.setdefault(actor_id, asyncio.Event())
+        self._start_ready_deadline(actor_id)
+        if not lost.is_set():
+            waiters = [asyncio.ensure_future(ready.wait()), asyncio.ensure_future(lost.wait())]
+            try:
+                await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for w in waiters:
+                    w.cancel()
+        if not ready.is_set():
+            reason = self._lost_reasons.get(actor_id, "lost")
+            raise ActorLost("wait_actor_ready", actor_id, _lost_info(reason))
 
     def _on_ready(self, actor_id: str) -> None:
+        if actor_id in self._forgotten:
+            return
+        deadline = self._ready_deadlines.get(actor_id)
+        if deadline is not None:
+            deadline.cancel()  # (kept: one deadline per actor, never restarted)
         self._ready_actors.add(actor_id)
         self._ready_events.setdefault(actor_id, asyncio.Event()).set()
         if self._heartbeat_interval:
@@ -501,6 +551,10 @@ class PrivateActorHandle(_HandleBase):
 
     def forget(self, actor_id: str) -> None:
         super().forget(actor_id)
+        self._forgotten.add(actor_id)
+        deadline = self._ready_deadlines.pop(actor_id, None)
+        if deadline is not None:
+            deadline.cancel()
         self._ready_actors.discard(actor_id)
         self._ready_events.pop(actor_id, None)
 

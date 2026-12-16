@@ -505,6 +505,23 @@ async def test_private_actor_exits_when_orphaned():
         p.join(timeout=5)
 
 
+@pytest.mark.asyncio
+async def test_private_handle_actor_not_ready_in_time_is_lost():
+    server, _, _ = _private_pair("priv-ghost", "parent-ghost")
+    handle = WorkPrivateActor.create_handle(server, ready_timeout=0.3)
+    await handle.open()
+    try:
+        tid = "never-started:secret"
+        with pytest.raises(ActorLost):
+            await asyncio.wait_for(handle.wait_actor_ready(tid), timeout=5.0)
+        reason = await asyncio.wait_for(handle.lost(tid), timeout=1.0)
+        assert "not ready after 0.3s" in reason
+        with pytest.raises(ActorLost):
+            await handle.add(1, 2, actor_id=tid)
+    finally:
+        await handle.close()
+
+
 def _public_actor(name, tmp_path):
     return WorkPublicActor(name=name, ckpt_dir=str(tmp_path / "ckpt"))
 

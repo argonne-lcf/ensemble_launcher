@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Type
 from ensemble_launcher.comm.pipe import ServerConnection, transport_registry
 from ensemble_launcher.ensemble.actor import (
     ActorCallError,
+    ActorLost,
     PrivateActor,
     PrivateActorHandle,
     action,
@@ -16,14 +17,22 @@ from ensemble_launcher.ensemble.actor import (
 
 @dataclass
 class AutoscaleConfig:
-    """Load-based sizing of an `ActorPool`.
+    """Sizing of an `ActorPool`, within ``[min_actors, max_actors]``.
 
-    The pool wants ``ceil(calls / max_inflight_per_actor)`` (calls running or waiting)
-    actors, kept within ``[min_actors, max_actors]``. It launches up to that at once, and
-    retires an actor that has had no call for ``idle_timeout`` seconds while it has more than
-    it wants. A failed launch holds further launches back for ``launch_retry_delay``.
+    ``mode="load"``: the pool wants ``ceil(calls / max_inflight_per_actor)`` actors (calls
+    through the pool, running or waiting). It launches up to that at once, and retires an
+    actor that has had no call for ``idle_timeout`` seconds while it has more than it wants.
+
+    It checks every ``scale_interval``, and a failed launch holds further launches back for
+    ``launch_retry_delay``.
+
+    ``mode="manual"``: for actors whose work does not pass through the pool (e.g. online
+    inference servers that clients reach over HTTP). No scaling loop: the pool starts with
+    ``min_actors`` and changes size only by `ActorPool.add_actors` / `remove_actors`. A lost
+    actor is dropped, not replaced.
     """
 
+    mode: str = "load"
     min_actors: int = 1
     max_actors: int = 1
     max_inflight_per_actor: int = 1
@@ -36,6 +45,8 @@ class AutoscaleConfig:
             raise ValueError(f"need 0 <= min_actors <= max_actors, max >= 1: {self}")
         if self.max_inflight_per_actor < 1:
             raise ValueError("max_inflight_per_actor must be >= 1")
+        if self.mode not in ("load", "manual"):
+            raise ValueError(f"mode must be 'load' or 'manual', not {self.mode!r}")
 
 
 class MemberState(enum.Enum):
@@ -49,6 +60,7 @@ class Member:
     """One child actor of a pool."""
 
     name: str
+    launch_number: int  # the pool's launch counter when it was launched (name suffix)
     target_id: str
     future: Any  # the cluster task's concurrent.futures.Future
     state: MemberState = MemberState.STARTING
@@ -61,10 +73,11 @@ class ActorPool(PrivateActor):
     """A PrivateActor that runs a pool of child PrivateActors as cluster tasks.
 
     A handle made with ``ActorPool.create_handle(conn, actor_class=...)`` has the wrapped
-    actor's actions: each call goes to a child with a free slot. With ``autoscale``, the
-    pool grows and shrinks with the load (`AutoscaleConfig`); without it, it keeps
-    ``n_actors`` children. Either way a child that is lost (no heartbeat) or whose task ends
-    is replaced.
+    actor's actions: each call goes to a child with a free slot. The pool starts with
+    ``autoscale.min_actors`` children and sizes itself as `AutoscaleConfig` says (default:
+    one child; a fixed size n is ``min_actors=max_actors=n``). A child is lost when its
+    handle says so (no heartbeat, or not ready within ``child_ready_timeout``); in load
+    mode the scaler replaces it.
     """
 
     def __init__(
@@ -72,7 +85,6 @@ class ActorPool(PrivateActor):
         name: str,
         client_conn,
         actor_class: Type[PrivateActor],
-        n_actors: int,
         actor_kwargs: Dict[str, Any],
         task_kwargs: Dict[str, Any],
         checkpoint_dir: str,
@@ -82,7 +94,7 @@ class ActorPool(PrivateActor):
         child_send_timeout: float = 5.0,
         child_send_retries: int = 3,
         submit_to: str = "global",
-        child_ready_timeout: Optional[float] = None,
+        child_ready_timeout: float = 600.0,
         autoscale: Optional[AutoscaleConfig] = None,
         heartbeat_interval: Optional[float] = 1.0,
         heartbeat_timeout: float = 10.0,
@@ -105,13 +117,7 @@ class ActorPool(PrivateActor):
         self._child_orphan_timeout = child_orphan_timeout
         self._child_stop_timeout = child_stop_timeout
 
-        if autoscale is None:
-            autoscale = AutoscaleConfig(
-                min_actors=n_actors, max_actors=n_actors, idle_timeout=math.inf
-            )
-        self._autoscale = autoscale
-        self._initial_size = min(max(n_actors, autoscale.min_actors), autoscale.max_actors)
-        self._n_children = self._initial_size  # kept for compatibility: the initial size
+        self._autoscale = autoscale or AutoscaleConfig()
 
         # Every child is built from the same kwargs.
         self._actor_kwargs = dict(actor_kwargs)
@@ -124,6 +130,7 @@ class ActorPool(PrivateActor):
         self._server_secret: Optional[str] = None
         self._cluster_client = None
         self._members: Dict[str, Member] = {}  # launch order
+        self._lost: Dict[str, str] = {}  # actors dropped since the start (not retired): why
         self._launch_counter = 0  # child names: {pool}-child-{counter}, never reused
         # A semaphore whose permits name a child: one entry per free call slot. A child that
         # leaves just stops putting its name back; entries it left behind are skipped.
@@ -181,18 +188,20 @@ class ActorPool(PrivateActor):
                 send_retries=self._child_send_retries,
                 heartbeat_interval=self._heartbeat_interval,
                 heartbeat_timeout=self._heartbeat_timeout,
+                ready_timeout=self._child_ready_timeout,
             )
             await self._child_handle.open()
 
-            for _ in range(self._initial_size):
+            for _ in range(self._autoscale.min_actors):
                 self._launch_member()
-            self.logger.info(f"submitted {self._initial_size} children")
+            self.logger.info(f"submitted {self._autoscale.min_actors} children")
 
             await self._child_handle.wait_for_ready(
                 expected=self._autoscale.min_actors, timeout=self._child_ready_timeout
             )
             self.logger.info(f"ActorPool '{self._name}': {self._ready_count()} children ready")
-            self._scaler_task = asyncio.create_task(self._scale_loop())
+            if self._autoscale.mode == "load":
+                self._scaler_task = asyncio.create_task(self._scale_loop())
         except Exception as e:
             for m in self._members.values():
                 if m.future.done() and m.future.exception() is not None:
@@ -247,40 +256,39 @@ class ActorPool(PrivateActor):
         )
         future = self._cluster_client.submit(task)
 
-        member = Member(name=name, target_id=f"{name}:{self._server_secret}", future=future)
+        member = Member(
+            name=name, launch_number=k, target_id=f"{name}:{self._server_secret}", future=future
+        )
         self._members[name] = member
         member.watcher = self._spawn(self._watch_member(member))
-        loop = asyncio.get_running_loop()
-        future.add_done_callback(
-            lambda _f, n=name: loop.call_soon_threadsafe(self._member_task_ended, n)
-        )
         self.logger.info(f"launched {name}")
         return member
 
     async def _watch_member(self, m: Member):
-        """STARTING -> READY on its ready signal; removed when its heartbeat is lost."""
-        await self._child_handle.wait_actor_ready(m.target_id)
-        if m.state is MemberState.STARTING:
-            m.state = MemberState.READY
-            m.idle_since = asyncio.get_running_loop().time()
-            self.logger.info(f"{m.name} ready")
-            for _ in range(self._autoscale.max_inflight_per_actor):
-                self._free_slots_by_child.put_nowait(m.name)
-        await self._child_handle.lost(m.target_id)
-        if m.state is not MemberState.RETIRING:
-            self.logger.warning(f"{m.name} lost (no heartbeat)")
+        """An actor's whole life: STARTING -> READY on its ready signal, then removed when
+        the handle declares it lost -- the one way any actor leaves the pool: it confirmed
+        `stop` (retired), stopped answering heartbeats, or was not ready within
+        ``child_ready_timeout`` (the handle's ``ready_timeout``)."""
+        try:
+            await self._child_handle.wait_actor_ready(m.target_id)
+        except ActorLost:
+            pass  # never became ready: `lost` below returns at once
+        else:
+            if m.state is MemberState.STARTING:
+                m.state = MemberState.READY
+                m.idle_since = asyncio.get_running_loop().time()
+                self.logger.info(f"{m.name} ready")
+                for _ in range(self._autoscale.max_inflight_per_actor):
+                    self._free_slots_by_child.put_nowait(m.name)
+        reason = await self._child_handle.lost(m.target_id)
+        if m.state is MemberState.RETIRING:  # we stopped it: not a loss
+            self.logger.info(f"{m.name} retired")
             self._remove_member(m)
-
-    def _member_task_ended(self, name: str) -> None:
-        """The child's cluster task finished: its process is gone."""
-        m = self._members.get(name)
-        if m is None or m.state is MemberState.RETIRING:
             return
-        exc = m.future.exception() if not m.future.cancelled() else None
-        self.logger.warning(f"{name} task ended while {m.state.value}: {exc!r}")
-        if m.state is MemberState.STARTING:
+        if m.state is MemberState.STARTING:  # a failed launch: hold the next ones back
             self._last_launch_failure = asyncio.get_running_loop().time()
-        self._child_handle.mark_lost(m.target_id, f"its task ended ({exc!r})")
+        self.logger.warning(f"{m.name} lost: {reason}")
+        self._lost[m.name] = reason
         self._remove_member(m)
 
     def _remove_member(self, m: Member) -> None:
@@ -293,23 +301,15 @@ class ActorPool(PrivateActor):
         self._wake_scaler.set()
 
     async def _retire_member(self, m: Member):
-        m.state = MemberState.RETIRING
+        """Mark it retiring and send it `stop`. Its confirmation makes the handle declare it
+        lost, and `_watch_member` removes it (so does a missed heartbeat, if it never
+        confirms). A child still starting is stopped once it is up."""
+        m.state = MemberState.RETIRING  # (callers may have set it already)
         self.logger.info(f"retiring {m.name}")
         try:
-            if m.target_id in self._child_handle.ready_actors:
-                await asyncio.wait_for(
-                    self._child_handle.call_action("stop", target_id=m.target_id),
-                    timeout=self._child_stop_timeout,
-                )
+            await self._child_handle.call_action("stop", target_id=m.target_id)
         except Exception as e:
             self.logger.warning(f"stopping {m.name} failed: {e!r}")
-        try:
-            await asyncio.wait_for(
-                asyncio.shield(asyncio.wrap_future(m.future)), timeout=self._child_stop_timeout
-            )
-        except Exception:
-            pass
-        self._remove_member(m)
 
     # ------------------------------------------------------------------ #
     #  Dispatch                                                            #
@@ -382,6 +382,8 @@ class ActorPool(PrivateActor):
                 self.logger.error(f"scaling failed: {e!r}")
 
     def _scale_once(self) -> None:
+        """One scaling check (load mode): launch up to what the load needs, or retire idle
+        extras."""
         cfg = self._autoscale
         now = asyncio.get_running_loop().time()
         ready = self._ready()
@@ -391,33 +393,96 @@ class ActorPool(PrivateActor):
         active = len(ready) + len(starting)
 
         if want > active:
-            if now - self._last_launch_failure < cfg.launch_retry_delay:
-                return
-            for _ in range(want - active):
-                self._launch_member()
-            return
-
-        excess = active - want
-        if excess <= 0:
-            return
-        idle = sorted(
-            (m for m in ready if m.inflight == 0 and now - m.idle_since >= cfg.idle_timeout),
-            key=lambda m: m.idle_since,
-        )
-        for m in idle[:excess]:
-            self._spawn(self._retire_member(m))
+            if now - self._last_launch_failure >= cfg.launch_retry_delay:
+                for _ in range(want - active):
+                    self._launch_member()
+        elif active > want:
+            idle = sorted(
+                (m for m in ready if m.inflight == 0 and now - m.idle_since >= cfg.idle_timeout),
+                key=lambda m: m.idle_since,
+            )
+            for m in idle[: active - want]:
+                m.state = MemberState.RETIRING
+                self._spawn(self._retire_member(m))
 
     # ------------------------------------------------------------------ #
     #  Pool actions                                                        #
     # ------------------------------------------------------------------ #
 
-    @action
-    def get_n_actors(self) -> int:
-        return self._ready_count()
+    def _require_manual(self, what: str) -> None:
+        if self._autoscale.mode != "manual":
+            raise RuntimeError(f"{what} needs AutoscaleConfig(mode='manual')")
 
     @action
-    def get_actor_ids(self) -> List[str]:
-        return [m.name for m in self._ready()]
+    async def add_actors(self, n: int) -> Dict[str, Any]:
+        """Manual mode: launch ``n`` more actors (up to ``max_actors``). Returns at once with
+        `get_status`; new actors show up in ``ready`` (and in `call_all`) once ready."""
+        self._require_manual("add_actors")
+        live = [m for m in self._members.values() if m.state is not MemberState.RETIRING]
+        count = max(min(n, self._autoscale.max_actors - len(live)), 0)
+        for _ in range(count):
+            self._launch_member()
+        return self._status()
+
+    @action
+    async def remove_actors(self, n: int) -> Dict[str, Any]:
+        """Manual mode: retire ``n`` actors (down to ``min_actors``): ones still starting
+        first, then the least busy, newest first. Work they are doing is cut off: calls
+        through the pool fail with ActorLost. Returns `get_status`."""
+        self._require_manual("remove_actors")
+        live = [m for m in self._members.values() if m.state is not MemberState.RETIRING]
+        excess = min(n, len(live) - self._autoscale.min_actors)
+        # Still starting first, then the least busy, then the newest.
+        order = sorted(
+            live,
+            key=lambda m: (m.state is not MemberState.STARTING, m.inflight, -m.launch_number),
+        )
+        victims = order[: max(excess, 0)]
+        for m in victims:
+            m.state = MemberState.RETIRING  # now, so nothing new is sent to it
+            self._spawn(self._retire_member(m))
+        return self._status()
+
+    @action
+    async def call_all(
+        self, action_name: str, args: tuple = (), kwargs: Optional[dict] = None
+    ) -> Dict[str, Any]:
+        """Run an action on every ready actor at once; ``{actor name: result}``. E.g.
+        ``call_all("get_address")`` to find every inference server. Fails if any of them
+        fails."""
+        members = self._ready()
+
+        async def one(m: Member):
+            m.inflight += 1  # a busy actor is never retired by the load loop
+            try:
+                return await self._child_handle.call_action(
+                    action_name, args, kwargs, target_id=m.target_id
+                )
+            finally:
+                m.inflight -= 1
+                if m.inflight == 0:
+                    m.idle_since = asyncio.get_running_loop().time()
+
+        results = await asyncio.gather(*(one(m) for m in members))
+        return {m.name: r for m, r in zip(members, results)}
+
+    def _status(self) -> Dict[str, Any]:
+        by_state = {state: [] for state in MemberState}
+        for m in self._members.values():
+            by_state[m.state].append(m.name)
+        return {
+            "ready": by_state[MemberState.READY],
+            "starting": by_state[MemberState.STARTING],
+            "retiring": by_state[MemberState.RETIRING],
+            "lost": dict(self._lost),
+        }
+
+    @action
+    async def get_status(self) -> Dict[str, Any]:
+        """The pool's actors by name: ``ready``, ``starting``, ``retiring`` (lists), and
+        ``lost`` -- every actor dropped since the pool started because it stopped answering
+        heartbeats or never became ready, with why (retired actors are not lost)."""
+        return self._status()
 
     @action
     async def stop(self, _sender_id: str = None, _req_id: str = None):
@@ -428,8 +493,10 @@ class ActorPool(PrivateActor):
         if self._child_handle is not None:
             members = [m for m in self._members.values() if m.state is not MemberState.RETIRING]
             self.logger.info(f"Stopping {len(members)} children")
-            await asyncio.gather(*(self._retire_member(m) for m in members), return_exceptions=True)
-            # What is left: retires the scaler started (they finish) and watchers.
+            for m in members:
+                self._spawn(self._retire_member(m))
+            # Retires and watchers end as the children confirm (or are lost); whatever is
+            # still waiting after child_stop_timeout is cancelled.
             pending = [t for t in self._background if t is not asyncio.current_task()]
             done, still = (
                 await asyncio.wait(pending, timeout=self._child_stop_timeout)

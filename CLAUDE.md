@@ -474,7 +474,9 @@ Long-lived stateful objects addressable from outside the run, independent of the
   ready actor; `ActorHandle`: its one actor), the actor answers from its own event loop, and
   an actor not heard from for `heartbeat_timeout` is lost: its pending calls fail with
   `ActorLost`, `await handle.lost(id)` returns, `alive(id)` is False (a later answer clears
-  it). Sentinels skip dedup and never reach `_invoke`. An action that blocks the actor's loop
+  it). A `PrivateActorHandle` with `ready_timeout` also declares lost an actor it waits
+  for that hasn't signalled ready that long after the first wait (a failed start). Sentinels
+  skip dedup and never reach `_invoke`. An action that blocks the actor's loop
   (`run_in_executor=False`, or sync code in an `async def`) stops the answers, so it must
   finish within `heartbeat_timeout`. A `PrivateActor` stops itself when nothing came from its
   handle for `orphan_timeout` (default 30 s; so a handle made with `heartbeat_interval=None`
@@ -485,9 +487,19 @@ Long-lived stateful objects addressable from outside the run, independent of the
   free slot -- a semaphore whose permits say which child; a child that leaves stops putting
   its name back and stale entries are skipped) and runs there, outside the pool's own worker
   slots. `autoscale=AutoscaleConfig(min_actors, max_actors, max_inflight_per_actor,
-  idle_timeout, ...)` sizes it by load (calls running + waiting); without it, it keeps
-  `n_actors`. Membership is one `Member` record per child in `_members`; children are named
-  `{pool}-child-{counter}` (never reused; a `name` in `actor_kwargs` is ignored), and a child that is lost or whose task ends is dropped and the scaler refills.
+  idle_timeout, ...)` sizes it by load (calls running + waiting), checked every
+  `scale_interval`, starting from `min_actors` (default config: one actor; fixed size n is
+  `min_actors=max_actors=n`). `mode="manual"` (online inference:
+  requests don't pass through the pool) has no scaling loop: the pool starts with
+  `min_actors` and changes size only by the `add_actors(n)` / `remove_actors(n)` actions;
+  a lost actor is dropped, not replaced. `get_status()` lists the actors by name (`ready` / `starting` / `retiring`) and every
+  actor `lost` since the start, with why (retired ones are not lost); `add_actors` /
+  `remove_actors` return it. `call_all(action)` runs an action on every
+  ready actor (`{name: result}`, e.g. every server's `get_address`). Membership is one `Member` record per child in `_members`; children are named
+  `{pool}-child-{counter}` (never reused; a `name` in `actor_kwargs` is ignored), and a child leaves only through its handle's `lost` event, watched by one task per child
+  (`_watch_member`): it confirmed `stop` (retiring = mark `RETIRING` + send `stop`, nothing
+  more; the handle marks a stopped actor lost), missed heartbeats, or was not ready within
+  `child_ready_timeout`. Only the last two are recorded in `get_status()["lost"]`.
   Note: a child that kills its own process breaks the worker's `ProcessPoolExecutor`, which
   then kills every pool process (the ActorPool's included).
 
