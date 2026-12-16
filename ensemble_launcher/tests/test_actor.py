@@ -1,10 +1,21 @@
 import asyncio
+import multiprocessing as mp
 import os
+import signal
 
+import cloudpickle
 import pytest
+from actor_fixtures import WorkPrivateActor, WorkPublicActor, run_pickled
 
 from ensemble_launcher.comm.pipe import transport_registry
-from ensemble_launcher.ensemble.actor import Actor, PrivateActor, action, actor
+from ensemble_launcher.ensemble.actor import (
+    Actor,
+    ActorCallError,
+    ActorLost,
+    PrivateActor,
+    action,
+    actor,
+)
 
 pytestmark = pytest.mark.core
 
@@ -133,7 +144,7 @@ async def test_actor_single_call():
 
 
 @pytest.mark.asyncio
-async def test_actor_batch_call():
+async def test_actor_concurrent_calls():
     a = actor(square)
     a._start_transport()
     await a._conn.open()
@@ -148,9 +159,10 @@ async def test_actor_batch_call():
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
 
-    batch_args = [("call", (2,), None), ("call", (3,), None), ("call", (5,), None)]
-    await handle.send(batch_args)
-    results = await asyncio.wait_for(handle.recv("call"), timeout=10.0)
+    # Calls in flight together leave in one message; each gets its own reply.
+    results = await asyncio.wait_for(
+        asyncio.gather(handle.call(2), handle.call(3), handle.call(5)), timeout=10.0
+    )
     assert results == [4, 9, 25]
 
     await asyncio.wait_for(handle.stop(), timeout=10.0)
@@ -245,8 +257,9 @@ async def test_private_actor_single_call():
     a._main_loop_task = asyncio.create_task(a._main_loop())
     a._ready_task = asyncio.create_task(a._signal_ready())
 
-    await handle.send(("add", (10, 20), None), target_id="priv-actor:secret")
-    result = await asyncio.wait_for(handle.recv("add"), timeout=5.0)
+    result = await asyncio.wait_for(
+        handle.call_action("add", (10, 20), target_id="priv-actor:secret"), timeout=5.0
+    )
     assert result == 30
 
     await asyncio.wait_for(handle.stop(actor_id="priv-actor:secret"), timeout=10.0)
@@ -318,7 +331,7 @@ async def test_private_actor_handle_default_target_id():
 
 
 @pytest.mark.asyncio
-async def test_private_actor_batch_call():
+async def test_private_actor_concurrent_calls():
     transport = transport_registry.get("zmq")["transport"]()
     server = transport.get_server_connection("parent-batch", "secret", address=None)
     client = transport.get_client_connection(
@@ -342,13 +355,208 @@ async def test_private_actor_batch_call():
     a._main_loop_task = asyncio.create_task(a._main_loop())
     a._ready_task = asyncio.create_task(a._signal_ready())
 
-    batch = [("add", (1, 2), None), ("add", (3, 4), None), ("add", (5, 6), None)]
-    await handle.send(batch, target_id="priv-batch:secret")
-    results = await asyncio.wait_for(handle.recv("add"), timeout=5.0)
+    tid = "priv-batch:secret"
+    results = await asyncio.wait_for(
+        asyncio.gather(*(handle.add(a, b, actor_id=tid) for a, b in [(1, 2), (3, 4), (5, 6)])),
+        timeout=5.0,
+    )
     assert results == [3, 7, 11]
 
     await asyncio.wait_for(handle.stop(actor_id="priv-batch:secret"), timeout=10.0)
     await handle.close()
+
+
+# ---------------------------------------------------------------------------
+# Request ids, error replies, heartbeats
+# ---------------------------------------------------------------------------
+
+
+def _private_pair(name, parent):
+    transport = transport_registry.get("zmq")["transport"]()
+    server, client = transport.create_child_pipe(parent, "secret", name, "secret")
+    return server, client, f"{name}:secret"
+
+
+async def _start_in_process(a):
+    a._init_runtime()
+    await a._conn.open()
+    a._recv_task = asyncio.create_task(a._recv())
+    a._send_task = asyncio.create_task(a._send())
+    a._main_loop_task = asyncio.create_task(a._main_loop())
+    a._ready_task = asyncio.create_task(a._signal_ready())
+
+
+def _spawn(a) -> mp.Process:
+    p = mp.Process(target=run_pickled, args=(cloudpickle.dumps(a),), daemon=True)
+    p.start()
+    return p
+
+
+async def _wait_exit(p: mp.Process, timeout: float) -> bool:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while p.is_alive() and loop.time() < deadline:
+        await asyncio.sleep(0.1)
+    return not p.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_private_actor_concurrent_calls_get_their_own_results():
+    server, client, tid = _private_pair("priv-conc", "parent-conc")
+    a = WorkPrivateActor(name="priv-conc", client_conn=client, max_workers=2)
+    handle = WorkPrivateActor.create_handle(server, default_target_id=tid)
+    await handle.open()
+    await _start_in_process(a)
+
+    # The first finishes last: matched by action name alone, the results would swap.
+    r1, r2 = await asyncio.wait_for(
+        asyncio.gather(handle.echo_after("first", 0.6), handle.echo_after("second", 0.1)),
+        timeout=10.0,
+    )
+    assert (r1, r2) == ("first", "second")
+
+    await asyncio.wait_for(handle.stop(), timeout=10.0)
+    await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_private_actor_error_reply():
+    server, client, tid = _private_pair("priv-err", "parent-err")
+    a = WorkPrivateActor(name="priv-err", client_conn=client)
+    handle = WorkPrivateActor.create_handle(server, default_target_id=tid)
+    await handle.open()
+    await _start_in_process(a)
+
+    with pytest.raises(ActorCallError) as info:
+        await asyncio.wait_for(handle.fail("boom"), timeout=10.0)
+    assert not isinstance(info.value, ActorLost)
+    assert info.value.info["type"] == "ValueError"
+    assert "boom" in str(info.value)
+    # The actor keeps serving.
+    assert await asyncio.wait_for(handle.add(1, 2), timeout=10.0) == 3
+
+    await asyncio.wait_for(handle.stop(), timeout=10.0)
+    await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_private_actor_busy_is_not_lost():
+    server, client, tid = _private_pair("priv-busy", "parent-busy")
+    a = WorkPrivateActor(name="priv-busy", client_conn=client)
+    handle = WorkPrivateActor.create_handle(
+        server, default_target_id=tid, heartbeat_interval=0.1, heartbeat_timeout=0.5
+    )
+    await handle.open()
+    await _start_in_process(a)
+
+    # Runs 4x the heartbeat timeout in the executor: the actor's loop still answers pings.
+    assert await asyncio.wait_for(handle.echo_after(7, 2.0), timeout=10.0) == 7
+    assert handle.alive()
+
+    await asyncio.wait_for(handle.stop(), timeout=10.0)
+    await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_private_actor_lost_when_killed():
+    server, client, tid = _private_pair("priv-kill", "parent-kill")
+    a = WorkPrivateActor(name="priv-kill", client_conn=client)
+    handle = WorkPrivateActor.create_handle(
+        server, default_target_id=tid, heartbeat_interval=0.2, heartbeat_timeout=1.0
+    )
+    await handle.open()
+    p = _spawn(a)
+    try:
+        await asyncio.wait_for(handle.wait_for_ready(expected=1), timeout=30.0)
+        assert await asyncio.wait_for(handle.add(2, 3), timeout=10.0) == 5
+        assert handle.alive()
+
+        pending = asyncio.create_task(handle.slow(60))
+        await asyncio.sleep(0.3)
+        os.kill(p.pid, signal.SIGKILL)
+
+        await asyncio.wait_for(handle.lost(), timeout=5.0)
+        assert not handle.alive()
+        with pytest.raises(ActorLost):
+            await asyncio.wait_for(pending, timeout=1.0)
+        with pytest.raises(ActorLost):
+            await handle.add(1, 1)
+    finally:
+        p.kill()
+        p.join(timeout=5)
+        await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_private_actor_exits_when_orphaned():
+    server, client, tid = _private_pair("priv-orphan", "parent-orphan")
+    a = WorkPrivateActor(name="priv-orphan", client_conn=client, orphan_timeout=1.0)
+    handle = WorkPrivateActor.create_handle(server, default_target_id=tid, heartbeat_interval=0.2)
+    await handle.open()
+    p = _spawn(a)
+    try:
+        await asyncio.wait_for(handle.wait_for_ready(expected=1), timeout=30.0)
+        await asyncio.sleep(2.0)  # pinged: stays up past its orphan timeout
+        assert p.is_alive()
+        await handle.close()
+        assert await _wait_exit(p, timeout=10.0)
+    finally:
+        p.kill()
+        p.join(timeout=5)
+
+
+def _public_actor(name, tmp_path):
+    return WorkPublicActor(name=name, ckpt_dir=str(tmp_path / "ckpt"))
+
+
+@pytest.mark.asyncio
+async def test_public_actor_heartbeat_and_lost(tmp_path):
+    a = _public_actor("pub-kill", tmp_path)
+    p = _spawn(a)
+    handle = None
+    try:
+        handle = await asyncio.to_thread(
+            a.create_handle, 30, heartbeat_interval=0.2, heartbeat_timeout=1.0
+        )
+        await handle.open()
+        assert await asyncio.wait_for(handle.add(2, 2), timeout=10.0) == 4
+        await asyncio.sleep(2.0)  # idle longer than the timeout: pongs keep it alive
+        assert handle.alive()
+
+        pending = asyncio.create_task(handle.slow(60))
+        await asyncio.sleep(0.3)
+        os.kill(p.pid, signal.SIGKILL)
+        await asyncio.wait_for(handle.lost(), timeout=5.0)
+        with pytest.raises(ActorLost):
+            await asyncio.wait_for(pending, timeout=1.0)
+    finally:
+        p.kill()
+        p.join(timeout=5)
+        if handle is not None:
+            await handle.close()
+
+
+@pytest.mark.asyncio
+async def test_public_actor_outlives_its_handles(tmp_path):
+    a = _public_actor("pub-outlive", tmp_path)
+    p = _spawn(a)
+    try:
+        h1 = await asyncio.to_thread(a.create_handle, 30, heartbeat_interval=0.2)
+        await h1.open()
+        assert await asyncio.wait_for(h1.add(1, 1), timeout=10.0) == 2
+        await h1.close()
+        await asyncio.sleep(1.0)
+        assert p.is_alive()
+
+        h2 = await asyncio.to_thread(a.create_handle, 30, heartbeat_interval=0.2)
+        await h2.open()
+        assert await asyncio.wait_for(h2.add(2, 2), timeout=10.0) == 4
+        await asyncio.wait_for(h2.stop(), timeout=10.0)
+        await h2.close()
+        assert await _wait_exit(p, timeout=10.0)
+    finally:
+        p.kill()
+        p.join(timeout=5)
 
 
 if __name__ == "__main__":

@@ -6,11 +6,12 @@ import socket
 import uuid
 
 import pytest
+from actor_fixtures import WorkPrivateActor
 
 from ensemble_launcher.comm.pipe import transport_registry
 from ensemble_launcher.config import LauncherConfig, MPIConfig, SystemConfig
-from ensemble_launcher.ensemble.actor import PrivateActor, action
-from ensemble_launcher.ensemble.actor_pool import ActorPool
+from ensemble_launcher.ensemble.actor import ActorCallError, ActorLost, PrivateActor, action
+from ensemble_launcher.ensemble.actor_pool import ActorPool, AutoscaleConfig
 from ensemble_launcher.orchestrator import AsyncWorker, ClusterClient
 from ensemble_launcher.scheduler.resource import JobResource, NodeResourceList
 
@@ -44,44 +45,13 @@ def test_actor_pool_construction():
 
     assert pool._n_children == 3
     assert pool._actor_class is AddPrivateActor
-    assert len(pool._actor_kwargs_list) == 3
-    assert len(pool._task_kwargs_list) == 3
+    assert pool._actor_kwargs == {}
+    assert pool._task_kwargs == {"nnodes": 1, "ppn": 1}
     assert pool._child_handle is None
-    assert pool._child_names == []
-
-
-def test_actor_pool_per_actor_kwargs():
-    transport = transport_registry.get("zmq")["transport"]()
-    _, client = transport.create_child_pipe("pool-parent2", "secret", "pool2", "secret")
-
-    per_actor_kwargs = [
-        {"name": "actor-a"},
-        {"name": "actor-b"},
-    ]
-    per_task_kwargs = [
-        {"nnodes": 1, "ppn": 1},
-        {"nnodes": 2, "ppn": 4},
-    ]
-
-    pool = ActorPool(
-        name="pool2",
-        client_conn=client,
-        actor_class=AddPrivateActor,
-        n_actors=2,
-        actor_kwargs=per_actor_kwargs,
-        task_kwargs=per_task_kwargs,
-        checkpoint_dir="/tmp/test_ckpt",
-    )
-
-    assert pool._actor_kwargs_list[0]["name"] == "actor-a"
-    assert pool._actor_kwargs_list[1]["name"] == "actor-b"
-    assert pool._task_kwargs_list[0]["ppn"] == 1
-    assert pool._task_kwargs_list[1]["ppn"] == 4
+    assert pool._members == {}
 
 
 def test_actor_pool_has_actions():
-    assert "invoke_children" in ActorPool.__actions__
-    assert "invoke_all_children" in ActorPool.__actions__
     assert "get_n_actors" in ActorPool.__actions__
     assert "get_actor_ids" in ActorPool.__actions__
     assert "stop" in ActorPool.__actions__
@@ -148,156 +118,6 @@ def _start_cluster(ckpt_dir, ncpus=12):
 
 
 @pytest.mark.asyncio
-async def test_actor_pool_invoke():
-    ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
-    process = _start_cluster(ckpt_dir)
-
-    transport = transport_registry.get("zmq")["transport"]()
-    pool_secret = "pool_secret"
-    server, client = transport.create_child_pipe("pool_parent", pool_secret, "pool", pool_secret)
-
-    pool = ActorPool(
-        name="pool",
-        client_conn=client,
-        actor_class=AddPrivateActor,
-        n_actors=2,
-        actor_kwargs={},
-        task_kwargs={"nnodes": 1, "ppn": 1},
-        checkpoint_dir=ckpt_dir,
-    )
-    pool_task = pool.create_task(task_id="pool-task", nnodes=1, ppn=1)
-
-    cluster_client = ClusterClient(node_id="test", checkpoint_dir=ckpt_dir)
-    cluster_client.start()
-    cluster_client.submit(pool_task)
-
-    handle = ActorPool.create_handle(server, default_target_id=f"pool:{pool_secret}")
-    await handle.open()
-    await handle.wait_for_ready(expected=1)
-
-    result = await asyncio.wait_for(handle.invoke_children(0, "add", (3, 4)), timeout=30.0)
-    assert result == 7
-
-    result = await asyncio.wait_for(handle.invoke_children(1, "add", (10, 20)), timeout=30.0)
-    assert result == 30
-
-    await asyncio.wait_for(handle.stop(), timeout=30.0)
-    await handle.close()
-    cluster_client.teardown()
-    process.terminate()
-    process.join(timeout=10.0)
-
-
-@pytest.mark.asyncio
-async def test_actor_pool_invoke_all():
-    ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
-    process = _start_cluster(ckpt_dir)
-
-    transport = transport_registry.get("zmq")["transport"]()
-    pool_secret = "pool_secret_bc"
-    server, client = transport.create_child_pipe(
-        "pool_parent_bc", pool_secret, "pool_bc", pool_secret
-    )
-
-    pool = ActorPool(
-        name="pool_bc",
-        client_conn=client,
-        actor_class=AddPrivateActor,
-        n_actors=3,
-        actor_kwargs={},
-        task_kwargs={"nnodes": 1, "ppn": 1},
-        checkpoint_dir=ckpt_dir,
-    )
-    pool_task = pool.create_task(task_id="pool-bc-task", nnodes=1, ppn=1)
-
-    cluster_client = ClusterClient(node_id="test", checkpoint_dir=ckpt_dir)
-    cluster_client.start()
-    cluster_client.submit(pool_task)
-
-    handle = ActorPool.create_handle(server, default_target_id=f"pool_bc:{pool_secret}")
-    await handle.open()
-    await handle.wait_for_ready(expected=1)
-
-    # Same args to all
-    results = await asyncio.wait_for(
-        handle.invoke_all_children("add", (5, 6)),
-        timeout=30.0,
-    )
-    assert len(results) == 3
-    assert all(r == 11 for r in results)
-
-    # Different args per actor
-    per_actor_args = [
-        (1, 10),
-        (2, 20),
-        (3, 30),
-    ]
-    results = await asyncio.wait_for(
-        handle.invoke_all_children("add", per_actor_args),
-        timeout=30.0,
-    )
-    assert len(results) == 3
-    assert sorted(results) == [11, 22, 33]
-
-    await asyncio.wait_for(handle.stop(), timeout=30.0)
-    await handle.close()
-    cluster_client.teardown()
-    process.terminate()
-    process.join(timeout=10.0)
-
-
-# @pytest.mark.asyncio
-# async def test_actor_pool_invoke_all_stream():
-#     ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
-#     process = _start_cluster(ckpt_dir)
-#
-#     transport = transport_registry.get("zmq")["transport"]()
-#     pool_secret = "pool_secret_stream"
-#     server, client = transport.create_child_pipe(
-#         "pool_parent_stream", pool_secret, "pool_stream", pool_secret
-#     )
-#
-#     pool = ActorPool(
-#         name="pool_stream",
-#         client_conn=client,
-#         actor_class=AddPrivateActor,
-#         n_actors=2,
-#         actor_kwargs={},
-#         task_kwargs={"nnodes": 1, "ppn": 1},
-#         checkpoint_dir=ckpt_dir,
-#     )
-#     pool_task = pool.create_task(task_id="pool-stream-task", nnodes=1, ppn=1)
-#
-#     cluster_client = ClusterClient(node_id="test", checkpoint_dir=ckpt_dir)
-#     cluster_client.start()
-#     cluster_client.submit(pool_task)
-#
-#     handle = ActorPool.create_handle(
-#         server, default_target_id=f"pool_stream:{pool_secret}"
-#     )
-#     await handle.open()
-#     await handle.wait_for_ready(expected=1)
-#
-#     # invoke_all_stream yields one result per child
-#     await handle.send(
-#         ("invoke_all_stream", (("add", (100, 200), None),), None),
-#         target_id=f"pool_stream:{pool_secret}",
-#     )
-#     streamed_results = []
-#     for _ in range(2):
-#         result = await asyncio.wait_for(handle.recv("invoke_all_stream"), timeout=30.0)
-#         streamed_results.append(result)
-#     assert len(streamed_results) == 2
-#     assert all(r == 300 for r in streamed_results)
-#
-#     await handle.stop(timeout=1.0)
-#     await handle.close()
-#     cluster_client.teardown()
-#     process.terminate()
-#     process.join(timeout=10.0)
-
-
-@pytest.mark.asyncio
 async def test_actor_pool_get_n_actors_and_ids():
     ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
     process = _start_cluster(ckpt_dir)
@@ -313,7 +133,7 @@ async def test_actor_pool_get_n_actors_and_ids():
         client_conn=client,
         actor_class=AddPrivateActor,
         n_actors=2,
-        actor_kwargs=[{"name": "alice"}, {"name": "bob"}],
+        actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir=ckpt_dir,
     )
@@ -331,10 +151,141 @@ async def test_actor_pool_get_n_actors_and_ids():
     assert n == 2
 
     ids = await asyncio.wait_for(handle.get_actor_ids(), timeout=30.0)
-    assert ids == ["alice", "bob"]
+    assert ids == ["pool_info-child-0", "pool_info-child-1"]
 
     await asyncio.wait_for(handle.stop(), timeout=30.0)
     await handle.close()
     cluster_client.teardown()
     process.terminate()
     process.join(timeout=10.0)
+
+
+# ---------------------------------------------------------------------------
+# A pool handle looks like the wrapped actor; autoscaling
+# ---------------------------------------------------------------------------
+
+
+async def _start_pool(name, ckpt_dir, n_actors=1, autoscale=None, **pool_kwargs):
+    """Submit a pool of WorkPrivateActors to the cluster and open a handle that has the
+    wrapped actor's actions."""
+    transport = transport_registry.get("zmq")["transport"]()
+    secret = f"{name}_secret"
+    server, client = transport.create_child_pipe(f"{name}_parent", secret, name, secret)
+    pool = ActorPool(
+        name=name,
+        client_conn=client,
+        actor_class=WorkPrivateActor,
+        n_actors=n_actors,
+        actor_kwargs={},
+        task_kwargs={"nnodes": 1, "ppn": 1},
+        checkpoint_dir=ckpt_dir,
+        autoscale=autoscale,
+        **pool_kwargs,
+    )
+    cluster_client = ClusterClient(node_id="test", checkpoint_dir=ckpt_dir)
+    cluster_client.start()
+    cluster_client.submit(pool.create_task(task_id=f"{name}-task", nnodes=1, ppn=1))
+    handle = ActorPool.create_handle(
+        server, default_target_id=f"{name}:{secret}", actor_class=WorkPrivateActor
+    )
+    await handle.open()
+    await asyncio.wait_for(handle.wait_for_ready(expected=1), timeout=60.0)
+    return handle, cluster_client
+
+
+async def _stop_pool(handle, cluster_client, process):
+    try:
+        await asyncio.wait_for(handle.stop(), timeout=60.0)
+    finally:
+        await handle.close()
+        cluster_client.teardown()
+        process.terminate()
+        process.join(timeout=10.0)
+
+
+async def _wait_for_size(handle, n, timeout):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    size = None
+    while loop.time() < deadline:
+        size = await asyncio.wait_for(handle.get_n_actors(), timeout=10.0)
+        if size == n:
+            return
+        await asyncio.sleep(0.2)
+    raise AssertionError(f"pool size {size}, wanted {n}")
+
+
+@pytest.mark.asyncio
+async def test_actor_pool_handle_looks_like_the_actor():
+    ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
+    process = _start_cluster(ckpt_dir)
+    handle, cc = await _start_pool("pool_mirror", ckpt_dir, n_actors=2)
+    try:
+        assert await asyncio.wait_for(handle.add(3, 4), timeout=30.0) == 7
+        results = await asyncio.wait_for(
+            asyncio.gather(*(handle.add(i, i) for i in range(6))), timeout=30.0
+        )
+        assert results == [2 * i for i in range(6)]
+        with pytest.raises(ActorCallError) as info:
+            await asyncio.wait_for(handle.fail("nope"), timeout=30.0)
+        assert info.value.info["type"] == "ValueError"
+        assert await asyncio.wait_for(handle.add(1, 1), timeout=30.0) == 2
+    finally:
+        await _stop_pool(handle, cc, process)
+
+
+@pytest.mark.asyncio
+async def test_actor_pool_scales_up_and_down():
+    ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
+    process = _start_cluster(ckpt_dir)
+    autoscale = AutoscaleConfig(
+        min_actors=1, max_actors=3, max_inflight_per_actor=1, idle_timeout=1.0
+    )
+    handle, cc = await _start_pool("pool_scale", ckpt_dir, autoscale=autoscale)
+    try:
+        assert await asyncio.wait_for(handle.get_n_actors(), timeout=10.0) == 1
+
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        results = await asyncio.wait_for(
+            asyncio.gather(*(handle.slow(3.0) for _ in range(3))), timeout=60.0
+        )
+        elapsed = loop.time() - t0
+        assert results == [3.0, 3.0, 3.0]
+        # One actor would take 9 s; three run them side by side (plus their startup).
+        assert elapsed < 8.0, elapsed
+        assert await asyncio.wait_for(handle.get_n_actors(), timeout=10.0) == 3
+
+        # Idle past idle_timeout: back to min_actors.
+        await _wait_for_size(handle, 1, timeout=15.0)
+        assert await asyncio.wait_for(handle.add(2, 2), timeout=30.0) == 4
+    finally:
+        await _stop_pool(handle, cc, process)
+
+
+@pytest.mark.asyncio
+async def test_actor_pool_replaces_a_lost_child():
+    # A child whose loop stops answering heartbeats is lost. (A child that kills its own
+    # process can't be used here: the worker's ProcessPoolExecutor then breaks and takes
+    # every pool process with it, the ActorPool's included.)
+    ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
+    process = _start_cluster(ckpt_dir)
+    autoscale = AutoscaleConfig(min_actors=1, max_actors=2, idle_timeout=60.0)
+    handle, cc = await _start_pool(
+        "pool_dead",
+        ckpt_dir,
+        autoscale=autoscale,
+        heartbeat_interval=0.2,
+        heartbeat_timeout=2.0,
+        child_orphan_timeout=3.0,
+    )
+    try:
+        before = await asyncio.wait_for(handle.get_actor_ids(), timeout=10.0)
+        with pytest.raises(ActorLost):
+            await asyncio.wait_for(handle.freeze(8.0), timeout=15.0)
+        await _wait_for_size(handle, 1, timeout=30.0)
+        after = await asyncio.wait_for(handle.get_actor_ids(), timeout=10.0)
+        assert set(after).isdisjoint(before)
+        assert await asyncio.wait_for(handle.add(5, 5), timeout=30.0) == 10
+    finally:
+        await _stop_pool(handle, cc, process)

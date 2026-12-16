@@ -462,8 +462,34 @@ Long-lived stateful objects addressable from outside the run, independent of the
   ROUTER, and publishes the address to `<ckpt_dir>/<name>.ckpt`. `PrivateActor` is scoped
   to the run instead of being externally discoverable.
 - `create_handle()` returns an `ActorHandle` (DEALER) that discovers the actor from that
-  ckpt file. `ActorHandle._recv_loop` demuxes replies into per-action-name FIFO queues.
-- `ActorPool` fans calls out across replicas.
+  ckpt file. Both handles share `_HandleBase` (calls, send/recv loops, heartbeats).
+- **Calls are matched by request id.** The uuid pickled with each request is its id; the
+  actor replies `(action, result, req_id, ok)` and `handle.call_action(...)` (what the action
+  proxies use) resolves that call's future. An action that raises replies `ok=False` with its
+  error (type, message, traceback tail) and the caller gets `ActorCallError`. Handles have
+  no raw `send` / `recv` and actors take no batches (lists of calls): run calls side by side
+  (`asyncio.gather`); calls queued for one actor leave in one ZMQ message anyway.
+- **Heartbeats live in the actor classes, not the comm layer** (both kinds): every
+  `heartbeat_interval` a handle pings each actor it watches (`PrivateActorHandle`: every
+  ready actor; `ActorHandle`: its one actor), the actor answers from its own event loop, and
+  an actor not heard from for `heartbeat_timeout` is lost: its pending calls fail with
+  `ActorLost`, `await handle.lost(id)` returns, `alive(id)` is False (a later answer clears
+  it). Sentinels skip dedup and never reach `_invoke`. An action that blocks the actor's loop
+  (`run_in_executor=False`, or sync code in an `async def`) stops the answers, so it must
+  finish within `heartbeat_timeout`. A `PrivateActor` stops itself when nothing came from its
+  handle for `orphan_timeout` (default 30 s; so a handle made with `heartbeat_interval=None`
+  must call it more often than that); a `PublicActor` outlives its handles.
+- `ActorPool` runs child `PrivateActor`s as cluster tasks. A handle made with
+  `ActorPool.create_handle(conn, actor_class=...)` has the wrapped actor's actions; each call
+  takes a free call slot (`_free_slots_by_child`: a queue holding a child's name once per
+  free slot -- a semaphore whose permits say which child; a child that leaves stops putting
+  its name back and stale entries are skipped) and runs there, outside the pool's own worker
+  slots. `autoscale=AutoscaleConfig(min_actors, max_actors, max_inflight_per_actor,
+  idle_timeout, ...)` sizes it by load (calls running + waiting); without it, it keeps
+  `n_actors`. Membership is one `Member` record per child in `_members`; children are named
+  `{pool}-child-{counter}` (never reused; a `name` in `actor_kwargs` is ignored), and a child that is lost or whose task ends is dropped and the scaler refills.
+  Note: a child that kills its own process breaks the worker's `ProcessPoolExecutor`, which
+  then kills every pool process (the ActorPool's included).
 
 `PolicyEndpoint` deliberately mirrors this architecture — see the next section for where
 it differs.
