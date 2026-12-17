@@ -3,7 +3,7 @@ import time
 import cloudpickle
 import numpy as np
 
-from ensemble_launcher.comm import Message, Result, ResultBatch, IResultBatch, TaskUpdate
+from ensemble_launcher.comm import IResultBatch, Message, Result, ResultBatch, TaskUpdate
 from ensemble_launcher.ensemble import Task
 
 NITER = 5
@@ -33,8 +33,8 @@ def print_comparison(label, ba_ser, ba_deser, cp_ser, cp_deser):
     print(f"  {label}")
     print(f"{'=' * 60}")
     print(f"  {'':20s} {'serialize':>12s} {'deserialize':>12s}")
-    print(f"  {'to/from_byte_array':20s} {ba_ser*1000:>10.3f}ms {ba_deser*1000:>10.3f}ms")
-    print(f"  {'cloudpickle':20s} {cp_ser*1000:>10.3f}ms {cp_deser*1000:>10.3f}ms")
+    print(f"  {'to/from_byte_array':20s} {ba_ser * 1000:>10.3f}ms {ba_deser * 1000:>10.3f}ms")
+    print(f"  {'cloudpickle':20s} {cp_ser * 1000:>10.3f}ms {cp_deser * 1000:>10.3f}ms")
     ser_speedup = cp_ser / ba_ser if ba_ser > 0 else float("inf")
     deser_speedup = cp_deser / ba_deser if ba_deser > 0 else float("inf")
     print(f"  {'speedup':20s} {ser_speedup:>10.1f}x {deser_speedup:>10.1f}x")
@@ -57,13 +57,21 @@ cp_ser, cp_deser = bench(
     lambda: cloudpickle.dumps(r),
     lambda b: cloudpickle.loads(b),
 )
-print_comparison(f"Result (1x {PAYLOAD_SIZE} floats = ~{PAYLOAD_SIZE*8//1_000_000}MB)", ba_ser, ba_deser, cp_ser, cp_deser)
+print_comparison(
+    f"Result (1x {PAYLOAD_SIZE} floats = ~{PAYLOAD_SIZE * 8 // 1_000_000}MB)",
+    ba_ser,
+    ba_deser,
+    cp_ser,
+    cp_deser,
+)
 
 
 # ------------------------------------------------------------------ #
 #  ResultBatch (100 Results, large payloads)
 # ------------------------------------------------------------------ #
-rb = ResultBatch.from_results([Result(uid=bytes(16), data=np.random.rand(PAYLOAD_SIZE)) for _ in range(BATCH_SIZE)])
+rb = ResultBatch.from_results(
+    [Result(uid=bytes(16), data=np.random.rand(PAYLOAD_SIZE)) for _ in range(BATCH_SIZE)]
+)
 rb_frames = rb.to_byte_array()
 
 ba_ser, ba_deser = bench(
@@ -76,13 +84,21 @@ cp_ser, cp_deser = bench(
     lambda: cloudpickle.dumps(rb),
     lambda b: cloudpickle.loads(b),
 )
-print_comparison(f"ResultBatch ({BATCH_SIZE}x Results, ~{BATCH_SIZE*PAYLOAD_SIZE*8//1_000_000}MB total)", ba_ser, ba_deser, cp_ser, cp_deser)
+print_comparison(
+    f"ResultBatch ({BATCH_SIZE}x Results, ~{BATCH_SIZE * PAYLOAD_SIZE * 8 // 1_000_000}MB total)",
+    ba_ser,
+    ba_deser,
+    cp_ser,
+    cp_deser,
+)
 
 
 # ------------------------------------------------------------------ #
 #  IResultBatch (100 Results, large payloads)
 # ------------------------------------------------------------------ #
-irb = IResultBatch.from_results([Result(uid=bytes(16), data=np.random.rand(PAYLOAD_SIZE)) for _ in range(BATCH_SIZE)])
+irb = IResultBatch.from_results(
+    [Result(uid=bytes(16), data=np.random.rand(PAYLOAD_SIZE)) for _ in range(BATCH_SIZE)]
+)
 irb_frames = irb.to_byte_array()
 
 ba_ser, ba_deser = bench(
@@ -95,7 +111,13 @@ cp_ser, cp_deser = bench(
     lambda: cloudpickle.dumps(irb),
     lambda b: cloudpickle.loads(b),
 )
-print_comparison(f"IResultBatch ({BATCH_SIZE}x Results, ~{BATCH_SIZE*PAYLOAD_SIZE*8//1_000_000}MB total)", ba_ser, ba_deser, cp_ser, cp_deser)
+print_comparison(
+    f"IResultBatch ({BATCH_SIZE}x Results, ~{BATCH_SIZE * PAYLOAD_SIZE * 8 // 1_000_000}MB total)",
+    ba_ser,
+    ba_deser,
+    cp_ser,
+    cp_deser,
+)
 
 
 # ------------------------------------------------------------------ #
@@ -106,7 +128,7 @@ tasks = [
         task_id=f"t{i}",
         nnodes=1,
         ppn=1,
-        executable=lambda x: x ** 2,
+        executable=lambda x: x**2,
         args=(np.random.rand(PAYLOAD_SIZE),),
     )
     for i in range(BATCH_SIZE)
@@ -124,4 +146,10 @@ cp_ser, cp_deser = bench(
     lambda: cloudpickle.dumps(tu),
     lambda b: cloudpickle.loads(b),
 )
-print_comparison(f"TaskUpdate ({BATCH_SIZE}x Tasks, ~{BATCH_SIZE*PAYLOAD_SIZE*8//1_000_000}MB total)", ba_ser, ba_deser, cp_ser, cp_deser)
+print_comparison(
+    f"TaskUpdate ({BATCH_SIZE}x Tasks, ~{BATCH_SIZE * PAYLOAD_SIZE * 8 // 1_000_000}MB total)",
+    ba_ser,
+    ba_deser,
+    cp_ser,
+    cp_deser,
+)

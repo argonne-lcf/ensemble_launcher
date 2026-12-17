@@ -112,7 +112,7 @@ class Timer:
 
 
 class EncodingComm:
-    """Stands in for AsyncZMQComm: encodes what the master sends, then drops it.
+    """Stands in for AsyncComm: encodes what the master sends, then drops it.
 
     Encoding is the master's share of a send; delivery and the receiver's decode are not
     on this node's timeline, so they are left out.
@@ -153,9 +153,7 @@ def make_master(nchildren: int, cpus_per_node: int) -> AsyncMaster:
     node = NodeResourceList.from_config(
         SystemConfig(name="bench", ncpus=cpus_per_node, cpus=list(range(cpus_per_node)))
     )
-    nodes = JobResource(
-        resources=[node] * nchildren, nodes=[f"node{i}" for i in range(nchildren)]
-    )
+    nodes = JobResource(resources=[node] * nchildren, nodes=[f"node{i}" for i in range(nchildren)])
     m = AsyncMaster("main.m0", config, Nodes=nodes, parent=parent)
     m._event_loop = asyncio.get_running_loop()
     m.logger = setup_logger("bench.master")
@@ -164,8 +162,7 @@ def make_master(nchildren: int, cpus_per_node: int) -> AsyncMaster:
     m._scheduler.create_children(m.level, m.node_id)  # registers children as READY
     for child_id in m._scheduler.state.children:
         # What _init_child and a successful sync do for each child.
-        m._task_window[child_id] = asyncio.Semaphore(max(1, config.max_inflight_task_sends))
-        m._child_sender_task[child_id] = asyncio.create_task(m._child_sender(child_id))
+        m._start_task_sender(child_id)
         m._scheduler.transition(child_id, ChildState.RUNNING)
     m._scheduler.start()
     m._start_result_sender("parent", m._scheduler.parent_outbox)  # as _create_monitor_tasks
@@ -175,10 +172,9 @@ def make_master(nchildren: int, cpus_per_node: int) -> AsyncMaster:
 def task_update_frames(batch: int, ntasks: int) -> list:
     """One encoded TaskUpdate of ``ntasks`` no-op tasks, as the parent would send it."""
     tasks = [
-        Task(task_id=f"b{batch}-t{i}", nnodes=1, ppn=1, executable=noop)
-        for i in range(ntasks)
+        Task(task_id=f"b{batch}-t{i}", nnodes=1, ppn=1, executable=noop) for i in range(ntasks)
     ]
-    return TaskUpdate.from_tasks(tasks, sender="main").to_byte_array()
+    return TaskUpdate.from_tasks(tasks).to_byte_array()
 
 
 def result_frames(m: AsyncMaster, uids) -> list:
@@ -191,30 +187,14 @@ def result_frames(m: AsyncMaster, uids) -> list:
         if child_uids:
             batch = IResultBatch.from_results(
                 [Result(uid=uid, task_id=uid.hex(), data=None) for uid in child_uids],
-                sender=child_id,
             )
             out.append((child_id, batch.to_byte_array()))
     return out
 
 
-async def drain(inflight: dict) -> None:
-    """Wait for every flush send the master started."""
-    while True:
-        pending = [t for ts in inflight.values() for t in ts]
-        if not pending:
-            return
-        await asyncio.gather(*pending, return_exceptions=True)
-        await asyncio.sleep(0)  # let the done-callbacks remove them
-
-
 async def drain_tasks(m: AsyncMaster) -> None:
     """Wait until every child's sender has sent its outbox."""
-    while True:
-        await asyncio.sleep(0)
-        busy = any(not c.outbox.empty() for c in m._scheduler.state.children.values())
-        if not busy and not any(m._task_flush_inflight.values()):
-            return
-        await drain(m._task_flush_inflight)
+    await asyncio.gather(*(c.outbox.join() for c in m._scheduler.state.children.values()))
 
 
 class LoopLag:
@@ -396,8 +376,11 @@ def parse_args():
     p.add_argument("--nchildren", type=int, default=128)
     p.add_argument("--cpus-per-node", type=int, default=102)
     p.add_argument("--gc", choices=("on", "off", "freeze"), default="on")
-    p.add_argument("--hold", action="store_true",
-                   help="send no results back, so the master keeps every task it routes")
+    p.add_argument(
+        "--hold",
+        action="store_true",
+        help="send no results back, so the master keeps every task it routes",
+    )
     p.add_argument("--pyspy", metavar="DIR", help="profile the batches with py-spy into DIR")
     p.add_argument("--rate", type=int, default=200, help="py-spy samples per second")
     p.add_argument("--native", action="store_true", help="py-spy --native")

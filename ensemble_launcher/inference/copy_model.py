@@ -24,9 +24,7 @@ def _scatter_fn(
     sub_rank = sub_comm.rank
     is_node_lead = my_color == 0
 
-    model_cache = os.path.join(
-        node_local_cache, "hub", f"models--{model.replace('/', '--')}"
-    )
+    model_cache = os.path.join(node_local_cache, "hub", f"models--{model.replace('/', '--')}")
 
     if my_rank == 0:
         regular_files = []
@@ -90,10 +88,7 @@ def _scatter_fn(
             part_start = my_color * (base_part_size + 1)
         else:
             my_part_size = base_part_size
-            part_start = (
-                remainder * (base_part_size + 1)
-                + (my_color - remainder) * base_part_size
-            )
+            part_start = remainder * (base_part_size + 1) + (my_color - remainder) * base_part_size
 
         if ppn > 1 and my_part_size > 0:
             part_file = f"{file}.__part{my_color}__"
@@ -117,9 +112,7 @@ def _scatter_fn(
 
             try:
                 for cid in range(nchunks):
-                    current_chunk_size = min(
-                        chunk_size, my_part_size - cid * chunk_size
-                    )
+                    current_chunk_size = min(chunk_size, my_part_size - cid * chunk_size)
                     if sub_rank == 0:
                         chunk = f_in.read(current_chunk_size)
                         recv_buffer[:current_chunk_size] = chunk
@@ -229,9 +222,7 @@ def sync_to_root(
                     f"dsync failed (rc={p.returncode})\nstdout: {p.stdout}\nstderr: {p.stderr}"
                 )
             else:
-                print(
-                    f"dsync failed (rc={p.returncode})\nstdout: {p.stdout}\nstderr: {p.stderr}"
-                )
+                print(f"dsync failed (rc={p.returncode})\nstdout: {p.stdout}\nstderr: {p.stderr}")
         return p
 
     src = os.path.join(cache_dir, "hub", f"models--{model.replace('/', '--')}")

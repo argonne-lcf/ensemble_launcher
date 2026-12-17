@@ -1,17 +1,17 @@
 from .checkpointer import (
     CheckpointData,
-    CommCheckpointData,
-    TasksCheckpointData,
-    ResultCheckpointData,
-    PolicyStateCheckpointData,
     Checkpointer,
+    CommCheckpointData,
+    PolicyStateCheckpointData,
+    ResultCheckpointData,
+    TasksCheckpointData,
 )
 
 __all__ = [
     "CheckpointData",
-    "CommCheckpointData",
-    "TasksCheckpointData",
-    "ResultCheckpointData",
-    "PolicyStateCheckpointData",
     "Checkpointer",
+    "CommCheckpointData",
+    "PolicyStateCheckpointData",
+    "ResultCheckpointData",
+    "TasksCheckpointData",
 ]

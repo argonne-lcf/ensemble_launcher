@@ -8,7 +8,7 @@ from .transport import AsyncMPTransport, AsyncMPTransportState
 __all__ = [
     "AsyncMPConnection",
     "AsyncMPConnectionState",
-    "MPIOProcess",
     "AsyncMPTransport",
     "AsyncMPTransportState",
+    "MPIOProcess",
 ]

@@ -27,6 +27,17 @@ results = el.run()
 el start my_ensemble.json
 ```
 
+## Development
+
+```bash
+pip install -e ".[dev-core]"   # pytest, pre-commit, mpi4py
+pre-commit install             # once per clone: lint and format on every commit
+```
+
+The hook runs `ruff check --fix` and `ruff format` (settings in `pyproject.toml`). CI runs the
+same hooks, so a commit made without them fails there. See
+[Contributing](https://argonne-lcf.github.io/ensemble_launcher/contributing/) for tests.
+
 ## Acknowledgments
 
 This work was supported by the U.S. Department of Energy, Office of Science, under contract DE-AC02-06CH11357.

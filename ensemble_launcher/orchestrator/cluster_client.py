@@ -1,5 +1,4 @@
 import asyncio
-import collections
 import logging
 import os
 import secrets
@@ -11,13 +10,11 @@ from concurrent.futures import wait as wait_futures
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
 from ensemble_launcher.checkpointing import CommCheckpointData
-from ensemble_launcher.comm import AsyncCommState, transport_registry
+from ensemble_launcher.comm import AsyncCommState, AsyncConnection, transport_registry
 from ensemble_launcher.comm.messages import Message, Result, TaskUpdate
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.logging import setup_logger
 from ensemble_launcher.orchestrator.discovery import _resolve_node_id, _wait_for_path
-
-_SEEN_MAX = 10000  # message ids remembered to drop resends
 
 
 class NodeConnectionLost(ConnectionError):
@@ -27,6 +24,41 @@ class NodeConnectionLost(ConnectionError):
     def __init__(self, node_id: str):
         super().__init__(f"Lost the connection to {node_id} before the result arrived")
         self.node_id = node_id
+
+
+class SendFailed(ConnectionError):
+    """A task never reached the node: every attempt to send it timed out without an ACK."""
+
+
+def make_task(
+    executable: Union[Task, Callable, str],
+    args: Tuple = (),
+    kwargs: Optional[Dict] = None,
+    nnodes: int = 1,
+    ppn: int = 1,
+    ngpus_per_process: Union[int, float] = 0,
+    serialize_executable_by_value: bool = True,
+    **task_fields,
+) -> Task:
+    """Wrap a callable or a command string in a Task with the given resource spec (a Task is
+    returned as is). ``task_fields`` are other `Task` fields (``task_id``, ``env``,
+    ``run_dir``, ``stdout_file``, ...); ``task_id`` defaults to a random 32-char hex."""
+    if isinstance(executable, Task):
+        return executable
+    if callable(executable) or isinstance(executable, str):
+        if "task_id" not in task_fields:  # not setdefault: it would make one every call
+            task_fields["task_id"] = uuid.uuid4().hex  # 32 chars: fits META_DTYPE
+        return Task(
+            nnodes=nnodes,
+            ppn=ppn,
+            ngpus_per_process=ngpus_per_process,
+            executable=executable,
+            args=args,
+            kwargs=kwargs or {},
+            serialize_executable_by_value=serialize_executable_by_value,
+            **task_fields,
+        )
+    raise TypeError(f"submit() expects a Task, callable, or str; got {type(executable)}")
 
 
 class ClusterClient:
@@ -81,7 +113,9 @@ class ClusterClient:
             task_buffer_size:    Flush the task buffer when it reaches this many tasks
                                  (default 10000).
             task_flush_interval: Seconds between periodic flushes of the task buffer
-                                 (default 0.5).
+                                 (default 0.5). 0: no buffering -- ``submit`` sends at
+                                 once (a batch as one message), and a task with
+                                 dependencies goes out when its last one finishes.
             io_process:          Run the connection's IOProcess in its own process. None
                                  (default) follows the cluster's ``comm_io_process``. Only
                                  takes effect when the cluster uses ``req_res``.
@@ -96,7 +130,7 @@ class ClusterClient:
             f"(timeout={checkpoint_timeout:.0f}s)"
         )
         _wait_for_path(checkpoint_dir, timeout=checkpoint_timeout)
-        self._node_id = _resolve_node_id(checkpoint_dir, node_id)
+        self._node_id = _resolve_node_id(checkpoint_dir, node_id, timeout=checkpoint_timeout)
         node_dir = os.path.join(checkpoint_dir, *self._node_id.split("."))
 
         comm_path = os.path.join(node_dir, f"{self._node_id}_comm.json")
@@ -138,14 +172,40 @@ class ClusterClient:
         self._lock = threading.Lock()
         self._pending: Dict[bytes, ConcurrentFuture] = {}  # task uid -> future
         self._sends: set = set()  # in-flight _send calls, waited for by teardown
-        self._buffer: Deque[Tuple[Task, ConcurrentFuture, Optional[List[ConcurrentFuture]]]] = deque()
+        self._buffer: Deque[Tuple[Task, ConcurrentFuture, Optional[List[ConcurrentFuture]]]] = (
+            deque()
+        )
         # Loop thread only.
-        self._seen: collections.OrderedDict = collections.OrderedDict()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._main_task: Optional[asyncio.Task] = None
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._start_error: Optional[BaseException] = None
+
+    @property
+    def connection(self) -> AsyncConnection:
+        """The connection to the node, not opened. For a caller that sends `TaskUpdate`
+        frames and reads result batches itself (`MailboxBridge`) instead of `start()`ing
+        this client: then open, use and close it on your own loop."""
+        return self._conn
+
+    @property
+    def node_id(self) -> str:
+        """The node this client connects to (``"global"`` resolved)."""
+        return self._node_id
+
+    @property
+    def req_res(self) -> bool:
+        """Whether the node ACKs messages (sends can then be retried)."""
+        return self._req_res
+
+    @property
+    def send_retries(self) -> int:
+        return self._send_retries
+
+    @property
+    def send_timeout(self) -> float:
+        return self._send_timeout
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -174,8 +234,12 @@ class ClusterClient:
             self._ready.set()
             return
         self._ready.set()
+        if self._task_flush_interval <= 0:
+            self.flush()  # anything submitted before the loop ran (no timer will)
         try:
-            loops = [self._recv_loop(), self._flush_loop()]
+            loops = [self._recv_loop()]
+            if self._task_flush_interval > 0:
+                loops.append(self._flush_loop())
             if self._conn.peer_liveness:
                 loops.append(self._peer_loop())
             await asyncio.gather(*loops)
@@ -215,12 +279,6 @@ class ClusterClient:
             frames = await self._conn.recv()
             try:
                 msg = Message.from_byte_array(frames[1:])  # frames[0]: the sender's identity
-                if self._req_res and msg.message_id is not None:
-                    if msg.message_id in self._seen:  # a resend after a lost ACK
-                        continue
-                    self._seen[msg.message_id] = None
-                    if len(self._seen) > _SEEN_MAX:
-                        self._seen.popitem(last=False)
                 results = msg.to_results()
             except Exception as e:
                 self.logger.error(f"Could not decode a result message: {e!r}")
@@ -249,18 +307,21 @@ class ClusterClient:
             await asyncio.sleep(self._task_flush_interval)
             self.flush()
 
-    async def _send(self, frames: List[bytes], uids: List[bytes]) -> None:
-        """Send one TaskUpdate; with req_res retry on ACK timeout, then fail its tasks."""
+    async def _send(self, frames: List[bytes], uids: List[bytes], key: Optional[bytes]) -> None:
+        """Send one TaskUpdate; with req_res retry on ACK timeout (same ``key``, so the node
+        takes it once), then fail its tasks."""
         attempts = self._send_retries if self._req_res else 1
         for attempt in range(attempts):
-            if await self._conn.send(frames, timeout=self._send_timeout):
+            if await self._conn.send(frames, timeout=self._send_timeout, key=key):
                 return
             if self._req_res:
                 self.logger.warning(f"Send failed, attempt {attempt + 1}/{attempts}")
         self.logger.error(f"Send of {len(uids)} tasks failed after {attempts} attempt(s)")
         for uid in uids:
-            self._resolve(Result(uid=uid, success=False,
-                                 exception=f"Send failed after {attempts} attempt(s)"))  # fmt: skip
+            with self._lock:
+                fut = self._pending.pop(uid, None)
+            if fut is not None and not fut.done():
+                fut.set_exception(SendFailed(f"Send failed after {attempts} attempt(s)"))
 
     def _send_done(self, sent: ConcurrentFuture) -> None:
         with self._lock:
@@ -294,8 +355,15 @@ class ClusterClient:
                 self._buffer.append((task, fut, d))
                 futures.append(fut)
             full = len(self._buffer) >= self._task_buffer_size
-        if full:
+        unbuffered = self._task_flush_interval <= 0
+        if full or unbuffered:
             self.flush()
+        if unbuffered:
+            # No timer: a task held back by its dependencies is sent when one finishes
+            # (flush sends only those whose dependencies are all done).
+            for d in deps:
+                for dep in d or ():
+                    dep.add_done_callback(lambda _f: self.flush())
         return futures
 
     def flush(self) -> None:
@@ -316,11 +384,11 @@ class ClusterClient:
             self._buffer = waiting
         if not ready:
             return
-        msg = TaskUpdate.from_tasks(ready, sender=self._client_id)
+        msg = TaskUpdate.from_tasks(ready)
         if self._req_res:
-            msg.message_id = uuid.uuid4().hex
+            msg.message_id = uuid.uuid4().bytes
         sent = asyncio.run_coroutine_threadsafe(
-            self._send(msg.to_byte_array(), [t.uid for t in ready]), self._loop
+            self._send(msg.to_byte_array(), [t.uid for t in ready], msg.message_id), self._loop
         )
         with self._lock:
             self._sends.add(sent)
@@ -342,22 +410,8 @@ class ClusterClient:
         serialize_executable_by_value: bool = True,
     ) -> Task:
         """Wrap a callable or shell string in a Task with the given resource spec."""
-        if isinstance(task_or_callable, Task):
-            return task_or_callable
-        if callable(task_or_callable) or isinstance(task_or_callable, str):
-            return Task(
-                task_id=uuid.uuid4().hex,  # 32 chars: fits META_DTYPE
-                nnodes=nnodes,
-                ppn=ppn,
-                ngpus_per_process=ngpus_per_process,
-                executable=task_or_callable,
-                args=args,
-                kwargs=kwargs or {},
-                serialize_executable_by_value=serialize_executable_by_value,
-            )
-        raise TypeError(
-            f"submit() expects a Task, callable, or str; got {type(task_or_callable)}"
-        )
+        return make_task(task_or_callable, args, kwargs, nnodes, ppn, ngpus_per_process,
+                         serialize_executable_by_value)  # fmt: skip
 
     def submit(
         self,

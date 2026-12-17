@@ -156,11 +156,11 @@ class Checkpointer:
             os.makedirs(self.checkpoint_sub_dir, exist_ok=True)
             self.logger.info(f"Writing scheduler state to {self.scheduler_path}")
             self.logger.info(f"Writing comm state {self.comm_path}")
-        except FileExistsError:
+        except FileExistsError as e:
             if not os.path.isdir(self.checkpoint_sub_dir):
                 raise RuntimeError(
                     f"Checkpoint path {self.checkpoint_sub_dir!r} exists but is not a directory"
-                )
+                ) from e
 
         if cluster_secret is not None:
             self._write_secret(cluster_secret)
@@ -210,9 +210,7 @@ class Checkpointer:
 
     @property
     def policy_state_path(self) -> str:
-        return os.path.join(
-            self.checkpoint_sub_dir, f"{self.node_id}_policy_state.json"
-        )
+        return os.path.join(self.checkpoint_sub_dir, f"{self.node_id}_policy_state.json")
 
     # ------------------------------------------------------------------
     # Synchronous I/O helpers (dispatched to a thread via run_in_executor)
@@ -482,15 +480,11 @@ class Checkpointer:
         loop = asyncio.get_event_loop()
         raw = await loop.run_in_executor(None, self._read_json, self.results_path)
         if raw is None:
-            self.logger.debug(
-                f"[Checkpointer] No results checkpoint found for {self.node_id}"
-            )
+            self.logger.debug(f"[Checkpointer] No results checkpoint found for {self.node_id}")
             return None
 
         data = ResultCheckpointData.model_validate_json(raw)
-        results: Dict[str, "Result"] = cloudpickle.loads(
-            base64.b64decode(data.results_b64)
-        )
+        results: Dict[str, "Result"] = cloudpickle.loads(base64.b64decode(data.results_b64))
         self.logger.debug(
             f"[Checkpointer] Results restored for {self.node_id} ({len(results)} results)"
         )
@@ -516,9 +510,7 @@ class Checkpointer:
         """
         self._write_secret(secret, path=self.policy_secret_path)
         self._write_json_atomic(self.policy_endpoint_path, state_json)
-        self.logger.info(
-            f"[Checkpointer] Policy endpoint published at {self.policy_endpoint_path}"
-        )
+        self.logger.info(f"[Checkpointer] Policy endpoint published at {self.policy_endpoint_path}")
 
     async def write_policy_state(self, state: Dict[str, Any]) -> None:
         """Non-blocking write of tuned policy state, keyed by policy kind.
@@ -540,8 +532,7 @@ class Checkpointer:
             data.model_dump_json(),
         )
         self.logger.debug(
-            f"[Checkpointer] Policy state written for {self.node_id} "
-            f"({list(state.keys())})"
+            f"[Checkpointer] Policy state written for {self.node_id} ({list(state.keys())})"
         )
 
     async def read_policy_state(self) -> Optional[Dict[str, Any]]:
@@ -551,27 +542,21 @@ class Checkpointer:
             ``{policy_kind: state_dict}``, or ``None`` if nothing was written.
         """
         loop = asyncio.get_event_loop()
-        raw = await loop.run_in_executor(
-            None, self._read_json, self.policy_state_path
-        )
+        raw = await loop.run_in_executor(None, self._read_json, self.policy_state_path)
         if raw is None:
             return None
         try:
             data = PolicyStateCheckpointData.model_validate_json(raw)
-            state: Dict[str, Any] = cloudpickle.loads(
-                base64.b64decode(data.state_b64)
-            )
+            state: Dict[str, Any] = cloudpickle.loads(base64.b64decode(data.state_b64))
         except Exception as e:
             # A corrupt policy checkpoint must not stop the node from starting;
             # the policy just falls back to its configured initial_state.
             self.logger.warning(
-                f"[Checkpointer] Ignoring unreadable policy state for "
-                f"{self.node_id}: {e}"
+                f"[Checkpointer] Ignoring unreadable policy state for {self.node_id}: {e}"
             )
             return None
         self.logger.debug(
-            f"[Checkpointer] Policy state restored for {self.node_id} "
-            f"({list(state.keys())})"
+            f"[Checkpointer] Policy state restored for {self.node_id} ({list(state.keys())})"
         )
         return state
 

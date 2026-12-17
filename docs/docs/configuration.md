@@ -114,8 +114,7 @@ launcher_config = LauncherConfig(
 | `send_timeout` | `float` | `1.0` | Per-attempt ACK timeout in seconds (`req_res=True` only) |
 | `comm_io_process` | `bool` | `False` | Run each node's data connections (parent, children, clients) in a process of their own: socket, sender checks, ACKs and sends happen there, so a busy event loop can't delay ACKs. `req_res=True` only; heartbeats stay in process |
 | `assign_chunk_size` | `int` | `4096` | A master places tasks this many at a time, yielding to the event loop between chunks, so a large update never blocks heartbeats or results |
-| `max_inflight_flushes` | `int` | `1` | Result sends in flight per destination; a failed send is resent in its slot. Masters forward results as they arrive; `result_flush_interval` and `result_buffer_size` only affect workers |
-| `max_inflight_task_sends` | `int` | `1` | `TaskUpdate`s in flight per child; a failed send is resent in its slot before anything newer. Masters send tasks as soon as they are placed, so `task_flush_interval` and `task_buffer_size` no longer affect them |
+| `max_inflight_sends` | `int` | `1` | Sends in flight per peer, for every sender: `TaskUpdate`s to each child and result batches to each destination. A send takes everything queued, so while one waits for its ACK the next one grows: 1 sends fewer, bigger messages. A failed send is resent in its slot; with more than 1, newer sends can overtake a resend. Masters send tasks as they are placed and forward results as they arrive; `result_flush_interval` only affects workers |
 | `task_store` | `str` | `"segment"` | `TaskStore` implementation each node keeps its tasks in |
 | `task_store_hot_bytes` | `int` | `1073741824` | Task bytes a node keeps in memory (1 GB); the rest is offloaded to disk |
 | `task_store_dir` | `str` or `None` | `None` | Where offloaded tasks go; `None` = node-local `$TMPDIR`. On Aurora, point it at local scratch |

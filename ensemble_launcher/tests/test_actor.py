@@ -66,9 +66,7 @@ def test_actor_create_task():
 def test_actor_create_task_with_kwargs():
     a = AddActor(name="adder")
     a._start_transport()
-    task = a.create_task(
-        task_id="t1", nnodes=2, ppn=4, ngpus_per_process=1, tag="gpu-actor"
-    )
+    task = a.create_task(task_id="t1", nnodes=2, ppn=4, ngpus_per_process=1, tag="gpu-actor")
     assert task.ngpus_per_process == 1
     assert task.tag == "gpu-actor"
     assert task.nnodes == 2
@@ -227,7 +225,8 @@ async def test_private_actor_single_call():
     transport = transport_registry.get("zmq")["transport"]()
     server = transport.get_server_connection("parent", "secret", address=None)
     client = transport.get_client_connection(
-        "priv-actor", "secret",
+        "priv-actor",
+        "secret",
         remote_address=server.address,
         remote_identity="parent",
         remote_secret_id="secret",
@@ -244,15 +243,13 @@ async def test_private_actor_single_call():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
     await handle.send(("add", (10, 20), None), target_id="priv-actor:secret")
     result = await asyncio.wait_for(handle.recv("add"), timeout=5.0)
     assert result == 30
 
-    await asyncio.wait_for(
-        handle.stop(actor_id="priv-actor:secret"), timeout=10.0
-    )
+    await asyncio.wait_for(handle.stop(actor_id="priv-actor:secret"), timeout=10.0)
     await handle.close()
 
 
@@ -261,7 +258,8 @@ async def test_private_actor_handle_getattr():
     transport = transport_registry.get("zmq")["transport"]()
     server = transport.get_server_connection("parent-getattr", "secret", address=None)
     client = transport.get_client_connection(
-        "priv-getattr", "secret",
+        "priv-getattr",
+        "secret",
         remote_address=server.address,
         remote_identity="parent-getattr",
         remote_secret_id="secret",
@@ -278,16 +276,12 @@ async def test_private_actor_handle_getattr():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
-    result = await asyncio.wait_for(
-        handle.add(10, 20, actor_id="priv-getattr:secret"), timeout=5.0
-    )
+    result = await asyncio.wait_for(handle.add(10, 20, actor_id="priv-getattr:secret"), timeout=5.0)
     assert result == 30
 
-    await asyncio.wait_for(
-        handle.stop(actor_id="priv-getattr:secret"), timeout=10.0
-    )
+    await asyncio.wait_for(handle.stop(actor_id="priv-getattr:secret"), timeout=10.0)
     await handle.close()
 
 
@@ -296,7 +290,8 @@ async def test_private_actor_handle_default_target_id():
     transport = transport_registry.get("zmq")["transport"]()
     server = transport.get_server_connection("parent-default", "secret", address=None)
     client = transport.get_client_connection(
-        "priv-default", "secret",
+        "priv-default",
+        "secret",
         remote_address=server.address,
         remote_identity="parent-default",
         remote_secret_id="secret",
@@ -304,9 +299,7 @@ async def test_private_actor_handle_default_target_id():
     server.add_expected_remote("priv-default", "secret")
 
     a = AddPrivateActor(name="priv-default", client_conn=client)
-    handle = AddPrivateActor.create_handle(
-        server, default_target_id="priv-default:secret"
-    )
+    handle = AddPrivateActor.create_handle(server, default_target_id="priv-default:secret")
 
     a._init_runtime()
     await handle.open()
@@ -315,7 +308,7 @@ async def test_private_actor_handle_default_target_id():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
     result = await asyncio.wait_for(handle.add(5, 7), timeout=5.0)
     assert result == 12
@@ -329,7 +322,8 @@ async def test_private_actor_batch_call():
     transport = transport_registry.get("zmq")["transport"]()
     server = transport.get_server_connection("parent-batch", "secret", address=None)
     client = transport.get_client_connection(
-        "priv-batch", "secret",
+        "priv-batch",
+        "secret",
         remote_address=server.address,
         remote_identity="parent-batch",
         remote_secret_id="secret",
@@ -346,16 +340,14 @@ async def test_private_actor_batch_call():
     a._recv_task = asyncio.create_task(a._recv())
     a._send_task = asyncio.create_task(a._send())
     a._main_loop_task = asyncio.create_task(a._main_loop())
-    asyncio.create_task(a._signal_ready())
+    a._ready_task = asyncio.create_task(a._signal_ready())
 
     batch = [("add", (1, 2), None), ("add", (3, 4), None), ("add", (5, 6), None)]
     await handle.send(batch, target_id="priv-batch:secret")
     results = await asyncio.wait_for(handle.recv("add"), timeout=5.0)
     assert results == [3, 7, 11]
 
-    await asyncio.wait_for(
-        handle.stop(actor_id="priv-batch:secret"), timeout=10.0
-    )
+    await asyncio.wait_for(handle.stop(actor_id="priv-batch:secret"), timeout=10.0)
     await handle.close()
 
 
@@ -366,7 +358,12 @@ if __name__ == "__main__":
 
     async def main():
         sys_config = SystemConfig(name="local")
-        launcher_config = LauncherConfig(cluster=True, checkpoint_dir="./ckpt_dir", task_flush_interval=0.5, result_flush_interval=0.5)
+        launcher_config = LauncherConfig(
+            cluster=True,
+            checkpoint_dir="./ckpt_dir",
+            task_flush_interval=0.5,
+            result_flush_interval=0.5,
+        )
         el = EnsembleLauncher(
             ensemble_file={}, system_config=sys_config, launcher_config=launcher_config
         )

@@ -53,10 +53,7 @@ class AsyncZMQTransport(AsyncTransport):
 
         if router is None:
             free_port = find_free_port((10000, 30000), self._hostname)
-            address = (
-                kwargs.get("address")
-                or f"{self._hostname}:{free_port}"
-            )
+            address = kwargs.get("address") or f"{self._hostname}:{free_port}"
             expected_remotes = kwargs.get("expected_remotes", None)
             router = AsyncZMQRouterConnection(
                 identity=identity,
@@ -98,9 +95,7 @@ class AsyncZMQTransport(AsyncTransport):
         child_secret: str,
         req_res: bool = False,
     ) -> Tuple[AsyncZMQRouterConnection, AsyncZMQDealerConnection]:
-        server = self.get_server_connection(
-            parent_id, parent_secret, req_res=req_res, address=None
-        )
+        server = self.get_server_connection(parent_id, parent_secret, req_res=req_res, address=None)
         server.add_expected_remote(child_id, child_secret)
         client = self.get_client_connection(
             child_id,
@@ -135,12 +130,8 @@ class AsyncZMQTransport(AsyncTransport):
 
     def get_state(self) -> AsyncZMQTransportState:
         return AsyncZMQTransportState(
-            server_connections={
-                k: v.get_state() for k, v in self._server_connections.items()
-            },
-            client_connections={
-                k: v.get_state() for k, v in self._client_connections.items()
-            },
+            server_connections={k: v.get_state() for k, v in self._server_connections.items()},
+            client_connections={k: v.get_state() for k, v in self._client_connections.items()},
             hostname=self._hostname,
             io_process=self._io_process,
         )

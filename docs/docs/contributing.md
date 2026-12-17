@@ -10,13 +10,35 @@ cd ensemble_launcher
 pip install -e ".[dev-core]"
 ```
 
-This installs the core dev dependencies (`pytest`, `pytest-timeout`, `pytest-asyncio`) plus `mpi4py`.
+This installs the core dev dependencies (`pytest`, `pytest-timeout`, `pytest-asyncio`,
+`pre-commit`) plus `mpi4py`.
 
 For the full dev environment including MCP and inference dependencies:
 
 ```bash
 pip install -e ".[dev-extensions]"
 ```
+
+### Lint and format
+
+Install the git hook once per clone:
+
+```bash
+pre-commit install
+```
+
+Every commit then runs `ruff check --fix` (lint, safe fixes applied) and `ruff format`, plus
+whitespace and end-of-file fixes, on the files it changes. Settings are in `pyproject.toml`
+(line length 100). If a hook changes a file, the commit stops: `git add` the changes and
+commit again. To check everything:
+
+```bash
+pre-commit run --all-files
+```
+
+CI runs the same hooks before the tests (the `lint` job in `.github/workflows/tests.yml`, on
+pushes to `main` and `stage_release` and on pull requests into `main`); the tests start only if
+it passes.
 
 ### Building Docs
 

@@ -22,7 +22,8 @@ def _items(n_small=2000, big_sizes=(3 << 20, 9 << 20)):
         out.append(("data", [b"id", os.urandom(i % 97)]))
         out.append(("sent", i, i % 3 != 0))
     for size in big_sizes:
-        out.append(("send", 7, "child-1", 2.5, [os.urandom(size), b"tail"]))
+        out.append(("send", 7, "child-1", 2.5, b"k" * 16, [os.urandom(size), b"tail"]))
+    out.append(("send", 8, None, 1.0, None, [b"no key"]))  # no key: a random wire id
     out.append(("control", "add_remote", ("node", "secret")))
     return out
 
@@ -33,7 +34,7 @@ def _normal(item):
     if kind == "data":
         return (kind, [bytes(f) for f in item[1]])
     if kind == "send":
-        return item[:4] + ([bytes(f) for f in item[4]],)
+        return item[:5] + ([bytes(f) for f in item[5]],)
     return item
 
 
@@ -137,7 +138,7 @@ def _routed_mix():
         ("sent", 1, True),
         ("data", [b"id", os.urandom(5 << 20)]),  # multi-MB, routed too
         ("ready", "addr"),
-        ("send", 9, "peer", 1.0, [b"payload"]),
+        ("send", 9, "peer", 1.0, b"k" * 16, [b"payload"]),
         ("data", [b"id", b""]),
     ]
 

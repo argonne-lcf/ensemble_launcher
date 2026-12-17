@@ -11,7 +11,6 @@ from ..async_connection import (
 )
 from .io_process import ZMQDealerIOProcess, ZMQRouterIOProcess
 
-
 # ---------------------------------------------------------------------------
 #  ZMQ ROUTER (Server)
 # ---------------------------------------------------------------------------
@@ -79,9 +78,7 @@ class AsyncZMQRouterConnection(ServerConnection):
         )
 
     @classmethod
-    def set_state(
-        cls, state: AsyncZMQRouterConnectionState
-    ) -> "AsyncZMQRouterConnection":
+    def set_state(cls, state: AsyncZMQRouterConnectionState) -> "AsyncZMQRouterConnection":
         return cls(
             identity=state.identity,
             secret_id=state.secret_id,
@@ -91,7 +88,6 @@ class AsyncZMQRouterConnection(ServerConnection):
             lightweight=state.lightweight,
             io_process=state.io_process,
         )
-
 
 
 # ---------------------------------------------------------------------------
@@ -160,9 +156,7 @@ class AsyncZMQDealerConnection(ClientConnection):
         )
 
     @classmethod
-    def set_state(
-        cls, state: AsyncZMQDealerConnectionState
-    ) -> "AsyncZMQDealerConnection":
+    def set_state(cls, state: AsyncZMQDealerConnectionState) -> "AsyncZMQDealerConnection":
         return cls(
             identity=state.identity,
             secret_id=state.secret_id,
@@ -175,10 +169,9 @@ class AsyncZMQDealerConnection(ClientConnection):
         )
 
 
-
 __all__ = [
-    "AsyncZMQRouterConnection",
-    "AsyncZMQRouterConnectionState",
     "AsyncZMQDealerConnection",
     "AsyncZMQDealerConnectionState",
+    "AsyncZMQRouterConnection",
+    "AsyncZMQRouterConnectionState",
 ]

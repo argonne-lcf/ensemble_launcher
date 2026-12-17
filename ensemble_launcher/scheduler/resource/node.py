@@ -138,8 +138,7 @@ def _plan_gpu_take(
 
     if remainder > _EPS:
         candidates = [
-            (amt, gid) for gid, amt in free
-            if gid not in take and amt + _EPS >= remainder
+            (amt, gid) for gid, amt in free if gid not in take and amt + _EPS >= remainder
         ]
         if not candidates:
             return None
@@ -189,9 +188,7 @@ class NodeResource(ABC):
         return self.cpu_count == 0 and _round_amount(self.gpu_count) <= _EPS
 
     def __repr__(self) -> str:
-        return (
-            f"{self.__class__.__name__}(cpus={self.cpu_count}, gpus={self.gpu_count})"
-        )
+        return f"{self.__class__.__name__}(cpus={self.cpu_count}, gpus={self.gpu_count})"
 
     def __add__(self, other):
         if isinstance(other, NodeResource):
@@ -212,9 +209,9 @@ class NodeResource(ABC):
         """Check equality based on resource counts."""
         if not isinstance(other, NodeResource):
             return False
-        return self.cpu_count == other.cpu_count and _round_amount(
-            self.gpu_count
-        ) == _round_amount(other.gpu_count)
+        return self.cpu_count == other.cpu_count and _round_amount(self.gpu_count) == _round_amount(
+            other.gpu_count
+        )
 
     def __hash__(self) -> int:
         """Hash based on resource counts for use in sets/dicts."""
@@ -315,9 +312,7 @@ class NodeResourceCount(NodeResource):
             ngpus_int = int(self.ngpus)
             base_gpus = ngpus_int // n
             gpu_remainder = ngpus_int % n
-            gpus_per_part = [
-                base_gpus + (1 if i < gpu_remainder else 0) for i in range(n)
-            ]
+            gpus_per_part = [base_gpus + (1 if i < gpu_remainder else 0) for i in range(n)]
         else:
             share = _round_amount(self.ngpus / n)
             gpus_per_part = [share for _ in range(n)]
@@ -377,9 +372,7 @@ class NodeResourceList(NodeResource):
         object.__setattr__(self, "gpus", _expand_gpu_ids(amount_pairs))
 
     @classmethod
-    def _from_amounts(
-        cls, cpus: Iterable[int], amounts: Dict[GpuId, float]
-    ) -> "NodeResourceList":
+    def _from_amounts(cls, cpus: Iterable[int], amounts: Dict[GpuId, float]) -> "NodeResourceList":
         """
         Build directly from ``{id: amount}``, bypassing the ids-only
         constructor. This is the *only* way a non-1.0 amount enters an
@@ -442,9 +435,7 @@ class NodeResourceList(NodeResource):
             )
         # Reuse the constructor's id validation (duplicates, wrong forms).
         ids = _normalize_gpu_amounts(gpus)
-        return cls._from_amounts(
-            cpus, {gid: gpu_fraction for gid, _ in ids}
-        )
+        return cls._from_amounts(cpus, {gid: gpu_fraction for gid, _ in ids})
 
     def with_cpus(self, cpus: Iterable[int]) -> "NodeResourceList":
         """This node's GPUs (amounts intact) with a different set of CPUs."""
@@ -491,9 +482,7 @@ class NodeResourceList(NodeResource):
 
     def _sub_impl(self, other: NodeResource) -> "NodeResourceList":
         if isinstance(other, NodeResourceList):
-            remaining_cpus = tuple(
-                (Counter(self.cpus) - Counter(other.cpus)).elements()
-            )
+            remaining_cpus = tuple((Counter(self.cpus) - Counter(other.cpus)).elements())
             other_map = dict(other._gpu_amounts)
             remaining_gpus: Dict[GpuId, float] = {}
             for gid, amt in self._gpu_amounts:
@@ -572,10 +561,7 @@ class NodeResourceList(NodeResource):
             gpu_parts.append(tuple(gpu_list[start_idx : start_idx + count]))
             start_idx += count
 
-        return [
-            NodeResourceList._from_amounts(cpu_parts[i], dict(gpu_parts[i]))
-            for i in range(n)
-        ]
+        return [NodeResourceList._from_amounts(cpu_parts[i], dict(gpu_parts[i])) for i in range(n)]
 
     def __eq__(self, other) -> bool:
         """Check equality based on CPU multiset and GPU id->amount mapping."""
@@ -588,9 +574,7 @@ class NodeResourceList(NodeResource):
         other_amounts = dict(other._gpu_amounts)
         if set(self_amounts) != set(other_amounts):
             return False
-        return all(
-            abs(self_amounts[gid] - other_amounts[gid]) < _EPS for gid in self_amounts
-        )
+        return all(abs(self_amounts[gid] - other_amounts[gid]) < _EPS for gid in self_amounts)
 
     def __hash__(self) -> int:
         """Hash based on sorted CPU tuple and canonical GPU amounts."""
@@ -625,9 +609,7 @@ class NodeResourceList(NodeResource):
         # GPUs); the current format stores [[id, amount], ...] pairs so a
         # partially-allocated node round-trips.
         if raw_gpus and isinstance(raw_gpus[0], (list, tuple)):
-            return cls._from_amounts(
-                cpus, {gid: float(amt) for gid, amt in raw_gpus}
-            )
+            return cls._from_amounts(cpus, {gid: float(amt) for gid, amt in raw_gpus})
         return cls(cpus=cpus, gpus=list(raw_gpus))
 
 
@@ -663,9 +645,7 @@ class JobResource:
         # Validate that all resources are NodeResource instances
         for i, resource in enumerate(self.resources):
             if not isinstance(resource, NodeResource):
-                raise TypeError(
-                    f"Resource at index {i} must be a NodeResource instance"
-                )
+                raise TypeError(f"Resource at index {i} must be a NodeResource instance")
 
     def __repr__(self) -> str:
         total_cpus = sum(r.cpu_count for r in self.resources)
@@ -677,9 +657,9 @@ class JobResource:
         """Check equality based on resources and nodes."""
         if not isinstance(other, JobResource):
             return False
-        return tuple(self.resources) == tuple(other.resources) and tuple(
-            self.nodes
-        ) == tuple(other.nodes)
+        return tuple(self.resources) == tuple(other.resources) and tuple(self.nodes) == tuple(
+            other.nodes
+        )
 
     def __hash__(self) -> int:
         """Hash based on resources and nodes for use in sets/dicts."""

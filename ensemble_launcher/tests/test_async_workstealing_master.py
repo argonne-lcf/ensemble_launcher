@@ -8,13 +8,13 @@ import uuid
 import pytest
 from utils import echo
 
-from ensemble_launcher.ensemble_launcher import run_batch
 from ensemble_launcher.config import (
     LauncherConfig,
     PolicyConfig,
     SystemConfig,
 )
 from ensemble_launcher.ensemble import Task
+from ensemble_launcher.ensemble_launcher import run_batch
 from ensemble_launcher.orchestrator import AsyncWorkStealingMaster, ClusterClient
 from ensemble_launcher.scheduler.resource import (
     JobResource,

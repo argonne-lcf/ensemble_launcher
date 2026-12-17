@@ -13,26 +13,24 @@ from .policy import (
     PolicyStateMixin,
     policy_registry,
 )
-from .scheduler import Scheduler, TaskScheduler, WorkerScheduler
+from .scheduler import Scheduler
 from .state import Child, ChildrenAssignment, SchedulerState, TaskSchedulerState
 
 __all__ = [
-    "ChildState",
-    "LargeResourcePolicy",
-    "FIFOPolicy",
-    "WorkerScheduler",
-    "TaskScheduler",
-    "Scheduler",
-    "AsyncTaskScheduler",
     "AsyncChildrenScheduler",
+    "AsyncTaskScheduler",
+    "Child",
+    "ChildState",
+    "ChildrenAssignment",
+    "ChildrenPolicy",
+    "FIFOPolicy",
+    "LargeResourcePolicy",
     "PendingTaskHeap",
     "PendingTaskQueue",
-    "policy_registry",
     "Policy",
-    "ChildrenPolicy",
     "PolicyStateMixin",
+    "Scheduler",
     "SchedulerState",
     "TaskSchedulerState",
-    "Child",
-    "ChildrenAssignment",
+    "policy_registry",
 ]

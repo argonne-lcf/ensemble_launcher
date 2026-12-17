@@ -20,7 +20,8 @@ pip install .
 pip install -e ".[dev-core]"
 ```
 
-This includes `pytest`, `pytest-timeout`, `pytest-asyncio`, and `mpi4py`.
+This includes `pytest`, `pytest-timeout`, `pytest-asyncio`, `pre-commit`, and `mpi4py`.
+Run `pre-commit install` once per clone to lint and format on every commit.
 
 For the full dev environment (adds MCP and inference dependencies):
 

@@ -1,10 +1,10 @@
-from abc import ABC, abstractmethod
+import asyncio
 import heapq
+from abc import ABC, abstractmethod
 from logging import Logger
 from typing import List, Optional, Tuple
-import asyncio
 
-from .node import NodeResource, JobResource, NodeResourceCount, NodeResourceList
+from .node import JobResource, NodeResource, NodeResourceCount, NodeResourceList
 
 # GPU amounts are integers counted in quarters of a GPU: a GPU is 1.0 (4 quarters)
 # and the smallest share is 0.25 (1 quarter).
@@ -86,8 +86,18 @@ class _Node:
                 quarters is the lowest GPU in the first non-empty mask of q, q+1, ..., 4.
     """
 
-    __slots__ = ("name", "index", "cpu_ids", "cpu_bit", "gpu_ids", "gpu_col",
-                 "cpu_mask", "ncpu_free", "gpu_free", "free_mask")
+    __slots__ = (
+        "name",
+        "index",
+        "cpu_ids",
+        "cpu_bit",
+        "gpu_ids",
+        "gpu_col",
+        "cpu_mask",
+        "ncpu_free",
+        "gpu_free",
+        "free_mask",
+    )
 
     def __init__(self, name: str, index: int, res: NodeResourceList):
         self.name = name
@@ -199,12 +209,11 @@ class _Node:
             for c in res.cpus:
                 cpus |= self.cpu_bit[c]
             gpus = {self.gpu_col[g]: _units(a) for g, a in res._gpu_amounts}
-        except KeyError:
-            raise ValueError(f"{res} names ids that node {self.name} does not have")
+        except KeyError as e:
+            raise ValueError(f"{res} names ids that node {self.name} does not have") from e
         if self.cpu_mask & cpus:
             raise ValueError(
-                f"CPUs on {self.name} are already free: the same allocation was "
-                f"deallocated twice."
+                f"CPUs on {self.name} are already free: the same allocation was deallocated twice."
             )
         if any(self.gpu_free[j] + u > _UNITS for j, u in gpus.items()):
             raise ValueError(
@@ -257,13 +266,16 @@ class ClusterResource(ABC):
 
     def __init__(self, logger: Logger, nodes: JobResource):
         self.logger = logger
+        # Names of nodes found bad (`exclude_nodes`): never placed on, never handed back.
+        self._excluded: set = set()
         self.update_nodes(nodes)
 
     def update_nodes(self, nodes: JobResource):
         """Replace the cluster's nodes; everything in ``nodes`` is free."""
         self.logger.info(f"Updating cluster nodes to {len(nodes.nodes)} nodes")
         self._nodes = [
-            _Node(name, i, _with_ids(r)) for i, (name, r) in enumerate(zip(nodes.nodes, nodes.resources))
+            _Node(name, i, _with_ids(r))
+            for i, (name, r) in enumerate(zip(nodes.nodes, nodes.resources))
         ]
         # Heaps of node indexes by what a request needs, made the first time it's needed:
         #   ("cpu", n)   nodes with at least n free CPUs           (CPU-only requests)
@@ -277,6 +289,32 @@ class ClusterResource(ABC):
         self._row = {node.name: node for node in self._nodes}
         self._free_cpus = sum(node.ncpu_free for node in self._nodes)
         self._free_gpu_units = sum(sum(node.gpu_free) for node in self._nodes)
+        excluded, self._excluded = self._excluded, set()
+        self.exclude_nodes(excluded)
+
+    @property
+    def excluded(self) -> frozenset:
+        """Names of the nodes taken out of service by `exclude_nodes`."""
+        return frozenset(self._excluded)
+
+    def exclude_nodes(self, names) -> List[str]:
+        """Take nodes out of service for good (a bad node). Whatever is free on them is
+        taken now, and whatever is allocated on them is dropped when it is deallocated, so
+        nothing on them is ever placed again; `nodes` leaves them out. Unknown or already
+        excluded names are ignored. Returns the names newly excluded."""
+        newly = []
+        for name in names:
+            node = self._row.get(name)
+            if name in self._excluded or node is None:
+                continue
+            self._excluded.add(name)
+            _, ncpus, gpu_units = node.take(node.resource())
+            self._free_cpus -= ncpus
+            self._free_gpu_units -= gpu_units
+            newly.append(name)
+        if newly:
+            self.logger.warning(f"Excluded node(s) {newly} from the cluster")
+        return newly
 
     @property
     def free_cpus(self) -> int:
@@ -288,9 +326,10 @@ class ClusterResource(ABC):
 
     @property
     def nodes(self) -> Optional[JobResource]:
+        nodes = [node for node in self._nodes if node.name not in self._excluded]
         return JobResource(
-            resources=[node.resource() for node in self._nodes],
-            nodes=[node.name for node in self._nodes],
+            resources=[node.resource() for node in nodes],
+            nodes=[node.name for node in nodes],
         )
 
     @abstractmethod
@@ -313,6 +352,8 @@ class ClusterResource(ABC):
                 if node is None:
                     self.logger.error(f"Node {name} not found in cluster")
                     return None
+                if name in self._excluded:
+                    return None
                 if not node.fits(req):
                     return None
                 out.append((node, req))
@@ -333,12 +374,18 @@ class ClusterResource(ABC):
         for req in reqs:
             if isinstance(req, NodeResourceCount):
                 ncpus, (whole, rem) = req.ncpus, _gpu_split(_request_units(req.ngpus))
-                fits = lambda node: node.fits_count(ncpus, whole, rem)
+
+                def fits(node, ncpus=ncpus, whole=whole, rem=rem):
+                    return node.fits_count(ncpus, whole, rem)
+
             else:
                 ncpus = req.cpu_count  # skip full nodes before resolving ids
-                fits = lambda node: node.ncpu_free >= ncpus and node.fits(req)
+
+                def fits(node, ncpus=ncpus, req=req):
+                    return node.ncpu_free >= ncpus and node.fits(req)
+
             for k in range(start, len(nodes)):
-                if fits(nodes[k]):
+                if fits(nodes[k]) and nodes[k].name not in self._excluded:
                     out.append((nodes[k], req))
                     start = k + 1
                     break
@@ -383,8 +430,9 @@ class ClusterResource(ABC):
         """
         key = self._heap_key(req)
         nodes = self._nodes
-        if key is None:  # asks for nothing: the first k nodes
-            return nodes[:k] if len(nodes) >= k else None
+        if key is None:  # asks for nothing: the first k nodes in service
+            usable = [node for node in nodes if node.name not in self._excluded][:k]
+            return usable if len(usable) == k else None
         ncpus, (whole, rem) = req.ncpus, _gpu_split(_request_units(req.ngpus))
         heap, in_heap = self._heap(key)
         found, set_aside = [], []
@@ -431,6 +479,7 @@ class ClusterResource(ABC):
         nodes_str = "\n  ".join(f"{name}: {r}" for name, r in self.nodes.to_dict().items())
         return f"{self.__class__.__name__}(\n  {nodes_str}\n)"
 
+
 class LocalClusterResource(ClusterResource):
     """
     Manages resource allocation and deallocation for a cluster of nodes.
@@ -462,6 +511,8 @@ class LocalClusterResource(ClusterResource):
             for name, res in zip(job_resource.nodes, job_resource.resources)
         ]
         for node, cpus, gpus in freed:
+            if node.name in self._excluded:
+                continue  # a bad node: what was allocated on it is not handed out again
             node.give(cpus, gpus)
             self._free_cpus += cpus.bit_count()
             self._free_gpu_units += sum(gpus.values())
@@ -480,7 +531,7 @@ class AsyncLocalClusterResource(LocalClusterResource):
     def set_event_loop(self, loop):
         self._loop = loop
 
-    async def wait_for_free(self, min_resources: Optional[JobResource]=None):
+    async def wait_for_free(self, min_resources: Optional[JobResource] = None):
         """This will return only when thereare free resources"""
         self._min_resources = min_resources
         await self._resource_available.wait()
@@ -490,14 +541,14 @@ class AsyncLocalClusterResource(LocalClusterResource):
         self._resource_available.set()
 
     def allocate(self, job_resource):
-        allocated,allocated_resource = super().allocate(job_resource)
+        allocated, allocated_resource = super().allocate(job_resource)
 
         if allocated:
             # Clear the event when the cluster is full, or can no longer fit the
             # smallest pending task.
-            if self._free_cpus == 0 and self._free_gpu_units == 0:
-                self._resource_available.clear()
-            elif self._min_resources is not None and self._place(self._min_resources) is None:
+            if (self._free_cpus == 0 and self._free_gpu_units == 0) or (
+                self._min_resources is not None and self._place(self._min_resources) is None
+            ):
                 self._resource_available.clear()
 
         return allocated, allocated_resource

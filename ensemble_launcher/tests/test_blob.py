@@ -29,7 +29,9 @@ def test_gather_matches_slicing(seed, record_bytes):
     for src in (data, memoryview(data)):
         got, got_off = blob.gather(src, off, np.array(rows, dtype=np.int64))
         assert got == b"".join(recs[r] for r in rows)
-        assert [got[got_off[i] : got_off[i + 1]] for i in range(len(rows))] == [recs[r] for r in rows]
+        assert [got[got_off[i] : got_off[i + 1]] for i in range(len(rows))] == [
+            recs[r] for r in rows
+        ]
 
 
 def test_both_paths_are_taken(monkeypatch):

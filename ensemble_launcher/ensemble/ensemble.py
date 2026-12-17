@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import enum
+import hashlib
 import os
 import pickle
 import struct
@@ -38,46 +40,55 @@ class TaskStatus(enum.Enum):
 UID_BYTES = 16
 STR_BYTES = 32
 
+
 def _truncate(v: str, info: ValidationInfo) -> str:
     if len(v) > STR_BYTES:
         warnings.warn(f"{info.field_name} is longer than {STR_BYTES} characters; truncated")
         return v[:STR_BYTES]
     return v
 
-STR_FMT = Annotated[str, StringConstraints(min_length=1, ascii_only=True), AfterValidator(_truncate)]
 
-_DEEP_FIELDS = ("executable", 
-                "args", 
-                "kwargs", 
-                "env", 
-                "exception", 
-                "cpu_affinity", 
-                "gpu_affinity", 
-                "run_dir",  
-                "stdout_file", 
-                "stderr_file",
-                "status",
-                "result",
-                "exception",
-                "start_time",
-                "end_time",
-                "driver_only")
+STR_FMT = Annotated[
+    str, StringConstraints(min_length=1, ascii_only=True), AfterValidator(_truncate)
+]
 
-_DEEP_FIELDS_NO_EXEC = ("args", 
-                        "kwargs", 
-                        "env", 
-                        "exception", 
-                        "cpu_affinity", 
-                        "gpu_affinity", 
-                        "run_dir",  
-                        "stdout_file", 
-                        "stderr_file",
-                        "status",
-                        "result",
-                        "exception",
-                        "start_time",
-                        "end_time",
-                        "driver_only")
+_DEEP_FIELDS = (
+    "executable",
+    "args",
+    "kwargs",
+    "env",
+    "exception",
+    "cpu_affinity",
+    "gpu_affinity",
+    "run_dir",
+    "stdout_file",
+    "stderr_file",
+    "status",
+    "result",
+    "exception",
+    "start_time",
+    "end_time",
+    "driver_only",
+)
+
+_DEEP_FIELDS_NO_EXEC = (
+    "args",
+    "kwargs",
+    "env",
+    "exception",
+    "cpu_affinity",
+    "gpu_affinity",
+    "run_dir",
+    "stdout_file",
+    "stderr_file",
+    "status",
+    "result",
+    "exception",
+    "start_time",
+    "end_time",
+    "driver_only",
+)
+
 
 class Task(BaseModel):
     task_id: STR_FMT
@@ -135,8 +146,7 @@ def resource_requirements(
 
     req = JobResource(
         resources=[
-            NodeResourceCount(ncpus=ppn, ngpus=ngpus_per_process * ppn)
-            for i in range(nnodes)
+            NodeResourceCount(ncpus=ppn, ngpus=ngpus_per_process * ppn) for i in range(nnodes)
         ]
     )
     cpu_affinity = cpu_affinity or []
@@ -170,10 +180,7 @@ def resource_requirements(
         elif ncpus >= 1 and ngpus == 0:
             if len(cpu_affinity) == ppn:
                 req = JobResource(
-                    resources=[
-                        NodeResourceList(cpus=tuple(cpu_affinity))
-                        for node in range(nnodes)
-                    ]
+                    resources=[NodeResourceList(cpus=tuple(cpu_affinity)) for node in range(nnodes)]
                 )
             else:
                 # This is a multi threading case where we might need more physical core per process
@@ -195,14 +202,14 @@ META_FIELDS: Tuple[str, ...] = tuple(
 )
 
 _META_DTYPE = {
-    "nnodes": "<i4",                          # 4 bytes, little-endian int32
-    "ppn": "<i4",                             # 4 bytes
-    "ngpus_per_process": "<f8",               # 8 bytes, float64 (int or float today)
-    "estimated_runtime": "<f8",               # 8 bytes
-    "serialize_executable_by_value": "?",     # 1 byte, bool
-    "task_id": f"S{STR_BYTES}",           # 32 bytes, null-padded ASCII
-    "executor_name": f"S{STR_BYTES}",        # 32 bytes, empty means None
-    "tag": f"S{STR_BYTES}",                  # 32 bytes, empty means None
+    "nnodes": "<i4",  # 4 bytes, little-endian int32
+    "ppn": "<i4",  # 4 bytes
+    "ngpus_per_process": "<f8",  # 8 bytes, float64 (int or float today)
+    "estimated_runtime": "<f8",  # 8 bytes
+    "serialize_executable_by_value": "?",  # 1 byte, bool
+    "task_id": f"S{STR_BYTES}",  # 32 bytes, null-padded ASCII
+    "executor_name": f"S{STR_BYTES}",  # 32 bytes, empty means None
+    "tag": f"S{STR_BYTES}",  # 32 bytes, empty means None
 }
 assert set(_META_DTYPE.keys()) == set(META_FIELDS), "All meta fields need a dtype"
 
@@ -272,6 +279,25 @@ def build_task(uid: bytes, meta_values: tuple, deep: Dict[str, Any]) -> Task:
     return Task.model_construct(**fields)
 
 
+_BY_VALUE_INDEX = META_FIELDS.index("serialize_executable_by_value")
+
+# Names the layout of a task's wire record; changes whenever META_DTYPE does. Stored next to a
+# task kept outside a message (the mailbox), so a reader with another layout refuses it.
+TASK_FORMAT = "v1:" + hashlib.sha1(str(META_DTYPE.descr).encode()).hexdigest()[:12]
+
+
+def encode_task(task: Task) -> Tuple[bytes, bytes]:
+    """One task's wire record, as a `TaskUpdate` row holds it: ``(meta, deep)`` -- one
+    ``META_DTYPE`` record and the deep blob. The uid is not part of it."""
+    return encode_meta_array([task]).tobytes(), encode_deep(task)
+
+
+def decode_task(uid: bytes, meta: bytes, deep: bytes) -> Task:
+    """The Task of an `encode_task` record, with ``uid`` (what `TaskUpdate.task` does)."""
+    values = meta_row_values(decode_meta_array(meta), 0)
+    return build_task(uid, values, decode_deep(deep, values[_BY_VALUE_INDEX]))
+
+
 class TaskMeta:
     """Read-only view of one task's non-deep fields, decoded from its metadata record.
 
@@ -286,9 +312,7 @@ class TaskMeta:
         self._values = values  # in META_FIELDS order; each field is a property below
 
     def get_resource_requirements(self) -> "JobResource":
-        return resource_requirements(
-            self.nnodes, self.ppn, self.ngpus_per_process
-        )
+        return resource_requirements(self.nnodes, self.ppn, self.ngpus_per_process)
 
     def __repr__(self) -> str:
         return f"TaskMeta(uid={self.uid.hex()}, task_id={self.task_id!r}, nnodes={self.nnodes}, ppn={self.ppn})"
@@ -330,6 +354,7 @@ class _AsyncWrapper:
         if self._loop is not None:
             return self._loop.run_until_complete(self._fn(*args, **kwargs))
         from ensemble_launcher.loop import run
+
         return run(self._fn(*args, **kwargs))
 
 
@@ -358,9 +383,85 @@ class AsyncTask(Task):
     loop: Optional[Any] = None
 
     def model_post_init(self, _: Any) -> None:
-        object.__setattr__(
-            self, "executable", _AsyncWrapper(self.executable, self.loop)
-        )
+        object.__setattr__(self, "executable", _AsyncWrapper(self.executable, self.loop))
+
+
+def _parse_linspace(value: str) -> list:
+    """``linspace(start, stop, num)`` -> its values, as ``np.linspace`` gives them. The text
+    comes from ensemble files and the command line, so it is parsed (numbers only), never
+    evaluated."""
+    text = value[len("linspace") :].strip()
+    try:
+        args = ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        raise ValueError(f"bad linspace {value!r}: expected linspace(start, stop, num)") from None
+    if (
+        not isinstance(args, tuple)
+        or len(args) != 3
+        or not all(isinstance(a, (int, float)) and not isinstance(a, bool) for a in args)
+        or not float(args[2]).is_integer()
+    ):
+        raise ValueError(f"bad linspace {value!r}: expected linspace(start, stop, num)")
+    return np.linspace(args[0], args[1], int(args[2])).tolist()
+
+
+def fill_template(text: str, row: dict, options: Sequence[str]) -> str:
+    """Replace ``{opt}`` in ``text`` by ``row[opt]`` for each option; other braces are left
+    alone (plain replacement, not ``str.format``)."""
+    for opt in options:
+        text = text.replace(f"{{{opt}}}", str(row[opt]))
+    return text
+
+
+def check_ensemble_info(ensemble_info: dict) -> None:
+    for key in ("nnodes", "relation", "cmd_template"):
+        if key not in ensemble_info:
+            raise ValueError(f"ensemble needs {key!r}")
+
+
+def expand_ensemble(ensemble_name: str, ensemble_info: dict) -> Tuple[List[dict], List[str]]:
+    """Expand one ensemble into one dict per task: list-valued fields are combined by
+    ``relation`` (``one-to-one``: zipped, all lists the same length; ``many-to-many``: every
+    combination, the first list varying slowest), ``"linspace(a, b, n)"`` strings become
+    lists, and scalar fields are copied into every row. Each row also gets ``ensemble_name``,
+    ``index`` and the defaults of `TaskFactory._set_defaults` (``id``, ``run_dir``, ``ppn``,
+    ``env``). Returns the rows and the names of the list-valued fields."""
+    check_ensemble_info(ensemble_info)
+    ensemble = dict(ensemble_info)
+    relation = ensemble["relation"]
+    for key, value in ensemble.items():
+        if isinstance(value, str) and value.startswith("linspace"):
+            ensemble[key] = _parse_linspace(value)
+
+    list_options = [k for k, v in ensemble.items() if isinstance(v, list)]
+    scalars = [k for k in ensemble if k not in list_options]
+
+    if relation == "one-to-one":
+        lengths = {len(ensemble[k]) for k in list_options}
+        if len(lengths) > 1:
+            raise ValueError(
+                "one-to-one needs lists of one length; got "
+                + ", ".join(f"{k}: {len(ensemble[k])}" for k in list_options)
+            )
+        ntasks = lengths.pop() if lengths else 1
+        picks = [[i] * len(list_options) for i in range(ntasks)]
+    elif relation == "many-to-many":
+        dims = [len(ensemble[k]) for k in list_options]
+        ntasks = int(np.prod(dims)) if dims else 1
+        picks = [list(np.unravel_index(i, dims)) for i in range(ntasks)] if dims else [[]]
+    else:
+        raise ValueError(f"unknown relation {relation!r} (one-to-one or many-to-many)")
+
+    rows = []
+    cwd = os.getcwd()  # once: a getcwd per row was a third of `el submit-batch`'s time
+    for i, pick in enumerate(picks):
+        row = {"ensemble_name": ensemble_name, "index": i}
+        for k in scalars:
+            row[k] = ensemble[k]
+        for k, j in zip(list_options, pick):
+            row[k] = ensemble[k][int(j)]
+        rows.append(TaskFactory._set_defaults(row, tuple(list_options), cwd))
+    return rows, list_options
 
 
 class TaskFactory:
@@ -369,15 +470,11 @@ class TaskFactory:
     @staticmethod
     def get_tasks(ensemble_name: str, ensemble_info: dict) -> Dict[str, Task]:
         """Return dictionary of Task objects"""
-        tasks, list_options = TaskFactory._generate_ensemble(
-            ensemble_name, ensemble_info
-        )
+        tasks, list_options = TaskFactory._generate_ensemble(ensemble_name, ensemble_info)
         task_objects = {}
         for task_id, task_dict in tasks.items():
             # Replace placeholders in cmd_template with actual task values
-            cmd = task_dict["cmd_template"]
-            for option in list_options:
-                cmd = cmd.replace(f"{{{option}}}", str(task_dict[option]))
+            cmd = fill_template(task_dict["cmd_template"], task_dict, list_options)
 
             task_objects[task_id] = Task(
                 task_id=task_dict["id"],
@@ -400,75 +497,12 @@ class TaskFactory:
 
     @staticmethod
     def check_ensemble_info(ensemble_info: dict):
-        assert "nnodes" in ensemble_info.keys()
-        assert "relation" in ensemble_info.keys()
-        assert "cmd_template" in ensemble_info.keys()
+        check_ensemble_info(ensemble_info)
 
     @staticmethod
-    def _generate_ensemble(ensemble_name: str, ensemble_info: dict) -> dict:
-        """check ensemble config"""
-        TaskFactory.check_ensemble_info(ensemble_info)
-        ensemble = ensemble_info.copy()
-        relation = ensemble["relation"]
-
-        # Generate lists from linspace expressions
-        for key, value in ensemble.items():
-            if isinstance(value, str) and value.startswith("linspace"):
-                args = eval(value[len("linspace") :])
-                ensemble[key] = np.linspace(*args).tolist()
-
-        if relation == "one-to-one":
-            list_options = []
-            non_list_options = []
-            ntasks = None
-            for key, value in ensemble.items():
-                if isinstance(value, list):
-                    list_options.append(key)
-                    if ntasks is None:
-                        ntasks = len(value)
-                    else:
-                        if len(ensemble[key]) != ntasks:
-                            raise ValueError(f"Invalid option length for {key}")
-                else:
-                    non_list_options.append(key)
-
-            tasks = []
-            for i in range(ntasks):
-                task = {"ensemble_name": ensemble_name}
-                task["index"] = i
-                for opt in non_list_options:
-                    task[opt] = ensemble[opt]
-                for opt in list_options:
-                    task[opt] = ensemble[opt][i]
-                tasks.append(TaskFactory._set_defaults(task, tuple(list_options)))
-
-        elif relation == "many-to-many":
-            list_options = []
-            non_list_options = []
-            ntasks = 1
-            dim = []
-            for key, value in ensemble.items():
-                if isinstance(value, list):
-                    list_options.append(key)
-                    ntasks *= len(value)
-                    dim.append(len(value))
-                else:
-                    non_list_options.append(key)
-
-            tasks = []
-            for tid in range(ntasks):
-                task = {"ensemble_name": ensemble_name}
-                task["index"] = tid
-                loc = np.unravel_index(tid, dim)
-                for id, opt in enumerate(list_options):
-                    task[opt] = ensemble[opt][loc[id]]
-                for opt in non_list_options:
-                    task[opt] = ensemble[opt]
-                tasks.append(TaskFactory._set_defaults(task, tuple(list_options)))
-        else:
-            raise ValueError(f"Unknown relation {relation}")
-
-        return {task["id"]: task for task in tasks}, list_options
+    def _generate_ensemble(ensemble_name: str, ensemble_info: dict) -> tuple:
+        rows, list_options = expand_ensemble(ensemble_name, ensemble_info)
+        return {row["id"]: row for row in rows}, list_options
 
     @staticmethod
     def _generate_task_id(task: dict, list_options: tuple) -> str:
@@ -477,13 +511,14 @@ class TaskFactory:
         return unique_str
 
     @staticmethod
-    def _set_defaults(task: dict, list_options: tuple) -> dict:
+    def _set_defaults(task: dict, list_options: tuple, cwd: Optional[str] = None) -> dict:
         task["id"] = TaskFactory._generate_task_id(task, list_options)
 
+        cwd = cwd or os.getcwd()
         if "run_dir" not in task.keys():
-            task["run_dir"] = os.getcwd()
+            task["run_dir"] = cwd
         else:
-            task["run_dir"] = os.path.join(os.getcwd(), task["run_dir"])
+            task["run_dir"] = os.path.join(cwd, task["run_dir"])
 
         if "ppn" not in task.keys():
             task["ppn"] = 1

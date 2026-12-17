@@ -10,12 +10,12 @@ from .io_process import ZMQDealerIOProcess, ZMQRouterIOProcess
 from .transport import AsyncZMQTransport, AsyncZMQTransportState
 
 __all__ = [
-    "AsyncZMQRouterConnection",
-    "AsyncZMQRouterConnectionState",
     "AsyncZMQDealerConnection",
     "AsyncZMQDealerConnectionState",
-    "ZMQRouterIOProcess",
-    "ZMQDealerIOProcess",
+    "AsyncZMQRouterConnection",
+    "AsyncZMQRouterConnectionState",
     "AsyncZMQTransport",
     "AsyncZMQTransportState",
+    "ZMQDealerIOProcess",
+    "ZMQRouterIOProcess",
 ]

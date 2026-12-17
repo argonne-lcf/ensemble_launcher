@@ -122,9 +122,7 @@ class ActorPool(PrivateActor):
             await self._child_handle.wait_for_ready(
                 expected=self._n_children, timeout=self._child_ready_timeout
             )
-            self.logger.info(
-                f"ActorPool '{self._name}': {self._n_children} children ready"
-            )
+            self.logger.info(f"ActorPool '{self._name}': {self._n_children} children ready")
         except Exception as e:
             for cid, future in enumerate(self._child_futures):
                 if future.done() and future.exception() is not None:
@@ -135,7 +133,9 @@ class ActorPool(PrivateActor):
             raise e
 
     @action
-    async def invoke_children(self, actor_index: int, action_name: str, args: tuple = (), kwargs: dict = None):
+    async def invoke_children(
+        self, actor_index: int, action_name: str, args: tuple = (), kwargs: dict = None
+    ):
         target_id = f"{self._child_names[actor_index]}:{self._server_secret}"
         self.logger.info(f"Inside invoke children {actor_index}, {action_name}, {args}")
         try:
@@ -147,7 +147,12 @@ class ActorPool(PrivateActor):
         return result
 
     @action
-    async def invoke_all_children(self, action_name: str, args_list: Union[tuple, List[tuple]], kwargs_list: Union[dict, List[dict]] = None):
+    async def invoke_all_children(
+        self,
+        action_name: str,
+        args_list: Union[tuple, List[tuple]],
+        kwargs_list: Union[dict, List[dict]] = None,
+    ):
         for i in range(self._n_children):
             target_id = f"{self._child_names[i]}:{self._server_secret}"
             a = args_list if isinstance(args_list, tuple) else args_list[i]

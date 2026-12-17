@@ -1,27 +1,21 @@
 import asyncio
-import json
+import multiprocessing as mp
 import os
 import random
 import socket
-import subprocess
 import tempfile
 import time
-import urllib.error
-import urllib.request
 import uuid
 from glob import glob
 from typing import Any, Dict, List, Optional, Union
-import queue
 
 import cloudpickle
-import multiprocessing as mp
 
-from ensemble_launcher.comm.pipe import ClientConnection, get_hsn_ip_cli, find_free_port
+from ensemble_launcher.comm.pipe import ClientConnection, find_free_port, get_hsn_ip_cli
 from ensemble_launcher.ensemble.actor import PrivateActor, PublicActor, action
 from ensemble_launcher.logging import get_log_dir, setup_logger
 
 from .utils import _build_model_cache, _setup_vllm_file_logging
-
 
 # ---------------------------------------------------------------------------
 # Mixin 1: Offline (in-process) vLLM inference
@@ -37,21 +31,20 @@ from .utils import _build_model_cache, _setup_vllm_file_logging
 #       one large batch).
 # ---------------------------------------------------------------------------
 
-def _setup_env(name,
-                logger,
-                model: str,
-                cache_dir: str,
-                use_cached_modelinfo: bool = False,
-                model_info_cache: Optional[str] = None):
+
+def _setup_env(
+    name,
+    logger,
+    model: str,
+    cache_dir: str,
+    use_cached_modelinfo: bool = False,
+    model_info_cache: Optional[str] = None,
+):
     os.environ["MASTER_ADDR"] = "localhost"
     _actor_port = 10000 + (os.getpid() % 100) * 200
     _actor_port = find_free_port((_actor_port, _actor_port + 200), "localhost")
-    os.environ["MASTER_PORT"] = (
-        str(_actor_port) if _actor_port is not None else "0"
-    )
-    os.environ["VLLM_PORT"] = (
-        str(_actor_port) if _actor_port is not None else "0"
-    )
+    os.environ["MASTER_PORT"] = str(_actor_port) if _actor_port is not None else "0"
+    os.environ["VLLM_PORT"] = str(_actor_port) if _actor_port is not None else "0"
     os.environ["VLLM_HOST_IP"] = "localhost"
     if use_cached_modelinfo:
         os.environ["VLLM_CACHE_ROOT"] = model_info_cache
@@ -78,23 +71,27 @@ def _setup_env(name,
     vllm_log_dir = get_log_dir("vllm")
     os.makedirs(vllm_log_dir, exist_ok=True)
     _setup_vllm_file_logging(f"{vllm_log_dir}/vllm_{name}.log")
-    snapshots = glob(
-        f"{cache_dir}/hub/models--{model.replace('/', '--')}/snapshots/*"
-    )
+    snapshots = glob(f"{cache_dir}/hub/models--{model.replace('/', '--')}/snapshots/*")
     if len(snapshots) > 0:
         logger.info(f"model: {snapshots[0]}")
     else:
         logger.error(f"No snapshots found in {cache_dir}/hub.")
         raise RuntimeError("No snapshots found.")
-    
+
     return snapshots
 
-def _create_engine(logger, snapshots, llm_kwargs: Dict[str, Any] = {}, async_engine: bool = False):
-    
+
+def _create_engine(
+    logger, snapshots, llm_kwargs: Optional[Dict[str, Any]] = None, async_engine: bool = False
+):
+
+    if llm_kwargs is None:
+        llm_kwargs = {}
     try:
         if async_engine:
             from vllm.engine.arg_utils import AsyncEngineArgs
             from vllm.engine.async_llm_engine import AsyncLLMEngine
+
             engine_args = AsyncEngineArgs(
                 model=snapshots[0],
                 trust_remote_code=True,
@@ -103,6 +100,7 @@ def _create_engine(logger, snapshots, llm_kwargs: Dict[str, Any] = {}, async_eng
             engine = AsyncLLMEngine.from_engine_args(engine_args)
         else:
             from vllm import LLM
+
             engine = LLM(
                 model=snapshots[0],
                 trust_remote_code=True,
@@ -111,15 +109,17 @@ def _create_engine(logger, snapshots, llm_kwargs: Dict[str, Any] = {}, async_eng
         return engine
     except Exception as e:
         logger.error(f"Starting LLM failed with Exception: {e}")
-        raise RuntimeError(str(e))
+        raise RuntimeError(str(e)) from e
 
-def _create_online_engine(snapshots, server_args: Dict = {}, engine_cls=None):
+
+def _create_online_engine(snapshots, server_args: Optional[Dict] = None, engine_cls=None):
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.engine.async_llm_engine import AsyncLLMEngine
     from vllm.entrypoints.openai.cli_args import make_arg_parser
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-
+    if server_args is None:
+        server_args = {}
     if engine_cls is None:
         engine_cls = AsyncLLMEngine
 
@@ -137,15 +137,13 @@ def _create_online_engine(snapshots, server_args: Dict = {}, engine_cls=None):
 
     parser = FlexibleArgumentParser()
     parser = make_arg_parser(parser)
-    args = parser.parse_args(
-        ["--model", snapshots[0], "--trust-remote-code"] + cli_overrides)
+    args = parser.parse_args(["--model", snapshots[0], "--trust-remote-code"] + cli_overrides)
 
     engine_args = AsyncEngineArgs.from_cli_args(args)
     engine = engine_cls.from_engine_args(engine_args)
 
     return args, engine
 
-    
 
 class _VLLMOfflineMixin:
     def _init_vllm(
@@ -154,9 +152,11 @@ class _VLLMOfflineMixin:
         cache_dir: str,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
-        llm_kwargs: Dict[str, Any] = {},
+        llm_kwargs: Optional[Dict[str, Any]] = None,
         async_engine: bool = False,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {}
         self.model = model
         self.cache_dir = cache_dir
         self._engine = None
@@ -170,28 +170,36 @@ class _VLLMOfflineMixin:
     async def on_start(self):
         if self.logger is None:
             self.logger = setup_logger(name=self._name)
-        self.logger.info(
-            f"{socket.gethostname()}:{os.environ.get('ZE_AFFINITY_MASK', None)}"
+        self.logger.info(f"{socket.gethostname()}:{os.environ.get('ZE_AFFINITY_MASK', None)}")
+        snapshots = _setup_env(
+            self._name,
+            self.logger,
+            self.model,
+            self.cache_dir,
+            self._use_cached_modelinfo,
+            self._model_info_cache,
         )
-        snapshots = _setup_env(self._name, self.logger, self.model, self.cache_dir, 
-                                self._use_cached_modelinfo, self._model_info_cache)
         if len(snapshots) == 0:
             self.logger.error("No model snapshots found.")
             raise FileNotFoundError
-        
+
         if self._engine is None:
-            self._engine = _create_engine(self.logger, snapshots, self.llm_kwargs, self._async_engine)
+            self._engine = _create_engine(
+                self.logger, snapshots, self.llm_kwargs, self._async_engine
+            )
         self.logger.info("init done!")
 
     @action
     async def generate(
         self,
         prompts: Union[str, List],
-        sampling_params: Dict = {"temperature": 0.0, "max_tokens": 1024},
+        sampling_params: Optional[Dict] = None,
         **kwargs,
     ):
         from vllm import SamplingParams
 
+        if sampling_params is None:
+            sampling_params = {"temperature": 0.0, "max_tokens": 1024}
         if isinstance(prompts, str):
             prompts = [prompts]
             single = True
@@ -202,15 +210,11 @@ class _VLLMOfflineMixin:
             from vllm.sampling_params import RequestOutputKind
             from vllm.utils import random_uuid
 
-            sp = SamplingParams(
-                **sampling_params, output_kind=RequestOutputKind.FINAL_ONLY
-            )
+            sp = SamplingParams(**sampling_params, output_kind=RequestOutputKind.FINAL_ONLY)
 
             async def _single_generate(prompt):
                 final = None
-                async for out in self._engine.generate(
-                    prompt, sp, request_id=random_uuid()
-                ):
+                async for out in self._engine.generate(prompt, sp, request_id=random_uuid()):
                     final = out
                 return final.outputs[0].text
 
@@ -242,17 +246,25 @@ class VLLMInference(_VLLMOfflineMixin, PublicActor):
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
-        llm_kwargs: Dict = {"max_model_len": 2048, "tensor_parallel_size": 1,},
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {"max_model_len": 2048, "tensor_parallel_size": 1}
         if async_engine:
             _max_workers = max_workers
         else:
             _max_workers = 1
         PublicActor.__init__(
-            self, name, transport, ckpt_dir=ckpt_dir, max_workers=_max_workers, run_in_executor=False, **kwargs
+            self,
+            name,
+            transport,
+            ckpt_dir=ckpt_dir,
+            max_workers=_max_workers,
+            run_in_executor=False,
+            **kwargs,
         )
         self._init_vllm(
             model,
@@ -273,11 +285,13 @@ class PrivateVLLMInference(_VLLMOfflineMixin, PrivateActor):
         client_conn: ClientConnection,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
-        llm_kwargs: Dict = {"max_model_len": 2048, "tensor_parallel_size" : 1,},
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {"max_model_len": 2048, "tensor_parallel_size": 1}
         if async_engine:
             _max_workers = max_workers
         else:
@@ -307,8 +321,10 @@ class _VLLMOnlineMixin:
         cache_dir: str,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
-        server_args: Dict = {},
+        server_args: Optional[Dict] = None,
     ):
+        if server_args is None:
+            server_args = {}
         self.model = model
         self.cache_dir = cache_dir
         self._engine = None
@@ -324,16 +340,20 @@ class _VLLMOnlineMixin:
     async def on_start(self):
         if self.logger is None:
             self.logger = setup_logger(name=self._name)
-        self.logger.info(
-            f" Running on host {socket.gethostname()}"
-        )
+        self.logger.info(f" Running on host {socket.gethostname()}")
         try:
-            snapshots = _setup_env(self._name, self.logger, self.model, self.cache_dir,
-                           self._use_cached_modelinfo, self._model_info_cache)
+            snapshots = _setup_env(
+                self._name,
+                self.logger,
+                self.model,
+                self.cache_dir,
+                self._use_cached_modelinfo,
+                self._model_info_cache,
+            )
         except Exception as e:
             self.logger.error(f"Setting env failed with error {e}")
             raise e
-        
+
         self.logger.info("Successfully setup env")
 
         if len(snapshots) == 0:
@@ -341,9 +361,10 @@ class _VLLMOnlineMixin:
             raise FileNotFoundError
         else:
             self.logger.info(f"Using model snapshot: {snapshots[0]}")
-        
-        self._hostname = self.server_args.get("host", get_hsn_ip_cli() or 
-                                                    socket.gethostbyname(socket.gethostname()))
+
+        self._hostname = self.server_args.get(
+            "host", get_hsn_ip_cli() or socket.gethostbyname(socket.gethostname())
+        )
         self.port = self.server_args.get("port", 8001)
         self.server_args["host"] = self._hostname
         self.server_args["port"] = self.port
@@ -352,48 +373,56 @@ class _VLLMOnlineMixin:
         if self._engine is None:
             self._args, self._engine = _create_online_engine(snapshots, self.server_args)
 
-
         try:
             self.logger.info("Starting build_and_serve import")
             from vllm.entrypoints.openai.api_server import build_and_serve
         except Exception:
             self.logger.warning("Installed vllm does not have build_and_serve using custom")
-            
+
             import vllm.envs as envs  # isort: skip
             from vllm.entrypoints.openai.api_server import build_app, init_app_state, serve_http
+
             async def build_and_serve(engine_client, listen_address, sock, args, **uvicorn_kwargs):
                 app = build_app(args)
                 await init_app_state(engine_client, app.state, args)
                 return await serve_http(
-                                app,
-                                sock=sock,
-                                enable_ssl_refresh=args.enable_ssl_refresh,
-                                host=args.host,
-                                port=args.port,
-                                log_level=args.uvicorn_log_level,
-                                access_log=not args.disable_uvicorn_access_log,
-                                timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
-                                ssl_keyfile=args.ssl_keyfile,
-                                ssl_certfile=args.ssl_certfile,
-                                ssl_ca_certs=args.ssl_ca_certs,
-                                ssl_cert_reqs=args.ssl_cert_reqs,
-                                ssl_ciphers=args.ssl_ciphers,
-                                h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
-                                h11_max_header_count=args.h11_max_header_count,
-                                **uvicorn_kwargs,
-                                )
-        from vllm.tool_parsers import ToolParserManager
-        from vllm.reasoning import ReasoningParserManager
+                    app,
+                    sock=sock,
+                    enable_ssl_refresh=args.enable_ssl_refresh,
+                    host=args.host,
+                    port=args.port,
+                    log_level=args.uvicorn_log_level,
+                    access_log=not args.disable_uvicorn_access_log,
+                    timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
+                    ssl_keyfile=args.ssl_keyfile,
+                    ssl_certfile=args.ssl_certfile,
+                    ssl_ca_certs=args.ssl_ca_certs,
+                    ssl_cert_reqs=args.ssl_cert_reqs,
+                    ssl_ciphers=args.ssl_ciphers,
+                    h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
+                    h11_max_header_count=args.h11_max_header_count,
+                    **uvicorn_kwargs,
+                )
 
-        if getattr(self._args, "tool_parser_plugin", None) and len(self._args.tool_parser_plugin) > 3:
+        from vllm.reasoning import ReasoningParserManager
+        from vllm.tool_parsers import ToolParserManager
+
+        if (
+            getattr(self._args, "tool_parser_plugin", None)
+            and len(self._args.tool_parser_plugin) > 3
+        ):
             ToolParserManager.import_tool_parser(self._args.tool_parser_plugin)
 
-        if getattr(self._args, "reasoning_parser_plugin", None) and len(self._args.reasoning_parser_plugin) > 3:
+        if (
+            getattr(self._args, "reasoning_parser_plugin", None)
+            and len(self._args.reasoning_parser_plugin) > 3
+        ):
             ReasoningParserManager.import_reasoning_parser(self._args.reasoning_parser_plugin)
 
         self._serve_task = asyncio.create_task(
-            build_and_serve(self._engine, None, None, self._args))
-        
+            build_and_serve(self._engine, None, None, self._args)
+        )
+
         def _serve_done(task):
             if task.cancelled():
                 self.logger.info("serve task cancelled")
@@ -401,6 +430,7 @@ class _VLLMOnlineMixin:
                 self.logger.error(f"serve task failed: {task.exception()}")
             else:
                 self.logger.info("serve task finished")
+
         self._serve_task.add_done_callback(_serve_done)
 
         self.logger.info(f"vLLM server ready at {self._hostname}:{self.port}")
@@ -428,16 +458,21 @@ class OnlineVLLMInference(_VLLMOnlineMixin, PublicActor):
         name: str,
         model: str,
         cache_dir: str,
-        server_args: Dict = {},
+        server_args: Optional[Dict] = None,
         transport: str = "zmq",
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
         **kwargs,
     ):
-        PublicActor.__init__(self, name, transport, ckpt_dir=ckpt_dir, max_workers=1, run_in_executor=False, **kwargs)
+        if server_args is None:
+            server_args = {}
+        PublicActor.__init__(
+            self, name, transport, ckpt_dir=ckpt_dir, max_workers=1, run_in_executor=False, **kwargs
+        )
         self._init_vllm_online(
-            model, cache_dir,
+            model,
+            cache_dir,
             use_cached_modelinfo=use_cached_modelinfo,
             model_info_cache=model_info_cache,
             server_args=server_args,
@@ -451,14 +486,19 @@ class PrivateOnlineVLLMInference(_VLLMOnlineMixin, PrivateActor):
         model: str,
         cache_dir: str,
         client_conn: ClientConnection,
-        server_args: Dict = {},
+        server_args: Optional[Dict] = None,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         **kwargs,
     ):
-        PrivateActor.__init__(self, name, client_conn, max_workers=1, run_in_executor=False, **kwargs)
+        if server_args is None:
+            server_args = {}
+        PrivateActor.__init__(
+            self, name, client_conn, max_workers=1, run_in_executor=False, **kwargs
+        )
         self._init_vllm_online(
-            model, cache_dir,
+            model,
+            cache_dir,
             use_cached_modelinfo=use_cached_modelinfo,
             model_info_cache=model_info_cache,
             server_args=server_args,
@@ -472,6 +512,7 @@ class PrivateOnlineVLLMInference(_VLLMOnlineMixin, PrivateActor):
 
 def _bind_zmq_socket(zmq_context, zmq_type, hostname, port_range, logger, label, AsyncSocket):
     import zmq as _zmq
+
     sock = zmq_context.socket(zmq_type, socket_class=AsyncSocket)
     port = find_free_port(port_range, host=hostname)
     if port is None:
@@ -506,16 +547,16 @@ def _create_sockets(rank, logger, sync_location, sync_timeout, ckpt_dir):
         zmq_context = AsyncContext()
 
         pub_socket, pub_address = _bind_zmq_socket(
-            zmq_context, zmq.PUB, hostname, (10000, 30000), logger, "PUB", AsyncSocket)
+            zmq_context, zmq.PUB, hostname, (10000, 30000), logger, "PUB", AsyncSocket
+        )
         pull_socket, pull_address = _bind_zmq_socket(
-            zmq_context, zmq.PULL, hostname, (10000, 30000), logger, "PULL", AsyncSocket)
+            zmq_context, zmq.PULL, hostname, (10000, 30000), logger, "PULL", AsyncSocket
+        )
 
         logger.info(f"Sync location: {sync_location}")
         try:
             os.makedirs(ckpt_dir, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w", dir=ckpt_dir, delete=False
-            ) as temp:
+            with tempfile.NamedTemporaryFile(mode="w", dir=ckpt_dir, delete=False) as temp:
                 temp.write(
                     f"{os.environ['MASTER_ADDR']}:{os.environ['MASTER_PORT']}\n"
                     f"{pub_address}\n"
@@ -568,24 +609,25 @@ def _create_sockets(rank, logger, sync_location, sync_timeout, ckpt_dir):
 
         return zmq_context, sub_socket, push_socket
 
-async def _set_multinode_env(model,
-                            cache_dir,
-                            ckpt_dir,
-                            use_cached_modelinfo,
-                            model_info_cache,
-                            name,
-                            local_rank, 
-                            rank, 
-                            logger, 
-                            tensor_parallel_size, 
-                            pipeline_parallel_size, 
-                            gpu_selector,
-                            zmq_socket):
+
+async def _set_multinode_env(
+    model,
+    cache_dir,
+    ckpt_dir,
+    use_cached_modelinfo,
+    model_info_cache,
+    name,
+    local_rank,
+    rank,
+    logger,
+    tensor_parallel_size,
+    pipeline_parallel_size,
+    gpu_selector,
+    zmq_socket,
+):
     os.environ["LOCAL_RANK"] = str(local_rank)
     os.environ["RANK"] = str(rank)
-    os.environ["WORLD_SIZE"] = str(
-        tensor_parallel_size * pipeline_parallel_size
-    )
+    os.environ["WORLD_SIZE"] = str(tensor_parallel_size * pipeline_parallel_size)
     logger.info("after setting local rank")
     os.environ.pop(gpu_selector, None)
     os.environ[gpu_selector] = os.environ.get(
@@ -598,11 +640,10 @@ async def _set_multinode_env(model,
     logger.info(f"{gpu_selector}: {os.environ[gpu_selector]}")
     vllm_log_dir = get_log_dir("vllm")
     os.makedirs(vllm_log_dir, exist_ok=True)
-    _setup_vllm_file_logging(
-        f"{vllm_log_dir}/vllm_{name}_rank{rank}.log"
-    )
-    import vllm.envs as envs  # isort: skip
+    _setup_vllm_file_logging(f"{vllm_log_dir}/vllm_{name}_rank{rank}.log")
+    import vllm.envs as envs  # noqa: F401  # isort: skip  (read env vars set above)
     import torch  # isort: skip
+
     torch.xpu.set_device(local_rank)
     _build_success = b"0"
     _build_failed = b"1"
@@ -611,17 +652,13 @@ async def _set_multinode_env(model,
     else:
         if rank == 0:
             if model_info_cache is None:
-                model_info_cache = os.path.join(
-                    ckpt_dir, f"vllm_cache_{uuid.uuid4().hex[:6]}"
-                )
+                model_info_cache = os.path.join(ckpt_dir, f"vllm_cache_{uuid.uuid4().hex[:6]}")
             os.environ["VLLM_CACHE_ROOT"] = model_info_cache
             try:
                 os.makedirs(model_info_cache)
                 _build_model_cache(logger=logger.getChild("BuildModelInfo"))
                 await zmq_socket.send(_build_success)
-                await zmq_socket.send(
-                    cloudpickle.dumps(model_info_cache)
-                )
+                await zmq_socket.send(cloudpickle.dumps(model_info_cache))
             except Exception as e:
                 await zmq_socket.send(_build_failed)
                 logger.error(f"Building model infos failed with error {e}")
@@ -635,10 +672,9 @@ async def _set_multinode_env(model,
                 model_info_cache = cloudpickle.loads(frame)
         os.environ["VLLM_CACHE_ROOT"] = model_info_cache
 
-    snapshots = glob(
-            f"{cache_dir}/hub/models--{model.replace('/', '--')}/snapshots/*"
-        )
+    snapshots = glob(f"{cache_dir}/hub/models--{model.replace('/', '--')}/snapshots/*")
     return snapshots
+
 
 class _MultiNodeVLLMMixin:
     def _init_multinode_vllm(
@@ -659,8 +695,12 @@ class _MultiNodeVLLMMixin:
         self._model_name = model
         self.cache_dir = cache_dir
         self._ckpt_dir = ckpt_dir
-        self.tensor_parallel_size = llm_kwargs.get("tensor_parallel_size",1) if llm_kwargs is not None else 1
-        self.pipeline_parallel_size = llm_kwargs.get("pipeline_parallel_size",1) if llm_kwargs is not None else 1
+        self.tensor_parallel_size = (
+            llm_kwargs.get("tensor_parallel_size", 1) if llm_kwargs is not None else 1
+        )
+        self.pipeline_parallel_size = (
+            llm_kwargs.get("pipeline_parallel_size", 1) if llm_kwargs is not None else 1
+        )
         self._async_engine = async_engine
         self._use_cached_modelinfo = use_cached_modelinfo
         self._model_info_cache = model_info_cache
@@ -674,9 +714,7 @@ class _MultiNodeVLLMMixin:
             sync_location = f"file://file_{uuid.uuid4().hex}"
 
         if sync_location.startswith("file://"):
-            self.sync_location = os.path.join(
-                self._ckpt_dir, sync_location.replace("file://", "")
-            )
+            self.sync_location = os.path.join(self._ckpt_dir, sync_location.replace("file://", ""))
         else:
             raise ValueError("Unknown sync location prefix")
         self._rank = None
@@ -699,17 +737,15 @@ class _MultiNodeVLLMMixin:
             self._rank = int(os.getenv(self.rank_env))
         except (TypeError, ValueError) as e:
             self.logger.error(
-                f"Failed to read rank env vars "
-                f"({self.rank_env}, {self.local_rank_env}): {e}"
+                f"Failed to read rank env vars ({self.rank_env}, {self.local_rank_env}): {e}"
             )
             raise RuntimeError(
-                f"Rank environment variables not set: "
-                f"{self.rank_env}, {self.local_rank_env}"
+                f"Rank environment variables not set: {self.rank_env}, {self.local_rank_env}"
             ) from e
 
         self._zmq_context, sock_a, sock_b = _create_sockets(
-            self._rank, self.logger, self.sync_location,
-            self.sync_timeout, self._ckpt_dir)
+            self._rank, self.logger, self.sync_location, self.sync_timeout, self._ckpt_dir
+        )
         sock_b.close()
         if self._rank == 0:
             self._pub_socket = sock_a
@@ -718,26 +754,27 @@ class _MultiNodeVLLMMixin:
 
         zmq_socket = self._pub_socket if self._rank == 0 else self._sub_socket
 
-        snapshots = await _set_multinode_env(self._model_name,
-                                       self.cache_dir,
-                                       self._ckpt_dir,
-                                       self._use_cached_modelinfo,
-                                       self._model_info_cache,
-                                       self._name, self._local_rank,
-                                       self._rank,
-                                       self.logger,
-                                       self.tensor_parallel_size,
-                                       self.pipeline_parallel_size,
-                                       self.gpu_selector,
-                                       zmq_socket)
+        snapshots = await _set_multinode_env(
+            self._model_name,
+            self.cache_dir,
+            self._ckpt_dir,
+            self._use_cached_modelinfo,
+            self._model_info_cache,
+            self._name,
+            self._local_rank,
+            self._rank,
+            self.logger,
+            self.tensor_parallel_size,
+            self.pipeline_parallel_size,
+            self.gpu_selector,
+            zmq_socket,
+        )
         if len(snapshots) == 0:
             self.logger.error(f"No snapshots found in {self.cache_dir}")
             raise FileNotFoundError
 
         self.logger.info(f"model: {snapshots[0]}")
-        self.logger.info(
-            f"{self._rank},{self._local_rank},{os.environ[self.gpu_selector]}"
-        )
+        self.logger.info(f"{self._rank},{self._local_rank},{os.environ[self.gpu_selector]}")
         try:
             if self._async_engine:
                 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -763,7 +800,7 @@ class _MultiNodeVLLMMixin:
                 )
         except Exception as e:
             self.logger.error(f"Starting LLM failed with Exception: {e}")
-            raise RuntimeError(str(e))
+            raise RuntimeError(str(e)) from e
         self.logger.info(f"Rank {self._rank}: vLLM init done!")
 
     async def _setup_rank0_connection(self):
@@ -778,7 +815,7 @@ class _MultiNodeVLLMMixin:
 
         signal_ready = getattr(self, "_signal_ready", None)
         if callable(signal_ready):
-            asyncio.create_task(self._signal_ready())
+            self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
 
         await asyncio.gather(self._recv(), self._send(), self._main_loop())
 
@@ -839,11 +876,13 @@ class _MultiNodeVLLMMixin:
     async def generate(
         self,
         prompts: Union[str, List[str]],
-        sampling_params: Dict = {"temperature": 0.0, "max_tokens": 1024},
+        sampling_params: Optional[Dict] = None,
         **kwargs,
     ):
         from vllm import SamplingParams
 
+        if sampling_params is None:
+            sampling_params = {"temperature": 0.0, "max_tokens": 1024}
         if isinstance(prompts, str):
             prompts = [prompts]
             single = True
@@ -856,15 +895,11 @@ class _MultiNodeVLLMMixin:
                 from vllm.sampling_params import RequestOutputKind
                 from vllm.utils import random_uuid
 
-                sp = SamplingParams(
-                    **sampling_params, output_kind=RequestOutputKind.FINAL_ONLY
-                )
+                sp = SamplingParams(**sampling_params, output_kind=RequestOutputKind.FINAL_ONLY)
 
                 async def _single_generate(prompt):
                     final = None
-                    async for out in self._engine.generate(
-                        prompt, sp, request_id=random_uuid()
-                    ):
+                    async for out in self._engine.generate(prompt, sp, request_id=random_uuid()):
                         final = out
                     return final.outputs[0].text
 
@@ -896,16 +931,24 @@ class MultiNodeVLLMInference(_MultiNodeVLLMMixin, PublicActor):
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
         gpu_selector: str = "ZE_AFFINITY_MASK",
-        llm_kwargs: Dict = {"max_model_len": 2048, "tensor_parallel_size": 1, "pipeline_parallel_size":1},
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {
+                "max_model_len": 2048,
+                "tensor_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            }
         if async_engine:
             _max_workers = max_workers
         else:
             _max_workers = 1
-        PublicActor.__init__(self, name, transport, max_workers=_max_workers, run_in_executor=False, **kwargs)
+        PublicActor.__init__(
+            self, name, transport, max_workers=_max_workers, run_in_executor=False, **kwargs
+        )
         self._init_multinode_vllm(
             model,
             cache_dir,
@@ -944,16 +987,24 @@ class PrivateMultiNodeVLLMInference(_MultiNodeVLLMMixin, PrivateActor):
         rank_env: str = "PALS_RANKID",
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
-        llm_kwargs: Dict = {"max_model_len": 2048, "tensor_parallel_size": 1, "pipeline_parallel_size":1},
+        llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
         **kwargs,
     ):
+        if llm_kwargs is None:
+            llm_kwargs = {
+                "max_model_len": 2048,
+                "tensor_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            }
         if async_engine:
             _max_workers = max_workers
         else:
             _max_workers = 1
-        PrivateActor.__init__(self, name, client_conn, max_workers=_max_workers, run_in_executor=False, **kwargs)
+        PrivateActor.__init__(
+            self, name, client_conn, max_workers=_max_workers, run_in_executor=False, **kwargs
+        )
         self._init_multinode_vllm(
             model,
             cache_dir,
@@ -972,9 +1023,11 @@ class PrivateMultiNodeVLLMInference(_MultiNodeVLLMMixin, PrivateActor):
         await self._conn.open()
         self.logger.info("Rank 0: transport ready.")
 
+
 # ---------------------------------------------------------------------------
 # Mixin 4: Online Multi-Node vLLM server (in-process uvicorn + FastAPI of Rank 0. zmq sub on others)
 # ---------------------------------------------------------------------------
+
 
 class SPMDEngineCoreProc:
     def __init__(self, engine_core_proc, vllm_logger):
@@ -990,25 +1043,22 @@ class SPMDEngineCoreProc:
         self._engine_core._original_handle_client_request(*args)
 
     def run_busy_loop(self):
-        import torch
-        from torch import Tensor
-        from vllm.distributed.parallel_state import get_world_group
         import cloudpickle
+        import torch
+        from vllm.distributed.parallel_state import get_world_group
 
         cpu_group = get_world_group().cpu_group
 
-        self._engine_core._original_handle_client_request = (
-            self._engine_core._handle_client_request)
-        self._engine_core._handle_client_request = (
-            self._spmd_handle_client_request)
+        self._engine_core._original_handle_client_request = self._engine_core._handle_client_request
+        self._engine_core._handle_client_request = self._spmd_handle_client_request
 
-        nitems = torch.zeros(size=(1,),dtype=torch.int32)
+        nitems = torch.zeros(size=(1,), dtype=torch.int32)
         while True:
             if self._spmd_rank == 0:
                 self._bcast_queue = []
                 self._engine_core._process_input_queue()
                 nitems[0] = len(self._bcast_queue)
-                if len(self._bcast_queue)>0:
+                if len(self._bcast_queue) > 0:
                     items = [cloudpickle.dumps(self._bcast_queue)]
             else:
                 items = [None]
@@ -1016,9 +1066,10 @@ class SPMDEngineCoreProc:
             try:
                 torch.distributed.broadcast(nitems, src=0, group=cpu_group)
                 if nitems[0] > 0:
-                    self._logger.info(f"Ranks {self._spmd_rank}: Starting torch bcast for {len(self._bcast_queue)}")
-                    torch.distributed.broadcast_object_list(
-                        items, src=0, group=cpu_group)
+                    self._logger.info(
+                        f"Ranks {self._spmd_rank}: Starting torch bcast for {len(self._bcast_queue)}"
+                    )
+                    torch.distributed.broadcast_object_list(items, src=0, group=cpu_group)
             except Exception as e:
                 self._logger.error(f"Bcast failed with exception: {e}")
 
@@ -1038,8 +1089,7 @@ class SPMDEngineCoreProc:
             self._engine_core._process_engine_step()
 
     def __setattr__(self, name, value):
-        if name in ("_engine_core", "_spmd_rank", "_spmd_world_size",
-                     "_bcast_queue"):
+        if name in ("_engine_core", "_spmd_rank", "_spmd_world_size", "_bcast_queue"):
             object.__setattr__(self, name, value)
         else:
             setattr(self._engine_core, name, value)
@@ -1047,10 +1097,12 @@ class SPMDEngineCoreProc:
     def __getattr__(self, name):
         return getattr(self._engine_core, name)
 
+
 def _spmd_run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
 
     import signal
-    from vllm.config import VllmConfig, ParallelConfig
+
+    from vllm.config import ParallelConfig, VllmConfig
     from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
     from vllm.utils.system_utils import decorate_logs, set_process_title
     from vllm.v1.engine.core import DPEngineCoreProc, EngineCoreProc
@@ -1062,11 +1114,13 @@ def _spmd_run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwa
     shutdown_requested = False
     # Ensure we can serialize transformer config after spawning
     maybe_register_config_serialize_by_value()
+
     def signal_handler(signum, frame):
         nonlocal shutdown_requested
         if not shutdown_requested:
             shutdown_requested = True
             raise SystemExit()
+
     # Either SIGTERM or SIGINT will terminate the engine_core
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
@@ -1119,6 +1173,7 @@ def _spmd_run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwa
     finally:
         if engine_core is not None:
             engine_core.shutdown()
+
 
 # def _spmd_run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
 #     import signal
@@ -1198,7 +1253,8 @@ def _spmd_run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwa
 #             signal_callback.stop()
 #         if engine_core is not None:
 #             engine_core.shutdown()
-    
+
+
 class _MultiNodeOnlineVLLMMixin:
     def _init_multinode_vllm(
         self,
@@ -1217,8 +1273,12 @@ class _MultiNodeOnlineVLLMMixin:
         self._model_name = model
         self.cache_dir = cache_dir
         self._ckpt_dir = ckpt_dir
-        self.tensor_parallel_size = server_kwargs.get("tensor_parallel_size",1) if server_kwargs is not None else 1
-        self.pipeline_parallel_size = server_kwargs.get("pipeline_parallel_size",1) if server_kwargs is not None else 1
+        self.tensor_parallel_size = (
+            server_kwargs.get("tensor_parallel_size", 1) if server_kwargs is not None else 1
+        )
+        self.pipeline_parallel_size = (
+            server_kwargs.get("pipeline_parallel_size", 1) if server_kwargs is not None else 1
+        )
         self._use_cached_modelinfo = use_cached_modelinfo
         self._model_info_cache = model_info_cache
         if self._use_cached_modelinfo:
@@ -1231,9 +1291,7 @@ class _MultiNodeOnlineVLLMMixin:
             sync_location = f"file://file_{uuid.uuid4().hex}"
 
         if sync_location.startswith("file://"):
-            self.sync_location = os.path.join(
-                self._ckpt_dir, sync_location.replace("file://", "")
-            )
+            self.sync_location = os.path.join(self._ckpt_dir, sync_location.replace("file://", ""))
         else:
             raise ValueError("Unknown sync location prefix")
         self._world_size = self.tensor_parallel_size * self.pipeline_parallel_size
@@ -1260,17 +1318,15 @@ class _MultiNodeOnlineVLLMMixin:
             self._rank = int(os.getenv(self.rank_env))
         except (TypeError, ValueError) as e:
             self.logger.error(
-                f"Failed to read rank env vars "
-                f"({self.rank_env}, {self.local_rank_env}): {e}"
+                f"Failed to read rank env vars ({self.rank_env}, {self.local_rank_env}): {e}"
             )
             raise RuntimeError(
-                f"Rank environment variables not set: "
-                f"{self.rank_env}, {self.local_rank_env}"
+                f"Rank environment variables not set: {self.rank_env}, {self.local_rank_env}"
             ) from e
 
         self._zmq_context, sock_a, sock_b = _create_sockets(
-            self._rank, self.logger, self.sync_location,
-            self.sync_timeout, self._ckpt_dir)
+            self._rank, self.logger, self.sync_location, self.sync_timeout, self._ckpt_dir
+        )
         if self._rank == 0:
             self._pub_socket = sock_a
         else:
@@ -1280,26 +1336,27 @@ class _MultiNodeOnlineVLLMMixin:
         # For _set_multinode_env, rank 0 uses PUB, non-rank-0 uses SUB
         zmq_socket = self._pub_socket if self._rank == 0 else self._sub_socket
 
-        snapshots = await _set_multinode_env(self._model_name,
-                                       self.cache_dir,
-                                       self._ckpt_dir,
-                                       self._use_cached_modelinfo,
-                                       self._model_info_cache,
-                                       self._name, self._local_rank,
-                                       self._rank,
-                                       self.logger,
-                                       self.tensor_parallel_size,
-                                       self.pipeline_parallel_size,
-                                       self.gpu_selector,
-                                       zmq_socket)
+        snapshots = await _set_multinode_env(
+            self._model_name,
+            self.cache_dir,
+            self._ckpt_dir,
+            self._use_cached_modelinfo,
+            self._model_info_cache,
+            self._name,
+            self._local_rank,
+            self._rank,
+            self.logger,
+            self.tensor_parallel_size,
+            self.pipeline_parallel_size,
+            self.gpu_selector,
+            zmq_socket,
+        )
         if len(snapshots) == 0:
             self.logger.error(f"No snapshots found in {self.cache_dir}")
             raise RuntimeError
 
         self.logger.info(f"model: {snapshots[0]}")
-        self.logger.info(
-            f"{self._rank},{self._local_rank},{os.environ[self.gpu_selector]}"
-        )
+        self.logger.info(f"{self._rank},{self._local_rank},{os.environ[self.gpu_selector]}")
         try:
             os.environ["SPMD_RANK"] = str(self._rank)
             os.environ["SPMD_WORLD_SIZE"] = str(self._world_size)
@@ -1310,14 +1367,17 @@ class _MultiNodeOnlineVLLMMixin:
             }
             merged_kwargs = {**multinode_defaults, **(self.server_kwargs or {})}
             from vllm.v1.engine.core import EngineCoreProc
+
             EngineCoreProc.run_engine_core = staticmethod(_spmd_run_engine_core)
-            
+
             self._args, raw_engine = _create_online_engine(snapshots, merged_kwargs)
 
             self._engine = raw_engine
 
             if self._rank == 0:
-                self._hostname = self.server_kwargs.get("host", get_hsn_ip_cli() or socket.gethostbyname(socket.gethostname()))
+                self._hostname = self.server_kwargs.get(
+                    "host", get_hsn_ip_cli() or socket.gethostbyname(socket.gethostname())
+                )
                 self.port = self._args.port
                 self._args.host = self._hostname
 
@@ -1325,41 +1385,57 @@ class _MultiNodeOnlineVLLMMixin:
                     from vllm.entrypoints.openai.api_server import build_and_serve
                 except Exception:
                     import vllm.envs as envs  # isort: skip
-                    from vllm.entrypoints.openai.api_server import build_app, init_app_state, serve_http
+                    from vllm.entrypoints.openai.api_server import (
+                        build_app,
+                        init_app_state,
+                        serve_http,
+                    )
 
-                    async def build_and_serve(engine_client, listen_address, sock, args, **uvicorn_kwargs):
+                    async def build_and_serve(
+                        engine_client, listen_address, sock, args, **uvicorn_kwargs
+                    ):
                         app = build_app(args)
                         await init_app_state(engine_client, app.state, args)
                         return await serve_http(
-                                        app,
-                                        sock=sock,
-                                        enable_ssl_refresh=args.enable_ssl_refresh,
-                                        host=args.host,
-                                        port=args.port,
-                                        log_level=args.uvicorn_log_level,
-                                        access_log=not args.disable_uvicorn_access_log,
-                                        timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
-                                        ssl_keyfile=args.ssl_keyfile,
-                                        ssl_certfile=args.ssl_certfile,
-                                        ssl_ca_certs=args.ssl_ca_certs,
-                                        ssl_cert_reqs=args.ssl_cert_reqs,
-                                        ssl_ciphers=args.ssl_ciphers,
-                                        h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
-                                        h11_max_header_count=args.h11_max_header_count,
-                                        **uvicorn_kwargs,
-                                        )
+                            app,
+                            sock=sock,
+                            enable_ssl_refresh=args.enable_ssl_refresh,
+                            host=args.host,
+                            port=args.port,
+                            log_level=args.uvicorn_log_level,
+                            access_log=not args.disable_uvicorn_access_log,
+                            timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
+                            ssl_keyfile=args.ssl_keyfile,
+                            ssl_certfile=args.ssl_certfile,
+                            ssl_ca_certs=args.ssl_ca_certs,
+                            ssl_cert_reqs=args.ssl_cert_reqs,
+                            ssl_ciphers=args.ssl_ciphers,
+                            h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
+                            h11_max_header_count=args.h11_max_header_count,
+                            **uvicorn_kwargs,
+                        )
 
-                from vllm.tool_parsers import ToolParserManager
                 from vllm.reasoning import ReasoningParserManager
+                from vllm.tool_parsers import ToolParserManager
 
-                if getattr(self._args, "tool_parser_plugin", None) and len(self._args.tool_parser_plugin) > 3:
+                if (
+                    getattr(self._args, "tool_parser_plugin", None)
+                    and len(self._args.tool_parser_plugin) > 3
+                ):
                     ToolParserManager.import_tool_parser(self._args.tool_parser_plugin)
 
-                if getattr(self._args, "reasoning_parser_plugin", None) and len(self._args.reasoning_parser_plugin) > 3:
-                    ReasoningParserManager.import_reasoning_parser(self._args.reasoning_parser_plugin)
+                if (
+                    getattr(self._args, "reasoning_parser_plugin", None)
+                    and len(self._args.reasoning_parser_plugin) > 3
+                ):
+                    ReasoningParserManager.import_reasoning_parser(
+                        self._args.reasoning_parser_plugin
+                    )
 
                 self._serve_task = asyncio.create_task(
-                        build_and_serve(self._engine, None, None, self._args))
+                    build_and_serve(self._engine, None, None, self._args)
+                )
+
                 def _serve_done(task):
                     if task.cancelled():
                         self.logger.info("serve task cancelled")
@@ -1367,11 +1443,12 @@ class _MultiNodeOnlineVLLMMixin:
                         self.logger.error(f"serve task failed: {task.exception()}")
                     else:
                         self.logger.info("serve task finished")
+
                 self._serve_task.add_done_callback(_serve_done)
 
         except Exception as e:
             self.logger.error(f"Starting LLM failed with Exception: {e}")
-            raise RuntimeError(str(e))
+            raise RuntimeError(str(e)) from e
         self.logger.info(f"Rank {self._rank}: vLLM init done!")
 
     async def _setup_rank0_connection(self):
@@ -1385,7 +1462,7 @@ class _MultiNodeOnlineVLLMMixin:
             await self._setup_rank0_connection()
             signal_ready = getattr(self, "_signal_ready", None)
             if callable(signal_ready):
-                asyncio.create_task(self._signal_ready())
+                self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
             await asyncio.gather(self._recv(), self._send(), self._main_loop())
             await self.on_stop()
             if self._conn is not None:
@@ -1398,8 +1475,7 @@ class _MultiNodeOnlineVLLMMixin:
         self.logger.info(f"Rank {self._rank}: SUB recv loop started.")
         while not self._stop.is_set():
             try:
-                raw = await asyncio.wait_for(
-                    self._sub_socket.recv(), timeout=5.0)
+                raw = await asyncio.wait_for(self._sub_socket.recv(), timeout=5.0)
                 msg = cloudpickle.loads(raw)
                 if not isinstance(msg, tuple) or len(msg) < 1:
                     continue
@@ -1448,11 +1524,15 @@ class MultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PublicActor):
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
         gpu_selector: str = "ZE_AFFINITY_MASK",
-        server_kwargs: Dict = {},
+        server_kwargs: Optional[Dict] = None,
         max_workers: int = 1,
         **kwargs,
     ):
-        PublicActor.__init__(self, name, transport, max_workers=max_workers, run_in_executor=False, **kwargs)
+        if server_kwargs is None:
+            server_kwargs = {}
+        PublicActor.__init__(
+            self, name, transport, max_workers=max_workers, run_in_executor=False, **kwargs
+        )
         self._init_multinode_vllm(
             model,
             cache_dir,
@@ -1492,11 +1572,15 @@ class PrivateMultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PrivateActo
         local_rank_env: str = "PALS_LOCAL_RANKID",
         sync_timeout: float = 60,
         gpu_selector: str = "ZE_AFFINITY_MASK",
-        server_kwargs: Dict = {},
+        server_kwargs: Optional[Dict] = None,
         max_workers: int = 1,
         **kwargs,
     ):
-        PrivateActor.__init__(self, name, client_conn, max_workers=max_workers, run_in_executor=False, **kwargs)
+        if server_kwargs is None:
+            server_kwargs = {}
+        PrivateActor.__init__(
+            self, name, client_conn, max_workers=max_workers, run_in_executor=False, **kwargs
+        )
         self._init_multinode_vllm(
             model,
             cache_dir,

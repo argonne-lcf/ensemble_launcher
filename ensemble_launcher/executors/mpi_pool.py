@@ -93,9 +93,7 @@ async def _client_loop(task_sock, local_queue, stop):
     stop_fut = asyncio.ensure_future(stop.wait())
     try:
         while True:
-            done, _ = await asyncio.wait(
-                [recv_fut, stop_fut], return_when=asyncio.FIRST_COMPLETED
-            )
+            done, _ = await asyncio.wait([recv_fut, stop_fut], return_when=asyncio.FIRST_COMPLETED)
             if stop_fut in done:
                 recv_fut.cancel()
                 break
@@ -115,9 +113,7 @@ async def _msg_loop(msg_sock, stop):
     stop_fut = asyncio.ensure_future(stop.wait())
     try:
         while True:
-            done, _ = await asyncio.wait(
-                [recv_fut, stop_fut], return_when=asyncio.FIRST_COMPLETED
-            )
+            done, _ = await asyncio.wait([recv_fut, stop_fut], return_when=asyncio.FIRST_COMPLETED)
             if stop_fut in done:
                 recv_fut.cancel()
                 break
@@ -167,7 +163,7 @@ async def _rank0_executor(local_queue, result_sock, stop):
             msg_id, fn, args, kwargs, env = cloudpickle.loads(payload)
             logger.debug(f"[rank 0] Executing task {msg_id} locally")
 
-            def _execute():
+            def _execute(msg_id, fn, args, kwargs, env):
                 original_env = os.environ.copy()
                 os.environ.update(env)
                 try:
@@ -179,7 +175,7 @@ async def _rank0_executor(local_queue, result_sock, stop):
                     os.environ.clear()
                     os.environ.update(original_env)
 
-            out = await loop.run_in_executor(pool, _execute)
+            out = await loop.run_in_executor(pool, _execute, msg_id, fn, args, kwargs, env)
             await result_sock.send(out)
     finally:
         logger.info("[rank0_executor] Shutting down thread pool")
@@ -232,9 +228,7 @@ async def run_master(socket_base):
 
     # Announce ready to the client on the message socket
     await msg_sock.send(cloudpickle.dumps(("ready",)))
-    logger.info(
-        f"[rank 0] MPI pool ready, {SIZE - 1} workers, socket_base={socket_base}"
-    )
+    logger.info(f"[rank 0] MPI pool ready, {SIZE - 1} workers, socket_base={socket_base}")
     print(
         f"[rank 0] MPI pool ready, {SIZE - 1} workers, socket_base={socket_base}",
         flush=True,
@@ -300,6 +294,7 @@ if __name__ == "__main__":
 
     if RANK == 0:
         from ensemble_launcher.loop import run
+
         run(run_master(args.socket_base))
     else:
         run_worker()

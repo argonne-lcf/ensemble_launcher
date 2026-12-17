@@ -8,6 +8,7 @@ and still prints the totals), then the time per allocate and per deallocate.
     python benchmark_resources.py --nnodes 10000 --tasks-per-node 10000
     python benchmark_resources.py --ngpus-per-task 0.25
 """
+
 import argparse
 import logging
 import time
@@ -33,16 +34,20 @@ def main():
 
     t = time.perf_counter()
     nodes = JobResource(
-        resources=[NodeResourceList(cpus=tuple(range(a.ncpus)), gpus=tuple(range(a.ngpus)))
-                   for _ in range(a.nnodes)],
+        resources=[
+            NodeResourceList(cpus=tuple(range(a.ncpus)), gpus=tuple(range(a.ngpus)))
+            for _ in range(a.nnodes)
+        ],
         nodes=[f"node{i}" for i in range(a.nnodes)],
     )
     cluster = AsyncLocalClusterResource(logging.getLogger("bench"), nodes)
     req = JobResource(resources=[NodeResourceCount(ncpus=a.ncpus_per_task, ngpus=a.ngpus_per_task)])
     total = a.nnodes * a.tasks_per_node
-    print(f"cluster: {a.nnodes:,} nodes x {a.ncpus} cores, {a.ngpus} GPUs "
-          f"(built in {time.perf_counter() - t:.1f}s); {total:,} tasks of "
-          f"{a.ncpus_per_task} core(s), {a.ngpus_per_task} GPU(s)")
+    print(
+        f"cluster: {a.nnodes:,} nodes x {a.ncpus} cores, {a.ngpus} GPUs "
+        f"(built in {time.perf_counter() - t:.1f}s); {total:,} tasks of "
+        f"{a.ncpus_per_task} core(s), {a.ngpus_per_task} GPU(s)"
+    )
 
     t_alloc = t_dealloc = 0.0
     n_alloc = n_dealloc = 0
@@ -51,9 +56,12 @@ def main():
 
     def line(tag):
         el = time.perf_counter() - start
-        print(f"{tag} {el:8.1f}s  {n_alloc:>13,d}/{total:,} allocated  "
-              f"allocate {1e6 * t_alloc / max(n_alloc, 1):9.2f} us  "
-              f"deallocate {1e6 * t_dealloc / max(n_dealloc, 1):9.2f} us", flush=True)
+        print(
+            f"{tag} {el:8.1f}s  {n_alloc:>13,d}/{total:,} allocated  "
+            f"allocate {1e6 * t_alloc / max(n_alloc, 1):9.2f} us  "
+            f"deallocate {1e6 * t_dealloc / max(n_dealloc, 1):9.2f} us",
+            flush=True,
+        )
 
     def maybe_report():
         nonlocal next_report

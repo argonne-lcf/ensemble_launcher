@@ -104,7 +104,9 @@ def main():
     args = ap.parse_args()
 
     print(f"{args.n} x 1 KiB sends, window {args.window}, ACK timeout {args.timeout}s")
-    print(f"{'receiver':<10} {'IOProcess':<15} {'msgs/s':>9} {'p50 ms':>8} {'p99 ms':>8} {'max ms':>8} {'timeouts':>9}")
+    print(
+        f"{'receiver':<10} {'IOProcess':<15} {'msgs/s':>9} {'p50 ms':>8} {'p99 ms':>8} {'max ms':>8} {'timeouts':>9}"
+    )
     for busy in (0.0, args.busy_ms):
         for io_process in (False, True):
             lat, fails, wall = asyncio.run(

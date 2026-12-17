@@ -97,9 +97,7 @@ def benchmark_max_throughput(
 
             for b in range(nbatches):
                 futures = client.submit_batch(
-                    tasks=_create_tasks(
-                        ntasks, prefix=f"b{b}-", ppn_choices=ppn_choices, seed=b
-                    )
+                    tasks=_create_tasks(ntasks, prefix=f"b{b}-", ppn_choices=ppn_choices, seed=b)
                 )
                 tic = time.perf_counter()
                 _done, not_done = concurrent.futures.wait(futures, timeout=timeout)
@@ -109,9 +107,7 @@ def benchmark_max_throughput(
                         f"batch {b}: {len(not_done)}/{ntasks} tasks not done after {timeout}s"
                     )
                 times.append(toc - tic)
-                logger.info(
-                    f"batch {b}: {ntasks / times[-1]:.1f} tasks/sec ({times[-1]:.3f}s)"
-                )
+                logger.info(f"batch {b}: {ntasks / times[-1]:.1f} tasks/sec ({times[-1]:.3f}s)")
     finally:
         el.stop()
 
@@ -135,18 +131,14 @@ def main():
         help="tasks per batch; pass several values to sweep",
     )
     parser.add_argument("--nbatches", type=int, default=29)
-    parser.add_argument(
-        "--policy", default="fifo_policy", help="task_scheduler_policy name"
-    )
+    parser.add_argument("--policy", default="fifo_policy", help="task_scheduler_policy name")
     parser.add_argument(
         "--timeout",
         type=float,
         default=None,
         help="per-batch wait timeout in seconds (default: max(60, ntasks/100))",
     )
-    parser.add_argument(
-        "--warmup", type=float, default=10.0, help="seconds to wait after start()"
-    )
+    parser.add_argument("--warmup", type=float, default=10.0, help="seconds to wait after start()")
     parser.add_argument(
         "--ppn",
         type=int,

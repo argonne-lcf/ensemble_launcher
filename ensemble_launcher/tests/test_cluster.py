@@ -203,9 +203,7 @@ async def test_async_master_cluster_dependencies(
     futures = {}
     prev_future = None
     for task_id, task in tasks.items():
-        prev_future = client.submit(
-            task, dependencies=[prev_future] if prev_future else None
-        )
+        prev_future = client.submit(task, dependencies=[prev_future] if prev_future else None)
         futures[task_id] = prev_future
 
     results = {}
@@ -293,27 +291,19 @@ if __name__ == "__main__":
     print("Testing Async Master with ProcessPool Executor for 1 task per core")
     asyncio.run(test_async_master_cluster(task_executor="async_processpool"))
     print("Testing Async Master with ProcessPool Executor for 10 tasks per core")
-    asyncio.run(
-        test_async_master_cluster(task_executor="async_processpool", ntasks_per_core=10)
-    )
+    asyncio.run(test_async_master_cluster(task_executor="async_processpool", ntasks_per_core=10))
     print("Testing Async Master with MPI Executor")
     asyncio.run(
-        test_async_master_cluster(
-            task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout
-        )
+        test_async_master_cluster(task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout)
     )
     ###
     print("Testing Async Worker with ProcessPool Executor for 1 task per core")
     asyncio.run(test_async_worker_cluster(task_executor="async_processpool"))
     print("Testing Async Worker with ProcessPool Executor for 10 tasks per core")
-    asyncio.run(
-        test_async_worker_cluster(task_executor="async_processpool", ntasks_per_core=10)
-    )
+    asyncio.run(test_async_worker_cluster(task_executor="async_processpool", ntasks_per_core=10))
     print("Testing Async Worker with MPI Executor")
     asyncio.run(
-        test_async_worker_cluster(
-            task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout
-        )
+        test_async_worker_cluster(task_executor="async_mpi", ntasks_per_core=10, exec=echo_stdout)
     )
 
 
@@ -371,6 +361,30 @@ def test_cluster_client_io_process(io_process):
         process.join(timeout=10.0)
 
 
+def test_cluster_client_unbuffered():
+    """task_flush_interval=0: no timer runs; a submit is sent at once, a dependent task when
+    its dependency finishes, and tasks submitted before start() when the client starts."""
+    ckpt_dir = os.path.join("/tmp", f"ckpt_{uuid.uuid4()}")
+    process = _start_cluster_worker(ckpt_dir)
+    try:
+        client = ClusterClient(node_id="test", checkpoint_dir=ckpt_dir, task_flush_interval=0.0)
+        early = client.submit(echo, "early")  # before start(): buffered
+        with client:
+            assert early.result(timeout=60).startswith("Hello from task early")
+            first = client.submit(echo, "a")
+            after = client.submit(echo, "b", dependencies=[first])
+            assert first.result(timeout=60).startswith("Hello from task a")
+            assert after.result(timeout=60).startswith("Hello from task b")
+            t0 = time.monotonic()
+            client.submit(echo, "c").result(timeout=60)
+            # the worker flushes results every 0.1 s; a 0.5 s client timer would show
+            assert time.monotonic() - t0 < 0.4
+            assert not client._buffer
+    finally:
+        process.terminate()
+        process.join(timeout=10.0)
+
+
 @pytest.mark.parametrize("io_process", [False, True])
 def test_cluster_client_fails_tasks_when_node_dies(io_process):
     """SIGKILL the node mid-task: the client's sent futures fail with NodeConnectionLost
@@ -395,3 +409,25 @@ def test_cluster_client_fails_tasks_when_node_dies(io_process):
                 slow.result(timeout=30)
     finally:
         process.join(timeout=10.0)
+
+
+def test_send_give_up_raises_send_failed():
+    """A TaskUpdate no attempt could deliver fails its tasks with SendFailed (requeue-able),
+    not the plain Exception a task that ran and failed gets."""
+    import threading
+    from concurrent.futures import Future
+
+    from ensemble_launcher.orchestrator import SendFailed
+
+    class _DeadConn:
+        async def send(self, frames, timeout=None, key=None):
+            return False
+
+    c = object.__new__(ClusterClient)
+    c._conn, c._req_res, c._send_retries, c._send_timeout = _DeadConn(), True, 2, 0.01
+    c._lock, c.logger = threading.Lock(), logging.getLogger("test")
+    fut = Future()
+    c._pending = {b"u" * 16: fut}
+    asyncio.run(c._send([b""], [b"u" * 16], None))
+    with pytest.raises(SendFailed):
+        fut.result(timeout=0)

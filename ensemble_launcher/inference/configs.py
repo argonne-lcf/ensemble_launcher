@@ -11,9 +11,7 @@ def default_inference_launcher_config(
         task_executor_name=["async_processpool", "async_mpi"],
         comm_name="async_zmq",
         children_scheduler_policy="fixed_leafs_children_policy",
-        policy_config=PolicyConfig(
-            nlevels=1 if nnodes <= 256 else 2, leaf_nodes=nnodes
-        ),
+        policy_config=PolicyConfig(nlevels=1 if nnodes <= 256 else 2, leaf_nodes=nnodes),
         mpi_config=MPIConfig(flavor="mpich", cpu_bind_method="none"),
         cluster=True,
         worker_logs=False,

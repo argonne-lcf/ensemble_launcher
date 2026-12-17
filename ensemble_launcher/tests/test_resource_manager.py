@@ -6,38 +6,37 @@ from pydantic import ValidationError
 from ensemble_launcher.config import SystemConfig
 from ensemble_launcher.ensemble import Task
 from ensemble_launcher.scheduler.resource import (
-    NodeResourceList,
+    JobResource,
     LocalClusterResource,
     NodeResourceCount,
-    JobResource,
+    NodeResourceList,
 )
 from ensemble_launcher.scheduler.resource.node import NodeResource
 
 pytestmark = pytest.mark.core
 
 logger = logging.getLogger()
-logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
 
 def test_resource():
-    import copy
 
-    sys_info = NodeResourceList(cpus=list(range(10)),gpus=[])
+    sys_info = NodeResourceList(cpus=list(range(10)), gpus=[])
     cluster_nodes = JobResource(
-        resources=[sys_info, sys_info],
-        nodes=[f"node:{str(i)}" for i in range(2)]
+        resources=[sys_info, sys_info], nodes=[f"node:{str(i)}" for i in range(2)]
     )
     cluster = LocalClusterResource(logger, nodes=cluster_nodes)
 
     # cluster_copy = copy.deepcopy(cluster.nodes)
 
     resources = []
-    resources.append(NodeResourceCount(ncpus=5,ngpus=0))
-    resources.append(NodeResourceList(cpus=[1,3,5,7,9]))
+    resources.append(NodeResourceCount(ncpus=5, ngpus=0))
+    resources.append(NodeResourceList(cpus=[1, 3, 5, 7, 9]))
 
     job = JobResource(resources=resources)
-    allocated,allocated_job = cluster.allocate(job)
+    allocated, allocated_job = cluster.allocate(job)
 
-    for req,alloc in zip(job.resources,allocated_job.resources):
+    for req, alloc in zip(job.resources, allocated_job.resources):
         assert req == alloc, "request is not same as allocation"
 
     cluster.deallocate(allocated_job)
@@ -127,7 +126,6 @@ def test_fractional_no_oversubscription():
     cluster_nodes = JobResource(resources=[sys_info], nodes=["node:0"])
     cluster = LocalClusterResource(logger, nodes=cluster_nodes)
 
-    before = cluster.nodes.resources[0]
     allocated_jobs = []
     for _ in range(4):
         job = JobResource(resources=[NodeResourceCount(ncpus=1, ngpus=0.25)])
@@ -172,9 +170,7 @@ def test_duplicate_gpu_ids_rejected():
 def test_fractional_serialization_roundtrip():
     # A partially-allocated node can only be built by subtracting -- the
     # constructor takes ids only, all fully free.
-    original = NodeResourceList(cpus=(0, 1), gpus=[0, 1]) - NodeResourceCount(
-        ncpus=0, ngpus=0.75
-    )
+    original = NodeResourceList(cpus=(0, 1), gpus=[0, 1]) - NodeResourceCount(ncpus=0, ngpus=0.75)
     assert original.gpu_amounts == {0: 0.25, 1: 1.0}
 
     payload = original.serialize()
@@ -338,21 +334,20 @@ def test_gpu_request_other_amounts_rejected(ngpus):
         cluster.allocate(JobResource(resources=[NodeResourceCount(ncpus=1, ngpus=ngpus)]))
     if ngpus < 1:  # the same rule for a fraction of a named GPU
         with pytest.raises(ValueError, match="whole number of GPUs"):
-            cluster.allocate(JobResource(resources=[
-                NodeResourceList.request(cpus=(0,), gpus=[0], gpu_fraction=ngpus)]))
+            cluster.allocate(
+                JobResource(
+                    resources=[NodeResourceList.request(cpus=(0,), gpus=[0], gpu_fraction=ngpus)]
+                )
+            )
     assert (cluster.free_cpus, cluster.free_gpus) == (8, 4)
 
 
 def test_task_fractional_requirements():
-    task_multi = Task(
-        task_id="t1", nnodes=1, ppn=4, ngpus_per_process=0.25, executable="true"
-    )
+    task_multi = Task(task_id="t1", nnodes=1, ppn=4, ngpus_per_process=0.25, executable="true")
     req_multi = task_multi.get_resource_requirements()
     assert req_multi.resources[0].ngpus == 1.0
 
-    task_single = Task(
-        task_id="t2", nnodes=1, ppn=1, ngpus_per_process=0.25, executable="true"
-    )
+    task_single = Task(task_id="t2", nnodes=1, ppn=1, ngpus_per_process=0.25, executable="true")
     req_single = task_single.get_resource_requirements()
     assert req_single.resources[0].ngpus == 0.25
 
@@ -400,12 +395,15 @@ def test_heaps_find_the_lowest_fitting_nodes(seed):
 
     rng = random.Random(seed)
     nodes = [f"n{i}" for i in range(rng.randint(1, 10))]
-    pool = JobResource(resources=[NodeResourceList(cpus=range(8), gpus=range(4))] * len(nodes),
-                       nodes=nodes)
+    pool = JobResource(
+        resources=[NodeResourceList(cpus=range(8), gpus=range(4))] * len(nodes), nodes=nodes
+    )
     cluster = LocalClusterResource(logger, nodes=pool)
     held = []
     for _ in range(150):
-        req = NodeResourceCount(ncpus=rng.randint(0, 4), ngpus=rng.choice([0, 0, 0.25, 0.5, 0.75, 1, 2]))
+        req = NodeResourceCount(
+            ncpus=rng.randint(0, 4), ngpus=rng.choice([0, 0, 0.25, 0.5, 0.75, 1, 2])
+        )
         k = rng.randint(1, 3)
         if rng.random() < 0.6 or not held:
             want = [n.name for n in cluster._nodes if _brute_fits(n, req)][:k]
@@ -437,5 +435,4 @@ if __name__ == "__main__":
     test_request_builds_fractional_demand()
     test_fraction_never_spans_two_devices()
     test_fragmented_capacity_is_not_allocatable()
-    test_mixed_whole_and_fractional_request()
     test_task_fractional_requirements()

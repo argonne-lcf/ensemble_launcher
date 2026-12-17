@@ -106,3 +106,67 @@ def test_pool_workers_exit_with_owner(tmp_path):
         os.kill(w, signal.SIGKILL)
     assert not left, f"pool workers outlived their owner: {left}"
     assert os.path.exists(path), "the running job was cut off instead of finishing"
+
+
+# --------------------------------------------------------------------------- #
+#  Command tasks in the process pool: exit code, run_dir, output files        #
+# --------------------------------------------------------------------------- #
+
+
+def _jr():
+    return JobResource(resources=[NodeResourceList(cpus=(1,))], nodes=[socket.gethostname()])
+
+
+@pytest.fixture
+def pool():
+    from ensemble_launcher.executors.async_mp_executor import AsyncProcessPoolExecutor
+
+    ex = AsyncProcessPoolExecutor(setup_logger("cmd-pool", "cmd-pool"), max_workers=2)
+    yield ex
+    ex.shutdown()
+
+
+@pytest.fixture
+def pool_stdout():
+    from ensemble_launcher.executors.async_mp_executor import AsyncProcessPoolExecutor
+
+    ex = AsyncProcessPoolExecutor(
+        setup_logger("cmd-pool-out", "cmd-pool-out"), max_workers=2, return_stdout=True
+    )
+    yield ex
+    ex.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_command_nonzero_exit_fails(pool):
+    with pytest.raises(RuntimeError, match="return code 1"):
+        await pool.submit(_jr(), "false")
+
+
+@pytest.mark.asyncio
+async def test_command_stdout_file(pool, tmp_path):
+    out = tmp_path / "sub" / "o.txt"
+    assert await pool.submit(_jr(), "echo hi", stdout_file=str(out)) is None
+    assert out.read_text() == "hi\n"
+
+
+@pytest.mark.asyncio
+async def test_command_relative_files_under_run_dir(pool, tmp_path):
+    with pytest.raises(RuntimeError) as err:
+        await pool.submit(_jr(), "ls /no/such/path", run_dir=str(tmp_path), stderr_file="e.txt")
+    assert (tmp_path / "e.txt").read_text()  # stderr went to the file ...
+    assert "/no/such/path" in str(err.value)  # ... and its tail is in the exception
+
+
+@pytest.mark.asyncio
+async def test_command_run_dir(pool_stdout, tmp_path):
+    import os
+
+    out = await pool_stdout.submit(_jr(), "pwd", run_dir=str(tmp_path))
+    assert os.path.realpath(out.strip()) == os.path.realpath(str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_command_return_stdout_reads_file(pool_stdout, tmp_path):
+    out = await pool_stdout.submit(_jr(), "echo hello", stdout_file=str(tmp_path / "o"))
+    assert out == "hello\n"

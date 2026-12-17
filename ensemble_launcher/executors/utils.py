@@ -1,10 +1,5 @@
-import base64
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
-
-import cloudpickle
-
-from ensemble_launcher.comm.queue import QueueProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -12,15 +7,19 @@ logger = logging.getLogger(__name__)
 def run_callable_with_affinity(
     fn: Callable,
     args: Tuple = (),
-    kwargs: Dict = {},
+    kwargs: Optional[Dict] = None,
     cpu_id: Optional[List[int]] = None,
-    env: Dict[str, Any] = {},
+    env: Optional[Dict[str, Any]] = None,
 ):
     """
     Function to run a callable on specific cpus and reset affinity after execution.
     """
     import os
 
+    if env is None:
+        env = {}
+    if kwargs is None:
+        kwargs = {}
     original_affinity = None
     if cpu_id is not None and len(cpu_id) > 0:
         try:
@@ -51,15 +50,26 @@ def run_callable_with_affinity(
 def run_cmd(
     cmd: str,
     args: Tuple = (),
-    kwargs: Dict = {},
+    kwargs: Optional[Dict] = None,
     cpu_id: Optional[List[int]] = None,
-    env: Dict[str, Any] = {},
+    env: Optional[Dict[str, Any]] = None,
     return_stdout: bool = False,
+    run_dir: Optional[str] = None,
+    stdout_file: Optional[str] = None,
+    stderr_file: Optional[str] = None,
 ):
+    """Run a command task (split on whitespace, no shell) and return its stdout when
+    ``return_stdout``, else None. Runs in ``run_dir``; ``stdout_file`` / ``stderr_file``
+    (relative to ``run_dir``) take the output. A non-zero exit raises ``RuntimeError`` with
+    the return code, as `AsyncMPIExecutor` does."""
     import os
     import subprocess
 
-    cmd = [s.strip() for s in cmd.split()]
+    if env is None:
+        env = {}
+    if kwargs is None:
+        kwargs = {}
+    argv = [s.strip() for s in cmd.split()]
 
     original_affinity = None
     if cpu_id is not None and len(cpu_id) > 0:
@@ -68,63 +78,57 @@ def run_cmd(
             os.sched_setaffinity(0, cpu_id)
         except Exception:
             pass
-            # print(f"Setting affinity failed with exception {e}")
     merged_env = os.environ.copy()
     merged_env.update(env)
     kwargs_list = []
     for k, v in kwargs.items():
         kwargs_list.extend([str(k), str(v)])
-    result = subprocess.run(
-        cmd + list(args) + kwargs_list,
-        capture_output=return_stdout,
-        text=True,
-        env=merged_env,
-    )
 
-    # Reset affinity
-    if cpu_id is not None and original_affinity is not None:
-        try:
-            os.sched_setaffinity(0, original_affinity)
-        except Exception:
-            pass
-            # print(f"Resetting affinity failed with exception {e}")
+    base_dir = run_dir or os.getcwd()
+
+    def _open(name: Optional[str]):
+        if not name:
+            return None, None
+        path = os.path.join(base_dir, name)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        return open(path, "w"), path
+
+    out_fh, out_path = _open(stdout_file)
+    err_fh, err_path = _open(stderr_file)
+    try:
+        result = subprocess.run(
+            argv + list(args) + kwargs_list,
+            stdout=out_fh if out_fh else (subprocess.PIPE if return_stdout else None),
+            stderr=err_fh if err_fh else (subprocess.PIPE if return_stdout else None),
+            text=True,
+            env=merged_env,
+            cwd=run_dir,
+        )
+    finally:
+        for fh in (out_fh, err_fh):
+            if fh is not None:
+                fh.close()
+        if cpu_id is not None and original_affinity is not None:
+            try:
+                os.sched_setaffinity(0, original_affinity)
+            except Exception:
+                pass
+
+    def _read(path: Optional[str], captured: Optional[str]) -> str:
+        if path is not None:
+            with open(path, "r", errors="replace") as f:
+                return f.read()
+        return captured or ""
+
+    if result.returncode != 0:
+        err = _read(err_path, result.stderr)[-2048:].strip()
+        raise RuntimeError(
+            f"Command failed with return code {result.returncode}: {cmd}"
+            + (f"\n{err}" if err else "")
+        )
     if return_stdout:
-        return result.stdout
-    else:
-        return None
-
-
-def return_wrapper(
-    queue: QueueProtocol, fn: Callable, args: Tuple = (), kwargs: Dict = {}
-):
-    result = fn(*args, **kwargs)
-    queue.put(result)
-    return
-
-
-def serialize_callable(fn: Callable, args: Tuple, kwargs: Dict) -> str:
-    """serialize the function and args"""
-    fb = cloudpickle.dumps((fn, args, kwargs))
-    return base64.encodebytes(fb).decode("utf-8")
-
-
-def generate_python_exec_command(
-    fn: Callable, args: Tuple, kwargs: Dict, tmp_fname: str
-) -> str:
-    """
-    Generates a Python command string that deserializes and executes a given function with arguments.
-    The returned string can be run using `python -c "<command>"`.
-    """
-    with open(tmp_fname, "wb") as f:
-        cloudpickle.dump((fn, args, kwargs), f)
-    script = [
-        "import cloudpickle",
-        f"f = open('{tmp_fname}', 'rb')",
-        "fn, args, kwargs = cloudpickle.load(f)",
-        "f.close()",
-        "fn(*args, **kwargs)",
-    ]
-    return ";".join(script)
+        return _read(out_path, result.stdout)
+    return None
 
 
 """
@@ -155,17 +159,13 @@ def gen_affinity_bash_script_1(num_gpus: int, num_ranks: int, gpu_selector: str)
         "   _MPI_RANKID=$PALS_LOCAL_RANKID",
         "fi",
         "unset EnableWalkerPartition",
-        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
-        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
+        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT" if gpu_selector == "ZE_AFFINITY_MASK" else "",
+        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1" if gpu_selector == "ZE_AFFINITY_MASK" else "",
         "# Calculate the GPUs assigned to this rank",
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
-        "if [ \"$num_gpus_per_rank\" -lt 1 ]; then num_gpus_per_rank=1; fi",
-        f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
+        'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
+        "rank_gpus=$(IFS=','; echo \"${my_free_gpus[@]:${start_idx}:${num_gpus_per_rank}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',
     ]
@@ -198,17 +198,13 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
         "   _MPI_RANKID=$PALS_LOCAL_RANKID",
         "fi",
         "unset EnableWalkerPartition",
-        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
-        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1"
-        if gpu_selector == "ZE_AFFINITY_MASK"
-        else "",
+        "export ZE_FLAT_DEVICE_HIERARCHY=FLAT" if gpu_selector == "ZE_AFFINITY_MASK" else "",
+        "export ZE_ENABLE_PCI_ID_DEVICE_ORDER=1" if gpu_selector == "ZE_AFFINITY_MASK" else "",
         "# Calculate the GPUs assigned to this rank",
         f"start_idx=$(( (_MPI_RANKID * {num_gpus}) / {num_ranks} ))",
         f"num_gpus_per_rank=$(( {num_gpus} / {num_ranks} ))",
-        "if [ \"$num_gpus_per_rank\" -lt 1 ]; then num_gpus_per_rank=1; fi",
-        f"rank_gpus=$(IFS=','; echo \"${{my_free_gpus[@]:${{start_idx}}:${{num_gpus_per_rank}}}}\")",
+        'if [ "$num_gpus_per_rank" -lt 1 ]; then num_gpus_per_rank=1; fi',
+        "rank_gpus=$(IFS=','; echo \"${my_free_gpus[@]:${start_idx}:${num_gpus_per_rank}}\")",
         f"export {gpu_selector}" + r"=${rank_gpus}",
         '"$@"',
     ]
@@ -218,15 +214,12 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
 class ExecutorRegistry:
     def __init__(self):
         self._available_executors: Dict = {}
-        self._sync_executors: List = []
         self._async_executors: List = []
 
-    def register(self, name: str, type: str = "sync"):
+    def register(self, name: str, type: str = "async"):
         def decorator(cls: Type[Any]):
             self._available_executors[name] = cls
-            if type == "sync":
-                self._sync_executors.append(name)
-            elif type == "async":
+            if type == "async":
                 self._async_executors.append(name)
             return cls
 
@@ -237,14 +230,12 @@ class ExecutorRegistry:
         return list(self._available_executors.keys())
 
     @property
-    def sync_executors(self) -> List[str]:
-        return self._sync_executors
-
-    @property
     def async_executors(self) -> List[str]:
         return self._async_executors
 
-    def create_executor(self, name: str, args: Tuple = (), kwargs: Dict = {}):
+    def create_executor(self, name: str, args: Tuple = (), kwargs: Optional[Dict] = None):
+        if kwargs is None:
+            kwargs = {}
         try:
             return self._available_executors[name](*args, **kwargs)
         except KeyError:

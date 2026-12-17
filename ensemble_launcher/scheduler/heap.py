@@ -182,9 +182,7 @@ class PendingTaskHeap(_PendingTasksBase):
         out must clear it.
         """
         self._heap = [
-            (scores[task_id], seq, task_id)
-            for _p, seq, task_id in self._heap
-            if task_id in scores
+            (scores[task_id], seq, task_id) for _p, seq, task_id in self._heap if task_id in scores
         ]
         heapq.heapify(self._heap)
         self._task_ids = {task_id for _p, _s, task_id in self._heap}

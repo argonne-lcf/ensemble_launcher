@@ -90,7 +90,6 @@ async def test_offline_inference():
             future = client.submit(task)
             logger.info("Actor task submitted: %s", actor_id)
 
-
             handle = actor.create_handle(timeout=60)
             if handle is None:
                 if future.done() and future.exception() is not None:
@@ -100,8 +99,7 @@ async def test_offline_inference():
                     )
                     raise future.exception()
                 raise TimeoutError(
-                    f"Failed to create handle for actor {actor_id} "
-                    f"(future done={future.done()})"
+                    f"Failed to create handle for actor {actor_id} (future done={future.done()})"
                 )
 
             logger.info("Handle created, opening transport connection")
@@ -209,8 +207,7 @@ async def test_offline_inference_async_engine():
                     )
                     raise future.exception()
                 raise TimeoutError(
-                    f"Failed to create handle for actor {actor_id} "
-                    f"(future done={future.done()})"
+                    f"Failed to create handle for actor {actor_id} (future done={future.done()})"
                 )
 
             logger.info("Handle created, opening transport connection")
@@ -294,7 +291,7 @@ async def test_online_inference():
             transport="zmq",
             model=model,
             cache_dir=model_cache,
-            server_args={"tensor_parallel_size":1, "port":8001},
+            server_args={"tensor_parallel_size": 1, "port": 8001},
             ckpt_dir=actor_ckpt,
         )
 
@@ -318,8 +315,7 @@ async def test_online_inference():
                     )
                     raise future.exception()
                 raise TimeoutError(
-                    f"Failed to create handle for actor {actor_id} "
-                    f"(future done={future.done()})"
+                    f"Failed to create handle for actor {actor_id} (future done={future.done()})"
                 )
 
             logger.info("Handle created, opening transport connection")
@@ -450,7 +446,9 @@ async def test_private_offline_inference():
 
             target_id = f"{actor_id}:{secret}"
             logger.info("Sending inference request")
-            result = await asyncio.wait_for(handle.generate("hello",actor_id=target_id), timeout=120)
+            result = await asyncio.wait_for(
+                handle.generate("hello", actor_id=target_id), timeout=120
+            )
             logger.info("Inference result: %s", result)
 
     except Exception:
@@ -558,7 +556,9 @@ async def test_private_offline_inference_async_engine():
 
             target_id = f"{actor_id}:{secret}"
             logger.info("Sending inference request")
-            result = await asyncio.wait_for(handle.generate("hello",actor_id=target_id), timeout=120)
+            result = await asyncio.wait_for(
+                handle.generate("hello", actor_id=target_id), timeout=120
+            )
             logger.info("Inference result: %s", result)
 
     except Exception:
@@ -645,7 +645,7 @@ async def test_private_online_inference():
             model=model,
             cache_dir=model_cache,
             client_conn=client,
-            server_args = {"tensor_parallel_size":1, "port":8002},
+            server_args={"tensor_parallel_size": 1, "port": 8002},
         )
 
         task = actor.create_task(
