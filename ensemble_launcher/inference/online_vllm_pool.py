@@ -4,13 +4,18 @@ import asyncio
 import copy
 import socket
 import warnings
-from typing import Any, Dict, Optional, Type, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type, Union
 
 from ensemble_launcher.comm.pipe import ClientConnection, ServerConnection, get_hsn_ip_cli
 from ensemble_launcher.ensemble.actor import Actor, action
 from ensemble_launcher.ensemble.actor_pool import ActorPool, Member
 
+from . import copy_model
+from .copy_model import SyncTool
 from .vllm_inference import OnlineVLLMInference
+
+if TYPE_CHECKING:
+    from ensemble_launcher.config import MPIConfig
 
 # Headers that belong to one connection, not to the message: never forwarded.
 _HOP_BY_HOP = frozenset(
@@ -46,12 +51,30 @@ class OnlineVLLMPool(ActorPool):
     ``AutoscaleConfig(mode="load")`` scales on them. A request whose server can't be
     reached gets a 502 (it is not retried: it may not be idempotent).
 
-    ``actor_class`` needs a ``get_address`` action (``host:port``). ``get_address`` on the
-    pool gives the router; ``call_all("get_address")`` gives every server. A ``port`` in
+    ``actor_class`` follows `OnlineVLLMInference`: it takes ``model``, ``cache_dir`` and
+    ``autostart`` (the pool passes False), and has the actions ``start_server(cache_dir)``
+    (returns ``host:port``), ``get_host`` and ``get_address``. ``actor_kwargs`` must have
+    ``model`` and ``cache_dir``. ``get_address`` on the pool gives the router; ``call_all("get_address")`` gives every server. A ``port`` in
     ``actor_kwargs["server_args"]`` is dropped: each child takes a free port.
     ``router_host``: default this host's HSN IP (else its hostname's IP);
     ``router_port=0``: a free port. ``request_timeout``: per forwarded request (None: no
     limit).
+
+    **Weight staging** (``stage_weights``, default on). The pool starts each child's server
+    itself, after the child is up:
+
+    1. at start, the pool copies the model from ``actor_kwargs["cache_dir"]`` (shared
+       filesystem) to ``node_local_cache`` on its own node (``sync_tool``: ``rsync``, or
+       ``dsync`` with ``sync_np`` ranks), while the first children launch;
+    2. a child is up: the pool asks its host (``get_host``) and, unless that host already has
+       the weights, queues it; one loop copies from the pool's node to every queued host in
+       one MPI job (`copy_model.ascatter_to_hosts`, ``mpi_config``), so children coming up
+       together share a copy, and a host is copied to once;
+    3. ``start_server(cache_dir=node_local_cache)``; then the child takes requests.
+
+    A failed copy doesn't fail the child: it starts from the shared ``cache_dir`` (and a later
+    child on that host tries the copy again). With ``stage_weights=False``, step 3 only, from
+    the shared ``cache_dir``.
     """
 
     def __init__(
@@ -65,13 +88,23 @@ class OnlineVLLMPool(ActorPool):
         router_host: Optional[str] = None,
         router_port: int = 0,
         request_timeout: Optional[float] = None,
+        stage_weights: bool = True,
+        node_local_cache: str = "/tmp/model_cache",
+        sync_tool: SyncTool = "rsync",
+        sync_np: int = 16,
+        mpi_config: Optional["MPIConfig"] = None,
+        scatter_chunk_size: int = 100 * 1024 * 1024,
         **kwargs,
     ):
         if "get_address" not in actor_class.__actions__:
             raise TypeError(f"{actor_class.__name__} has no get_address action")
+        copy_model._check_sync_tool(sync_tool)
         actor_kwargs = copy.deepcopy(actor_kwargs)
         server_args = actor_kwargs.get("server_args") or {}
         dropped_port = server_args.pop("port", None)
+        assert "model" in actor_kwargs, "actor_kwargs needs model"
+        assert "cache_dir" in actor_kwargs, "actor_kwargs needs cache_dir"
+        actor_kwargs["autostart"] = False  # the pool starts each server (`start_server`)
         super().__init__(
             name,
             conn,
@@ -94,15 +127,46 @@ class OnlineVLLMPool(ActorPool):
         self._session = None  # aiohttp.ClientSession: the router's client
         self._runner = None  # aiohttp.web.AppRunner: the router's server
 
+        # Weight staging (see the class docstring).
+        self._stage_weights = stage_weights
+        self._model = actor_kwargs["model"]
+        self._cache_dir = actor_kwargs["cache_dir"]
+        self._node_local_cache = node_local_cache
+        self._sync_tool = sync_tool
+        self._sync_np = sync_np
+        self._mpi_config = mpi_config
+        self._scatter_chunk_size = scatter_chunk_size
+        self._pool_host: Optional[str] = None
+        self._pool_copy: Optional[asyncio.Task] = None  # cache_dir -> this node
+        # One future per host, made when the host is first queued: pending while it waits
+        # or is copied to, done once it has the weights. A failed copy removes it (retry).
+        self._host_copies: Dict[str, asyncio.Future] = {}
+        self._stage_queue: Optional[asyncio.Queue] = None  # hosts waiting for a copy
+        self._stager: Optional[asyncio.Task] = None  # `_stage_loop`, for the pool's life
+
     # ------------------------------------------------------------------ #
     #  Members                                                             #
     # ------------------------------------------------------------------ #
 
     async def _on_member_ready(self, m: Member) -> None:
-        self._addresses[m.name] = await self._child_handle.call_action(
-            "get_address", actor_id=m.actor_id
+        """A child is up: copy the weights to its node (if staging), start its server, learn
+        its address. Raising retires it."""
+        cache_dir = None  # the child's own cache_dir (shared filesystem)
+        if self._stage_weights:
+            host = await self._child_handle.call_action("get_host", actor_id=m.actor_id)
+            try:
+                await self._stage(host)
+                cache_dir = self._node_local_cache
+            except Exception as e:
+                self.logger.warning(
+                    f"{m.name}: copying the weights to {host} failed ({e!r}); "
+                    "it starts from the shared cache_dir"
+                )
+        address = await self._child_handle.call_action(
+            "start_server", kwargs={"cache_dir": cache_dir}, actor_id=m.actor_id
         )
-        self.logger.info(f"{m.name} serves at {self._addresses[m.name]}")
+        self._addresses[m.name] = address
+        self.logger.info(f"{m.name} serves at {address}")
 
     def _on_member_removed(self, m: Member) -> None:
         self._addresses.pop(m.name, None)
@@ -111,7 +175,98 @@ class OnlineVLLMPool(ActorPool):
     #  Start                                                               #
     # ------------------------------------------------------------------ #
 
+    # ------------------------------------------------------------------ #
+    #  Weight staging                                                      #
+    # ------------------------------------------------------------------ #
+
+    async def _copy_to_pool(self) -> None:
+        """Copy the model from the shared ``cache_dir`` to this node's ``node_local_cache``."""
+        await asyncio.to_thread(
+            copy_model.sync_to_root,
+            self._model,
+            self._cache_dir,
+            self._node_local_cache,
+            np=self._sync_np,
+            tool=self._sync_tool,
+            logger=self.logger,
+        )
+
+    async def _scatter(self, hosts: List[str]) -> None:
+        """Copy the model from this node's ``node_local_cache`` to the same path on ``hosts``."""
+        await copy_model.ascatter_to_hosts(
+            self._model,
+            self._node_local_cache,
+            self._pool_host,
+            hosts,
+            mpi_config=self._mpi_config,
+            chunk_size=self._scatter_chunk_size,
+            logger=self.logger,
+        )
+
+    async def _stage(self, host: str) -> None:
+        """Wait until ``host`` has the weights in ``node_local_cache``. Raises if the copy
+        failed."""
+        await asyncio.shield(self._pool_copy)  # the source first (raises if it failed)
+        if host == self._pool_host:
+            return
+        fut = self._host_copies.get(host)
+        if fut is None:  # the first child on this host: queue it
+            fut = asyncio.get_running_loop().create_future()
+            self._host_copies[host] = fut
+            self._stage_queue.put_nowait(host)
+        # Shielded: a child retired mid-setup doesn't cancel the copy others wait on.
+        await asyncio.shield(fut)
+
+    async def _stage_loop(self) -> None:
+        """For the pool's life: wait for a host, take every other host already queued, copy
+        to all of them in one job, settle their futures. Hosts queued meanwhile go next."""
+        while True:
+            hosts = [await self._stage_queue.get()]
+            while not self._stage_queue.empty():
+                hosts.append(self._stage_queue.get_nowait())
+            try:
+                await self._scatter(hosts)
+            except Exception as e:
+                self.logger.warning(f"copying the weights to {hosts} failed: {e!r}")
+                for h in hosts:
+                    fut = self._host_copies.pop(h)  # a later child there tries again
+                    fut.set_exception(e)
+                    fut.exception()  # retrieved: no "never retrieved" warning if unawaited
+            else:
+                self.logger.info(f"weights copied to {hosts}")
+                for h in hosts:
+                    self._host_copies[h].set_result(None)
+
+    def _start_staging(self) -> None:
+        self._pool_host = socket.gethostname()
+        self._stage_queue = asyncio.Queue()
+        self._pool_copy = asyncio.create_task(self._copy_to_pool())
+        # Its failure is read by `_stage`; mark it retrieved so it is never reported unread.
+        self._pool_copy.add_done_callback(lambda t: t.cancelled() or t.exception())
+        self._stager = asyncio.create_task(self._stage_loop())
+        self.logger.info(
+            f"staging {self._model}: {self._cache_dir} -> {self._node_local_cache} on "
+            f"{self._pool_host} ({self._sync_tool}), then to each new child's node"
+        )
+
+    async def _stop_staging(self) -> None:
+        """Cancel the copy loop (killing a copy job in flight) and the pool's own copy (an
+        rsync/dsync already running in its thread finishes by itself)."""
+        tasks = [t for t in (self._stager, self._pool_copy) if t is not None and not t.done()]
+        self._stager = None
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    # ------------------------------------------------------------------ #
+    #  Start                                                               #
+    # ------------------------------------------------------------------ #
+
     async def on_start(self):
+        if self._stage_weights:
+            self._start_staging()  # the pool's copy runs while the first children launch
+        else:
+            self.logger.info("no weight staging: children start from their own cache_dir")
         await super().on_start()  # min_actors up, scaler running
         try:
             await self._start_router()
@@ -215,10 +370,12 @@ class OnlineVLLMPool(ActorPool):
     @action
     async def stop(self, _sender_id: str = None, _req_id: str = None):
         await self._close_router()  # first: no new request takes a slot
+        await self._stop_staging()
         await super().stop(_sender_id, _req_id)  # then retire children, teardown, finalize
 
     async def on_stop(self):
         # `_finalize_stop` runs this on every end: after `stop` (router already closed: a
         # no-op) and when the pool stops by itself (orphan rule), where `stop` never ran.
         await self._close_router()
+        await self._stop_staging()
         await super().on_stop()

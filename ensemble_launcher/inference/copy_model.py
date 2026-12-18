@@ -1,9 +1,37 @@
+"""Copy HuggingFace model weights (``{cache}/hub/models--{org}--{name}``) between nodes.
+
+- `sync_to_root`: shared filesystem -> this node's local disk (``rsync``, or ``dsync``).
+- `scatter_from_root` / `ascatter_to_hosts`: one node's local copy -> other nodes' local disk,
+  with one MPI job (`_scatter_fn`): rank 0 reads the files and broadcasts them in chunks; one
+  rank per other node writes them. `ascatter_to_hosts` names the hosts, so rank 0 is on the
+  source node; it is what `OnlineVLLMPool` uses to seed new servers.
+"""
+
+import asyncio
 import math
 import os
 import subprocess
 import sys
 from logging import Logger
-from typing import Optional
+from typing import TYPE_CHECKING, List, Literal, Optional, get_args
+
+if TYPE_CHECKING:
+    from ensemble_launcher.config import MPIConfig
+
+SyncTool = Literal["rsync", "dsync"]
+
+
+def _model_dir(cache: str, model: str) -> str:
+    return os.path.join(cache, "hub", f"models--{model.replace('/', '--')}")
+
+
+def _check_sync_tool(tool: str) -> None:
+    if tool not in get_args(SyncTool):
+        raise ValueError(f"sync tool must be one of {get_args(SyncTool)}, not {tool!r}")
+
+
+def _tail(text: str, n: int = 2000) -> str:
+    return text[-n:] if text else ""
 
 
 def _scatter_fn(
@@ -24,7 +52,7 @@ def _scatter_fn(
     sub_rank = sub_comm.rank
     is_node_lead = my_color == 0
 
-    model_cache = os.path.join(node_local_cache, "hub", f"models--{model.replace('/', '--')}")
+    model_cache = _model_dir(node_local_cache, model)
 
     if my_rank == 0:
         regular_files = []
@@ -169,12 +197,14 @@ def distribute_model(
     cache_modelinfo: bool = False,
     vllm_cache: Optional[str] = None,
     node_local_vllm_cache: Optional[str] = None,
+    tool: SyncTool = "rsync",
 ):
     sync_to_root(
         model=model,
         cache_dir=cache_dir,
         node_local_cache=node_local_cache,
         np=sync_np,
+        tool=tool,
         logger=logger,
         cache_modelinfo=cache_modelinfo,
         vllm_cache=vllm_cache,
@@ -206,28 +236,33 @@ def sync_to_root(
     cache_modelinfo: bool = False,
     vllm_cache: Optional[str] = None,
     node_local_vllm_cache: Optional[str] = None,
+    tool: SyncTool = "rsync",
 ) -> list:
-
+    """Copy the model from ``cache_dir`` (shared filesystem) to ``node_local_cache`` on this
+    node, with ``rsync -a`` (default; files already there are skipped) or ``dsync`` (MPI, ``np``
+    ranks; needs mpiFileUtils). Raises RuntimeError if a copy fails."""
+    _check_sync_tool(tool)
     processes = []
 
-    def _dsync(src, dst):
+    def _sync(src, dst):
+        if not os.path.isdir(src):
+            raise RuntimeError(f"nothing to copy: {src} is not a directory")
         os.makedirs(dst, exist_ok=True)
-
-        cmd = ["mpirun", "-np", str(np), "-ppn", str(np), "dsync", f"{src}/", f"{dst}/"]
+        if tool == "rsync":
+            cmd = ["rsync", "-a", f"{src}/", f"{dst}/"]
+        else:
+            cmd = ["mpirun", "-np", str(np), "-ppn", str(np), "dsync", f"{src}/", f"{dst}/"]
+        if logger:
+            logger.info(f"Copying {src} -> {dst}: {' '.join(cmd)}")
         p = subprocess.run(cmd, capture_output=True, text=True)
-
         if p.returncode != 0:
-            if logger:
-                logger.warning(
-                    f"dsync failed (rc={p.returncode})\nstdout: {p.stdout}\nstderr: {p.stderr}"
-                )
-            else:
-                print(f"dsync failed (rc={p.returncode})\nstdout: {p.stdout}\nstderr: {p.stderr}")
+            raise RuntimeError(
+                f"{tool} {src} -> {dst} failed (rc={p.returncode})\n"
+                f"stdout: {_tail(p.stdout)}\nstderr: {_tail(p.stderr)}"
+            )
         return p
 
-    src = os.path.join(cache_dir, "hub", f"models--{model.replace('/', '--')}")
-    dst = os.path.join(node_local_cache, "hub", f"models--{model.replace('/', '--')}")
-    processes.append(_dsync(src, dst))
+    processes.append(_sync(_model_dir(cache_dir, model), _model_dir(node_local_cache, model)))
 
     if cache_modelinfo:
         if vllm_cache is None or node_local_vllm_cache is None:
@@ -236,15 +271,15 @@ def sync_to_root(
             raise ValueError("Need vllm_cache and node_local_vllm_cache directories")
 
         if logger:
-            logger.info("Trying to dsync model infos, torch aot compile")
+            logger.info("Copying model infos, torch aot compile")
 
         for dirname in ["modelinfos", "torch_aot_compile", "torch_compile_cache"]:
             if os.path.exists(os.path.join(vllm_cache, dirname)):
                 if logger:
-                    logger.info(f"Dsync {dirname}")
+                    logger.info(f"Copying {dirname}")
                 src = os.path.join(vllm_cache, dirname)
                 dst = os.path.join(node_local_vllm_cache, dirname)
-                processes.append(_dsync(src, dst))
+                processes.append(_sync(src, dst))
 
     return processes
 
@@ -287,7 +322,79 @@ def scatter_from_root(
         raise RuntimeError(
             f"scatter failed (rc={p.returncode})\nstdout: {p.stdout}\nstderr: {p.stderr}"
         )
-    else:
+    elif logger:
         logger.debug(p.stdout)
 
     return p
+
+
+def _scatter_command(
+    model: str,
+    node_local_cache: str,
+    hosts: List[str],
+    ppn: int,
+    chunk_size: int,
+    mpi_config: Optional["MPIConfig"],
+) -> List[str]:
+    """The MPI command running `_scatter_fn` with ``ppn`` ranks on each of ``hosts`` in order,
+    so rank 0 (the reader) is on ``hosts[0]``."""
+    if mpi_config is None:
+        from ensemble_launcher.config import MPIConfig
+
+        mpi_config = MPIConfig()
+    cfg = mpi_config
+    if cfg.hosts_flag is None:
+        raise ValueError(f"{cfg.launcher} takes no host list (hosts_flag is None)")
+    cmd = [cfg.launcher, cfg.nprocesses_flag, str(len(hosts) * ppn)]
+    if cfg.processes_per_node_flag:
+        cmd += [cfg.processes_per_node_flag, str(ppn)]
+    cmd += [cfg.hosts_flag, ",".join(hosts)]
+    cmd += [
+        sys.executable,
+        "-c",
+        "from ensemble_launcher.inference.copy_model import _scatter_fn; "
+        f"_scatter_fn({node_local_cache!r}, {model!r}, {chunk_size!r}, {ppn!r})",
+    ]
+    return cmd
+
+
+async def ascatter_to_hosts(
+    model: str,
+    node_local_cache: str,
+    source_host: str,
+    hosts: List[str],
+    *,
+    mpi_config: Optional["MPIConfig"] = None,
+    ppn: int = 1,
+    chunk_size: int = 100 * 1024 * 1024,
+    logger: Optional[Logger] = None,
+) -> None:
+    """Copy ``{node_local_cache}/hub/models--{model}`` from ``source_host``'s local disk to the
+    same path on each of ``hosts``, in one MPI job (rank 0 on ``source_host`` reads; one rank
+    group per other host writes). Async, so the caller's loop keeps running; cancelling it
+    kills the job. Raises RuntimeError if the job fails."""
+    targets = [h for h in dict.fromkeys(hosts) if h != source_host]
+    if not targets:
+        return
+    cmd = _scatter_command(
+        model, node_local_cache, [source_host, *targets], ppn, chunk_size, mpi_config
+    )
+    if logger:
+        logger.info(f"Scattering {model} from {source_host} to {targets}: {' '.join(cmd)}")
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        stdout, stderr = await proc.communicate()
+    finally:
+        if proc.returncode is None:  # cancelled: don't leave the job running
+            proc.kill()
+            await proc.wait()
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"scatter to {targets} failed (rc={proc.returncode})\n"
+            f"stdout: {_tail(stdout.decode(errors='replace'))}\n"
+            f"stderr: {_tail(stderr.decode(errors='replace'))}"
+        )
+    if logger:
+        logger.debug(stdout.decode(errors="replace"))

@@ -540,13 +540,38 @@ exported), which each side owns:
   calls). Any request (method, path, query, headers, body) goes to a ready child in
   one `_use_slot()` held until the response is fully streamed back, so HTTP requests are
   the load and `mode="load"` scales on them. Unreachable child: 502, no retry (may not be
-  idempotent). Child addresses come from `_on_member_ready` (`get_address`). The pool's
+  idempotent). Child addresses come from `_on_member_ready`. The pool's
   `get_address` is the router; `call_all("get_address")` gives the servers. `stop` closes
   the router first (in-flight requests get `child_stop_timeout`), then the base stop;
   `on_stop` closes it too (orphaned pool); `AppRunner(shutdown_timeout=child_stop_timeout)` bounds the wait. A `port` in the children's `server_args` is
   dropped: `OnlineVLLMInference` takes a free port (8001-9000) when none is given, and
   runs `vllm serve` from `inference/serve_vllm.sh` in a subprocess (waits for `/health`;
   the actor stops if the server dies).
+- **Servers start on an action, so the pool can stage weights first.**
+  `OnlineVLLMInference(autostart=True)` starts its server in `on_start` (standalone use);
+  with `autostart=False` it waits for `start_server(cache_dir=None)` (idempotent; the slow
+  `_setup_env` runs in a thread so heartbeats keep going; `max_workers=4` so `get_address`
+  / `stop` don't queue behind it). `get_host` gives the MPI host name. `OnlineVLLMPool`
+  asserts `model` and `cache_dir` in `actor_kwargs`, always passes `autostart=False` (its
+  children follow that contract: `start_server`, `get_host`, `get_address`), and its
+  `_on_member_ready` does the whole setup -- no separate "alive" hook: the base pool
+  already gives alive (handle ready) -> `_on_member_ready` -> slots. With `stage_weights`
+  (default; False: just `start_server()` from the shared `cache_dir`): at start the pool copies `cache_dir` to
+  `node_local_cache` on its own node (`copy_model.sync_to_root`, `sync_tool` rsync by
+  default or dsync), while the first children launch; per child: `get_host` ->
+  `_stage(host)` -> `start_server(cache_dir=node_local_cache)`. `_stage` keeps **one
+  future per host** (`_host_copies`, made when first queued: pending while waiting or
+  copying, done when copied), so a host is copied to once however many children it
+  runs; one long-lived `_stage_loop` takes a host off `_stage_queue` plus every other
+  queued one and copies to all of them in one MPI job (`copy_model.ascatter_to_hosts`:
+  `--hosts source,targets`, so rank 0, the reader, is the pool's node; async, killed on
+  cancel). A failed copy is not a failed child: it starts from the shared `cache_dir`,
+  and the host's future is dropped so a later child retries. The two copy steps are
+  `_copy_to_pool` / `_scatter(hosts)`, overridden in `tests/vllm_pool_fixtures.py`.
+  Because setup now includes the server start, the pool's `on_start` returns once
+  children are *alive*, before they serve: requests wait for a slot, and tests wait for
+  `ready` in `get_status()`. A real scatter can't be tested on one machine (every rank
+  would read and write one file); `tests/test_copy_model.py` uses a stand-in launcher.
 
 `PolicyEndpoint` resembles a fan-in actor — see the next section for where it differs.
 

@@ -38,12 +38,29 @@ class WorkActor(Actor):
 
 class EchoHTTPActor(Actor):
     """A stand-in for an online inference server: an aiohttp server on 127.0.0.1 that
-    echoes each request as JSON with the actor's name (status 201, header
-    ``x-echo-actor``). ``/stream?n=&delay=`` sends ``n`` lines ``delay`` apart;
-    ``/slow?t=`` answers after ``t`` seconds."""
+    echoes each request as JSON with the actor's name and the ``cache_dir`` it was started
+    with (status 201, header ``x-echo-actor``). ``/stream?n=&delay=`` sends ``n`` lines
+    ``delay`` apart; ``/slow?t=`` answers after ``t`` seconds.
 
-    def __init__(self, name, conn, **kwargs):
+    Same contract as `OnlineVLLMInference`: ``autostart``, ``start_server(cache_dir)``,
+    ``get_host``. ``fake_node_size=k``: ``get_host`` says ``node-{n // k}`` for the pool child
+    ``...-child-{n}`` (k children per pretend node); default the real host name."""
+
+    def __init__(
+        self,
+        name,
+        conn,
+        autostart=True,
+        model=None,
+        cache_dir=None,
+        fake_node_size=None,
+        **kwargs,
+    ):
         super().__init__(name, conn, run_in_executor=False, **kwargs)
+        self._autostart = autostart
+        self._cache_dir = cache_dir
+        self._started_with = None  # the cache_dir `start_server` used
+        self._fake_node_size = fake_node_size
         self._port = None
         self._runner = None
 
@@ -70,12 +87,21 @@ class EchoHTTPActor(Actor):
             "query": request.query_string,
             "headers": {k.lower(): v for k, v in request.headers.items()},
             "body": (await request.read()).decode(),
+            "cache_dir": self._started_with,
         }
         return web.Response(status=201, text=json.dumps(echo), headers=headers)
 
     async def on_start(self):
+        if self._autostart:
+            await self.start_server()
+
+    @action
+    async def start_server(self, cache_dir=None):
         from aiohttp import web
 
+        if self._runner is not None:
+            return self.get_address()
+        self._started_with = cache_dir or self._cache_dir
         app = web.Application()
         app.router.add_route("*", "/{path:.*}", self._handle)
         self._runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
@@ -85,6 +111,13 @@ class EchoHTTPActor(Actor):
         sock.setblocking(False)
         self._port = sock.getsockname()[1]
         await web.SockSite(self._runner, sock).start()
+        return self.get_address()
+
+    @action
+    def get_host(self):
+        if self._fake_node_size is None:
+            return socket.gethostname()
+        return f"node-{int(self._name.rsplit('-', 1)[-1]) // self._fake_node_size}"
 
     async def _stop_http(self):
         runner, self._runner = self._runner, None

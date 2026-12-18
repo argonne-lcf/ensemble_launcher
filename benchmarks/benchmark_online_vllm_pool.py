@@ -161,7 +161,8 @@ async def bench(args, ckpt_dir):
         name="router-pool",
         conn=client,
         actor_class=EchoServer,
-        actor_kwargs={},
+        actor_kwargs={"model": "echo", "cache_dir": "/unused"},
+        stage_weights=False,  # echo servers: no weights to copy
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir=ckpt_dir,
         router_host="127.0.0.1",
@@ -179,6 +180,9 @@ async def bench(args, ckpt_dir):
     try:
         await asyncio.wait_for(handle.wait_actor_ready(), timeout=120.0)
         router = await handle.get_address()
+        # The pool is up once its children are alive; their servers start right after.
+        while len((await handle.get_status())["ready"]) < args.actors:
+            await asyncio.sleep(0.1)
         children = list((await handle.call_all("get_address")).values())
         print(f"router {router}, children {children}")
         print(f"latency n={args.nlat}, throughput n={args.ntasks} window={args.window}\n")

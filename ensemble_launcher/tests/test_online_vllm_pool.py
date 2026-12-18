@@ -1,4 +1,5 @@
-"""OnlineVLLMPool's router, with EchoHTTPActor standing in for vLLM servers (no GPU)."""
+"""OnlineVLLMPool's router and weight staging, with EchoHTTPActor standing in for vLLM
+servers (no GPU) and StagingPoolForTest recording the copies (no rsync, no MPI)."""
 
 import asyncio
 import json
@@ -16,6 +17,10 @@ from ensemble_launcher.orchestrator import ClusterClient
 
 aiohttp = pytest.importorskip("aiohttp")  # the `inference` extra
 URL = pytest.importorskip("yarl").URL
+StagingPoolForTest = pytest.importorskip("vllm_pool_fixtures").StagingPoolForTest
+
+SHARED = "/shared/hf_cache"  # the children's own cache_dir (never read: echo servers)
+LOCAL = "/tmp/el_test_model_cache"  # where staging puts the weights
 
 pytestmark = pytest.mark.core
 
@@ -27,13 +32,22 @@ def _pipe(name):
     return server, client, f"{name}:{secret}"
 
 
-async def _start_router_pool(name, ckpt_dir, autoscale=None, **pool_kwargs):
+async def _start_router_pool(
+    name,
+    ckpt_dir,
+    autoscale=None,
+    pool_class=OnlineVLLMPool,
+    actor_kwargs=None,
+    stage_weights=False,  # router tests: no weights to copy
+    **pool_kwargs,
+):
     server, client, pool_id = _pipe(name)
-    pool = OnlineVLLMPool(
+    pool = pool_class(
         name=name,
         conn=client,
         actor_class=EchoHTTPActor,
-        actor_kwargs={},
+        actor_kwargs=actor_kwargs or {"model": "org/m", "cache_dir": SHARED},
+        stage_weights=stage_weights,
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir=ckpt_dir,
         autoscale=autoscale,
@@ -43,9 +57,7 @@ async def _start_router_pool(name, ckpt_dir, autoscale=None, **pool_kwargs):
     cluster_client = ClusterClient(node_id="test", checkpoint_dir=ckpt_dir)
     cluster_client.start()
     cluster_client.submit(pool.create_task(task_id=f"{name}-task", nnodes=1, ppn=1))
-    handle = OnlineVLLMPool.create_handle(
-        server, default_actor_id=pool_id, actor_class=EchoHTTPActor
-    )
+    handle = pool_class.create_handle(server, default_actor_id=pool_id, actor_class=EchoHTTPActor)
     await handle.open()
     await asyncio.wait_for(handle.wait_actor_ready(), timeout=60.0)
     address = await asyncio.wait_for(handle.get_address(), timeout=10.0)
@@ -87,7 +99,20 @@ def test_construction():
             task_kwargs={"nnodes": 1, "ppn": 1},
             checkpoint_dir="/tmp/x",
         )
-    actor_kwargs = {"model": "m", "server_args": {"port": 9000, "tensor_parallel_size": 2}}
+    with pytest.raises(AssertionError, match="cache_dir"):
+        OnlineVLLMPool(
+            name="rp_construct",
+            conn=client,
+            actor_kwargs={"model": "m"},
+            task_kwargs={"nnodes": 1, "ppn": 1},
+            checkpoint_dir="/tmp/x",
+        )
+    actor_kwargs = {
+        "model": "m",
+        "cache_dir": SHARED,
+        "autostart": True,
+        "server_args": {"port": 9000, "tensor_parallel_size": 2},
+    }
     with pytest.warns(UserWarning, match="port 9000 is ignored"):
         pool = OnlineVLLMPool(
             name="rp_construct",
@@ -98,6 +123,16 @@ def test_construction():
         )
     assert pool._actor_kwargs["server_args"] == {"tensor_parallel_size": 2}
     assert actor_kwargs["server_args"]["port"] == 9000  # the caller's dict is untouched
+    assert pool._actor_kwargs["autostart"] is False  # the pool starts the servers
+    with pytest.raises(ValueError, match="sync tool"):
+        OnlineVLLMPool(
+            name="rp_construct",
+            conn=client,
+            actor_kwargs=actor_kwargs,
+            task_kwargs={"nnodes": 1, "ppn": 1},
+            checkpoint_dir="/tmp/x",
+            sync_tool="scp",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +183,7 @@ async def test_forwards_streams_and_addresses():
             assert times[0] < 1.0 < times[-1], times
 
         # The pool's get_address is the router; call_all reaches every server.
+        await _wait_all_ready(handle, 2)
         addresses = await asyncio.wait_for(handle.call_all("get_address"), timeout=10.0)
         assert len(addresses) == 2 and len(set(addresses.values())) == 2
         assert url.removeprefix("http://") not in addresses.values()
@@ -165,6 +201,7 @@ async def test_requests_drive_autoscaling():
     )
     handle, cc, url = await _start_router_pool("rp_scale", ckpt_dir, autoscale=autoscale)
     try:
+        await _wait_all_ready(handle, 1)
         assert await _ready_count(handle) == 1
         async with _session(60.0) as http:
 
@@ -190,6 +227,7 @@ async def test_upstream_down_is_502_and_stop_closes_router():
     )
     stopped = False
     try:
+        await _wait_all_ready(handle, 2)
         await asyncio.wait_for(handle.drop_http(), timeout=10.0)  # one child's server only
         statuses = []
         async with _session(30.0) as http:
@@ -213,3 +251,110 @@ async def test_upstream_down_is_502_and_stop_closes_router():
         cc.teardown()
         process.terminate()
         process.join(timeout=10.0)
+
+
+# ---------------------------------------------------------------------------
+# Weight staging (StagingPoolForTest: copies recorded, not run)
+# ---------------------------------------------------------------------------
+
+
+async def _start_staging_pool(name, ckpt_dir, n, fake_node_size=None, **pool_kwargs):
+    actor_kwargs = {"model": "org/m", "cache_dir": SHARED}
+    if fake_node_size is not None:
+        actor_kwargs["fake_node_size"] = fake_node_size
+    return await _start_router_pool(
+        name,
+        ckpt_dir,
+        autoscale=AutoscaleConfig(min_actors=n, max_actors=n),
+        pool_class=StagingPoolForTest,
+        actor_kwargs=actor_kwargs,
+        node_local_cache=LOCAL,
+        **{"stage_weights": True, **pool_kwargs},
+    )
+
+
+async def _cache_dirs_served(url, n):
+    """The cache_dir each server that answers was started with, by actor."""
+    seen = {}
+    async with _session(30.0) as http:
+        for _ in range(8 * n):
+            async with http.get(f"{url}/v1/models") as r:
+                echo = await r.json(content_type=None)
+            seen[echo["actor"]] = echo["cache_dir"]
+    return seen
+
+
+async def _wait_all_ready(handle, n, timeout=60.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while await _ready_count(handle) < n:
+        assert asyncio.get_running_loop().time() < deadline, "children never got ready"
+        await asyncio.sleep(0.2)
+
+
+@pytest.mark.asyncio
+async def test_staging_copies_once_per_node_then_starts_from_it():
+    """Four children on two pretend nodes: the pool copies to its own node once, each node
+    gets one copy (children arriving together share it), and every server starts from the
+    node-local copy."""
+    ckpt_dir = _ckpt()
+    process = _start_cluster(ckpt_dir)
+    handle, cc, url = await _start_staging_pool("rp_stage", ckpt_dir, 4, fake_node_size=2)
+    try:
+        await _wait_all_ready(handle, 4)
+        log = await asyncio.wait_for(handle.staging_log(), timeout=10.0)
+        assert log[0] == ("pool_copy",) and log.count(("pool_copy",)) == 1
+        served = await _cache_dirs_served(url, 4)
+        assert len(served) == 4 and set(served.values()) == {LOCAL}, served
+        nodes = {f"node-{int(name.rsplit('-', 1)[-1]) // 2}" for name in served}
+        copied = [h for entry in log[1:] for h in entry[1]]
+        assert sorted(copied) == sorted(nodes), f"each node copied to exactly once: {log}"
+        assert len(log) - 1 <= len(nodes)  # batched: never more jobs than nodes
+    finally:
+        await _stop(handle, cc, process)
+
+
+@pytest.mark.asyncio
+async def test_staging_on_the_pools_own_node_needs_no_scatter():
+    ckpt_dir = _ckpt()
+    process = _start_cluster(ckpt_dir)
+    handle, cc, url = await _start_staging_pool("rp_stage_local", ckpt_dir, 2)
+    try:
+        await _wait_all_ready(handle, 2)
+        assert await asyncio.wait_for(handle.staging_log(), timeout=10.0) == [("pool_copy",)]
+        assert set((await _cache_dirs_served(url, 2)).values()) == {LOCAL}
+    finally:
+        await _stop(handle, cc, process)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["fail_scatter", "fail_pool_copy"])
+async def test_failed_copy_falls_back_to_the_shared_cache(failure):
+    ckpt_dir = _ckpt()
+    process = _start_cluster(ckpt_dir)
+    handle, cc, url = await _start_staging_pool(
+        f"rp_{failure}", ckpt_dir, 2, fake_node_size=1, **{failure: True}
+    )
+    try:
+        await _wait_all_ready(handle, 2)
+        served = await _cache_dirs_served(url, 2)
+        assert len(served) == 2 and set(served.values()) == {SHARED}, served
+        log = await asyncio.wait_for(handle.staging_log(), timeout=10.0)
+        if failure == "fail_pool_copy":
+            assert log == [("pool_copy",)]  # nothing to copy from: no scatter tried
+    finally:
+        await _stop(handle, cc, process)
+
+
+@pytest.mark.asyncio
+async def test_stage_weights_off_still_starts_servers():
+    ckpt_dir = _ckpt()
+    process = _start_cluster(ckpt_dir)
+    handle, cc, url = await _start_staging_pool(
+        "rp_nostage", ckpt_dir, 2, fake_node_size=1, stage_weights=False
+    )
+    try:
+        await _wait_all_ready(handle, 2)
+        assert await asyncio.wait_for(handle.staging_log(), timeout=10.0) == []
+        assert set((await _cache_dirs_served(url, 2)).values()) == {SHARED}
+    finally:
+        await _stop(handle, cc, process)

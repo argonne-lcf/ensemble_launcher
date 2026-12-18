@@ -292,6 +292,9 @@ class ActorPool(Actor):
         try:
             await self._on_member_ready(m)
         except Exception as e:
+            if m.state is not MemberState.STARTING:  # retired or removed meanwhile
+                self.logger.info(f"{m.name}: setup ended ({e!r}); it is leaving the pool")
+                return
             self.logger.error(f"{m.name}: setup after ready failed: {e!r}; retiring it")
             self._last_launch_failure = asyncio.get_running_loop().time()
             m.state = MemberState.RETIRING

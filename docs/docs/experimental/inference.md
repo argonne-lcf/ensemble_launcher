@@ -104,14 +104,22 @@ client = OpenAIInference(
 
 ## Model Distribution
 
-The `copy_model` module provides helpers for distributing HuggingFace model weights across nodes:
+The `copy_model` module copies HuggingFace model weights (`{cache}/hub/models--{org}--{name}`)
+to node-local disk:
 
 ```python
 from ensemble_launcher.inference import copy_model
 
-# Distribute model from rank 0 to all other ranks
-copy_model.distribute_model(model_path, cache_dir)
+# Shared filesystem -> this node's /tmp (rsync by default; tool="dsync" uses mpiFileUtils),
+# then this node -> every node of the job, with one MPI broadcast.
+copy_model.distribute_model(model, cache_dir, nnodes)
+
+# This node's copy -> named hosts (async; rank 0 runs on source_host).
+await copy_model.ascatter_to_hosts(model, "/tmp/model_cache", source_host, ["x1", "x2"])
 ```
+
+`OnlineVLLMPool` does this for you: it copies the model to its own node once, then to each new
+server's node before starting the server there (`stage_weights=True`, the default).
 
 ## Launcher Config for Inference
 

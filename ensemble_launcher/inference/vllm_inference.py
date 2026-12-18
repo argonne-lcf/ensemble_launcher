@@ -322,13 +322,16 @@ class _VLLMOnlineMixin:
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         server_args: Optional[Dict] = None,
+        autostart: bool = True,
     ):
         if server_args is None:
             server_args = {}
         self.model = model
         self.cache_dir = cache_dir
+        self._autostart = autostart
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._proc_watch: Optional[asyncio.Task] = None
+        self._start_lock: Optional[asyncio.Lock] = None  # made on the actor's loop
         self._use_cached_modelinfo = use_cached_modelinfo
         self._model_info_cache = model_info_cache
         self.server_args = server_args
@@ -349,27 +352,7 @@ class _VLLMOnlineMixin:
         if self.logger is None:
             self.logger = setup_logger(name=self._name)
         self.logger.info(f" Running on host {socket.gethostname()}")
-        try:
-            snapshots = _setup_env(
-                self._name,
-                self.logger,
-                self.model,
-                self.cache_dir,
-                self._use_cached_modelinfo,
-                self._model_info_cache,
-            )
-        except Exception as e:
-            self.logger.error(f"Setting env failed with error {e}")
-            raise e
-
-        self.logger.info("Successfully setup env")
-
-        if len(snapshots) == 0:
-            self.logger.error("No model snapshots found.")
-            raise FileNotFoundError
-        else:
-            self.logger.info(f"Using model snapshot: {snapshots[0]}")
-
+        self._start_lock = asyncio.Lock()
         self._hostname = self.server_args.get(
             "host", get_hsn_ip_cli() or socket.gethostbyname(socket.gethostname())
         )
@@ -379,37 +362,71 @@ class _VLLMOnlineMixin:
             raise RuntimeError(f"no free port in 8001-9000 on {self._hostname}")
         self.server_args["host"] = self._hostname
         self.server_args["port"] = self.port
+        if self._autostart:
+            await self.start_server()
 
-        # The server inherits the environment `_setup_env` set up (model-info cache, ports,
-        # vLLM's log config).
-        cmd = self._serve_command(snapshots[0])
-        log_dir = get_log_dir("vllm")
-        os.makedirs(log_dir, exist_ok=True)
-        log_path = os.path.join(log_dir, f"vllm_{self._name}.server.log")
-        self.logger.info(f"Starting vLLM server: {' '.join(cmd)} (output: {log_path})")
-        with open(log_path, "ab") as log:
-            self._proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=log, stderr=asyncio.subprocess.STDOUT, start_new_session=True
-            )
+    @action
+    async def start_server(self, cache_dir: Optional[str] = None) -> str:
+        """Start the vLLM server (``vllm serve`` in a subprocess) and wait until it answers
+        ``/health``; returns its address. ``cache_dir`` overrides where the model snapshot is
+        read from (e.g. a node-local copy). Starting a running server returns its address."""
+        async with self._start_lock:
+            if self._proc is not None and self._proc.returncode is None:
+                return self.get_address()
+            cache_dir = cache_dir or self.cache_dir
+            # In a thread: `_setup_env` blocks (it waits for the model-info cache build), and
+            # as an action it would stop this actor's heartbeats meanwhile.
+            try:
+                snapshots = await asyncio.to_thread(
+                    _setup_env,
+                    self._name,
+                    self.logger,
+                    self.model,
+                    cache_dir,
+                    self._use_cached_modelinfo,
+                    self._model_info_cache,
+                )
+            except Exception as e:
+                self.logger.error(f"Setting env failed with error {e}")
+                raise
+            self.logger.info(f"Using model snapshot: {snapshots[0]}")
 
-        health_url = f"http://{self._hostname}:{self.port}/health"
-        wait_exit = asyncio.ensure_future(self._proc.wait())
-        try:
-            while not await asyncio.to_thread(_is_healthy, health_url):
-                done, _ = await asyncio.wait({wait_exit}, timeout=1.0)
-                if done:
-                    raise RuntimeError(
-                        f"vLLM server exited with code {self._proc.returncode} before it was "
-                        f"ready; last output:\n{_log_tail(log_path)}"
-                    )
-        except BaseException:
+            # The server inherits the environment `_setup_env` set up (model-info cache,
+            # ports, vLLM's log config).
+            cmd = self._serve_command(snapshots[0])
+            log_dir = get_log_dir("vllm")
+            os.makedirs(log_dir, exist_ok=True)
+            log_path = os.path.join(log_dir, f"vllm_{self._name}.server.log")
+            self.logger.info(f"Starting vLLM server: {' '.join(cmd)} (output: {log_path})")
+            with open(log_path, "ab") as log:
+                self._proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=log, stderr=asyncio.subprocess.STDOUT, start_new_session=True
+                )
+
+            health_url = f"http://{self._hostname}:{self.port}/health"
+            wait_exit = asyncio.ensure_future(self._proc.wait())
+            try:
+                while not await asyncio.to_thread(_is_healthy, health_url):
+                    done, _ = await asyncio.wait({wait_exit}, timeout=1.0)
+                    if done:
+                        raise RuntimeError(
+                            f"vLLM server exited with code {self._proc.returncode} before it "
+                            f"was ready; last output:\n{_log_tail(log_path)}"
+                        )
+            except BaseException:  # failed, or cancelled (e.g. a stop): no half-started server
+                wait_exit.cancel()
+                await self._kill_server()
+                raise
             wait_exit.cancel()
-            await self._kill_server()
-            raise
-        wait_exit.cancel()
 
-        self._proc_watch = asyncio.create_task(self._watch_server(log_path))
-        self.logger.info(f"vLLM server ready at {self._hostname}:{self.port}")
+            self._proc_watch = asyncio.create_task(self._watch_server(log_path))
+            self.logger.info(f"vLLM server ready at {self.get_address()}")
+            return self.get_address()
+
+    @action
+    def get_host(self) -> str:
+        """This actor's host name (what an MPI launcher's host list takes)."""
+        return socket.gethostname()
 
     async def _watch_server(self, log_path: str):
         """The server died on its own: stop the actor, so its callers see it lost."""
@@ -455,7 +472,11 @@ class _VLLMOnlineMixin:
 class OnlineVLLMInference(_VLLMOnlineMixin, Actor):
     """A vLLM OpenAI-compatible server (``vllm serve`` in a subprocess) run by the actor.
     ``conn``: any connection. ``server_args`` are ``vllm serve`` flags; without ``port`` the
-    server takes a free port in 8001-9000 (`get_address` reports it)."""
+    server takes a free port in 8001-9000 (`get_address` reports it).
+
+    ``autostart=True``: the server starts with the actor. With ``autostart=False`` it starts on
+    the `start_server` action, which can read the model from another ``cache_dir`` (e.g. a
+    node-local copy, as `OnlineVLLMPool` does after copying the weights to this node)."""
 
     def __init__(
         self,
@@ -466,17 +487,20 @@ class OnlineVLLMInference(_VLLMOnlineMixin, Actor):
         server_args: Optional[Dict] = None,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
+        autostart: bool = True,
         **kwargs,
     ):
         if server_args is None:
             server_args = {}
-        Actor.__init__(self, name, conn, max_workers=1, run_in_executor=False, **kwargs)
+        # 4 workers: `get_address` / `stop` must not wait behind a minutes-long `start_server`.
+        Actor.__init__(self, name, conn, max_workers=4, run_in_executor=False, **kwargs)
         self._init_vllm_online(
             model,
             cache_dir,
             use_cached_modelinfo=use_cached_modelinfo,
             model_info_cache=model_info_cache,
             server_args=server_args,
+            autostart=autostart,
         )
 
 
