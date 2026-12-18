@@ -35,7 +35,7 @@ dependencies = [
 [project.optional-dependencies]
 hpc = ["mpi4py"]
 mcp = ["mcp", "paramiko"]
-inference = ["vllm", "uvloop", "uvicorn", "fastapi"]
+inference = ["vllm", "uvloop", "uvicorn", "fastapi", "aiohttp"]
 docs = ["mkdocs-material"]
 profiling = ["py-spy"]
 mailbox = ["redis>=5"]

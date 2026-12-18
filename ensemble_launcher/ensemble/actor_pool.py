@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import enum
 import math
 import secrets
@@ -26,8 +27,8 @@ class AutoscaleConfig:
     It checks every ``scale_interval``, and a failed launch holds further launches back for
     ``launch_retry_delay``.
 
-    ``mode="manual"``: for actors whose work does not pass through the pool (e.g. online
-    inference servers that clients reach over HTTP). No scaling loop: the pool starts with
+    ``mode="manual"``: for actors whose work bypasses the pool (e.g. servers that clients
+    reach directly; `OnlineVLLMPool` routes HTTP through the pool instead). No scaling loop: the pool starts with
     ``min_actors`` and changes size only by `ActorPool.add_actors` / `remove_actors`. A lost
     actor is dropped, not replaced.
     """
@@ -273,11 +274,7 @@ class ActorPool(Actor):
             pass  # never became ready: `lost` below returns at once
         else:
             if m.state is MemberState.STARTING:
-                m.state = MemberState.READY
-                m.idle_since = asyncio.get_running_loop().time()
-                self.logger.info(f"{m.name} ready")
-                for _ in range(self._autoscale.max_inflight_per_actor):
-                    self._free_slots_by_child.put_nowait(m.name)
+                await self._setup_member(m)
         reason = await self._child_handle.lost(m.actor_id)
         if m.state is MemberState.RETIRING:  # we stopped it: not a loss
             self.logger.info(f"{m.name} retired")
@@ -289,9 +286,36 @@ class ActorPool(Actor):
         self._lost[m.name] = reason
         self._remove_member(m)
 
+    async def _setup_member(self, m: Member) -> None:
+        """A child sent its ready signal: run `_on_member_ready`, then give it its call
+        slots. A child whose setup fails is retired and never takes a call."""
+        try:
+            await self._on_member_ready(m)
+        except Exception as e:
+            self.logger.error(f"{m.name}: setup after ready failed: {e!r}; retiring it")
+            self._last_launch_failure = asyncio.get_running_loop().time()
+            m.state = MemberState.RETIRING
+            self._spawn(self._retire_member(m))
+            return
+        if m.state is not MemberState.STARTING:  # retired or removed meanwhile
+            return
+        m.state = MemberState.READY
+        m.idle_since = asyncio.get_running_loop().time()
+        self.logger.info(f"{m.name} ready")
+        for _ in range(self._autoscale.max_inflight_per_actor):
+            self._free_slots_by_child.put_nowait(m.name)
+
+    async def _on_member_ready(self, m: Member) -> None:
+        """Hook: a child is up, before it gets call slots (e.g. learn its address).
+        Raising retires it."""
+
+    def _on_member_removed(self, m: Member) -> None:
+        """Hook: a child left the pool (retired or lost)."""
+
     def _remove_member(self, m: Member) -> None:
         if self._members.pop(m.name, None) is None:
             return
+        self._on_member_removed(m)
         if m.watcher is not None and m.watcher is not asyncio.current_task():
             m.watcher.cancel()
         self._child_handle.forget(m.actor_id)
@@ -326,20 +350,26 @@ class ActorPool(Actor):
             if self._is_ready(name):  # else its child left: skip the stale slot
                 return self._members[name]
 
-    async def _call_member(self, m: Member, action_name: str, args, kwargs):
-        """One call on ``m`` in one of its slots, given back after. Counted in ``inflight``:
-        a busy child is never retired."""
-        m.inflight += 1
+    @contextlib.asynccontextmanager
+    async def _use_slot(self):
+        """Hold one free call slot for the block; yields its child. Counted as load
+        (``_calls``) while waiting and running, and in the child's ``inflight`` while
+        running (a busy child is never retired). The slot goes back when the block ends,
+        if the child is still ready."""
+        self._calls += 1
         try:
-            return await self._child_handle.call_action(
-                action_name, args, kwargs, actor_id=m.actor_id
-            )
+            m = await self._acquire_slot()
+            m.inflight += 1
+            try:
+                yield m
+            finally:
+                m.inflight -= 1
+                if m.inflight == 0:
+                    m.idle_since = asyncio.get_running_loop().time()
+                if self._is_ready(m.name):
+                    self._free_slots_by_child.put_nowait(m.name)
         finally:
-            m.inflight -= 1
-            if m.inflight == 0:
-                m.idle_since = asyncio.get_running_loop().time()
-            if self._is_ready(m.name):
-                self._free_slots_by_child.put_nowait(m.name)
+            self._calls -= 1
 
     async def _invoke(self, peer: str, req_id: str, msg):
         """Actions the pool has run here; the wrapped actor's go to a child (outside the
@@ -350,15 +380,14 @@ class ActorPool(Actor):
             or action_name not in self._actor_class.__actions__
         ):
             return await super()._invoke(peer, req_id, msg)
-        self._calls += 1
         try:
-            m = await self._acquire_slot()
-            result = await self._call_member(m, action_name, args or (), kwargs)
+            async with self._use_slot() as m:
+                result = await self._child_handle.call_action(
+                    action_name, args or (), kwargs, actor_id=m.actor_id
+                )
         except ActorCallError as e:
             self._reply(peer, action_name, e.info, req_id, False)
             return
-        finally:
-            self._calls -= 1
         self._reply(peer, action_name, result, req_id, True)
 
     # ------------------------------------------------------------------ #

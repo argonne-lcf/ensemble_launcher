@@ -373,7 +373,10 @@ class _VLLMOnlineMixin:
         self._hostname = self.server_args.get(
             "host", get_hsn_ip_cli() or socket.gethostbyname(socket.gethostname())
         )
-        self.port = self.server_args.get("port", 8001)
+        # No port given: a free one on this host (children of a pool may share a node).
+        self.port = self.server_args.get("port") or find_free_port((8001, 9000), self._hostname)
+        if self.port is None:
+            raise RuntimeError(f"no free port in 8001-9000 on {self._hostname}")
         self.server_args["host"] = self._hostname
         self.server_args["port"] = self.port
 
@@ -450,7 +453,9 @@ class _VLLMOnlineMixin:
 
 
 class OnlineVLLMInference(_VLLMOnlineMixin, Actor):
-    """A vLLM OpenAI-compatible server run by the actor. ``conn``: any connection."""
+    """A vLLM OpenAI-compatible server (``vllm serve`` in a subprocess) run by the actor.
+    ``conn``: any connection. ``server_args`` are ``vllm serve`` flags; without ``port`` the
+    server takes a free port in 8001-9000 (`get_address` reports it)."""
 
     def __init__(
         self,

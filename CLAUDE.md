@@ -513,8 +513,8 @@ exported), which each side owns:
   slots. `autoscale=AutoscaleConfig(min_actors, max_actors, max_inflight_per_actor,
   idle_timeout, ...)` sizes it by load (calls running + waiting), checked every
   `scale_interval`, starting from `min_actors` (default config: one actor; fixed size n is
-  `min_actors=max_actors=n`). `mode="manual"` (online inference:
-  requests don't pass through the pool) has no scaling loop: the pool starts with
+  `min_actors=max_actors=n`). `mode="manual"` (for actors whose work bypasses the
+  pool) has no scaling loop: the pool starts with
   `min_actors` and changes size only by the `add_actors(n)` / `remove_actors(n)` actions;
   a lost actor is dropped, not replaced. `get_status()` lists the actors by name (`ready` / `starting` / `retiring`) and every
   actor `lost` since the start, with why (retired ones are not lost); `add_actors` /
@@ -526,6 +526,27 @@ exported), which each side owns:
   `child_ready_timeout`. Only the last two are recorded in `get_status()["lost"]`.
   Note: a child that kills its own process breaks the worker's `ProcessPoolExecutor`, which
   then kills every pool process (the ActorPool's included).
+  Slot bookkeeping is one context manager, `_use_slot()` (counts `_calls` while waiting
+  and running, the child's `inflight` while running, gives the slot back); subclasses
+  route their own work through it. Hooks: `_on_member_ready(m)` runs after a child's
+  ready signal and *before* it gets slots (raising retires it), `_on_member_removed(m)`
+  when it leaves.
+- `OnlineVLLMPool` (`inference/online_vllm_pool.py`) is an `ActorPool` of servers
+  (default `OnlineVLLMInference`; any class with a `get_address` action) behind one HTTP
+  router: aiohttp server and client on the pool's loop (one shared `ClientSession`, no
+  connection cap, bodies passed through undecoded; request bodies up to 1 GiB). httpx was
+  ~10x slower and degraded as more requests were in flight (296 req/s at 128 vs ~5k for
+  aiohttp; `benchmarks/benchmark_online_vllm_pool.py` measures the router against direct
+  calls). Any request (method, path, query, headers, body) goes to a ready child in
+  one `_use_slot()` held until the response is fully streamed back, so HTTP requests are
+  the load and `mode="load"` scales on them. Unreachable child: 502, no retry (may not be
+  idempotent). Child addresses come from `_on_member_ready` (`get_address`). The pool's
+  `get_address` is the router; `call_all("get_address")` gives the servers. `stop` closes
+  the router first (in-flight requests get `child_stop_timeout`), then the base stop;
+  `on_stop` closes it too (orphaned pool); `AppRunner(shutdown_timeout=child_stop_timeout)` bounds the wait. A `port` in the children's `server_args` is
+  dropped: `OnlineVLLMInference` takes a free port (8001-9000) when none is given, and
+  runs `vllm serve` from `inference/serve_vllm.sh` in a subprocess (waits for `/health`;
+  the actor stops if the server dies).
 
 `PolicyEndpoint` resembles a fan-in actor — see the next section for where it differs.
 
