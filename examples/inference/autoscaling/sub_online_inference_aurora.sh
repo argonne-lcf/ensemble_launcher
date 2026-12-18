@@ -6,8 +6,12 @@
 #PBS -A <project_name>
 #PBS -l filesystems=home:flare
 #PBS -j oe
-# OnlineVLLMPool autoscaling with vLLM servers behind the pool's router (online_inference.py),
-# run twice: weights staged to each server's node by the pool, then read from Lustre.
+# OnlineVLLMPool autoscaling with vLLM servers behind the pool's router (online_inference.py).
+# One mode per job: STAGE_WEIGHTS=1 (default; the pool copies the weights to each server's
+# node) or 0 (every server reads Lustre). To compare them, submit separate jobs, e.g.
+#   qsub -v STAGE_WEIGHTS=0 sub_online_inference_aurora.sh
+#   qsub -v STAGE_WEIGHTS=1 sub_online_inference_aurora.sh
+# not both in one job: the first run warms the Lustre client cache for the second.
 # Submit from the directory that holds venv/ and online_inference.py; results land in
 # results_<job>_{staged,lustre}.
 cd $PBS_O_WORKDIR
@@ -50,13 +54,9 @@ export TRANSFORMERS_OFFLINE=1
 export ZE_FLAT_DEVICE_HIERARCHY=FLAT
 
 source ${PWD}/venv/bin/activate
-JOB=${PBS_JOBID%%.*}
+export STAGE_WEIGHTS=${STAGE_WEIGHTS:-1}
+[[ "$STAGE_WEIGHTS" == 1 ]] && MODE=staged || MODE=lustre
+export OUTPUT_DIR=${PBS_O_WORKDIR}/results_${PBS_JOBID%%.*}_${MODE}
 
-echo "=== stage_weights=1 ==="
-STAGE_WEIGHTS=1 OUTPUT_DIR=${PBS_O_WORKDIR}/results_${JOB}_staged python online_inference.py
-
-# Drop the staged copies, so the second run really reads Lustre
-mpiexec -np "${NODES}" -ppn 1 rm -rf ${NODE_LOCAL_CACHE}
-
-echo "=== stage_weights=0 ==="
-STAGE_WEIGHTS=0 OUTPUT_DIR=${PBS_O_WORKDIR}/results_${JOB}_lustre python online_inference.py
+echo "=== stage_weights=${STAGE_WEIGHTS} ==="
+python online_inference.py
