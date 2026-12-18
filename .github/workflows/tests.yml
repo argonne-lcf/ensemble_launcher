@@ -65,3 +65,31 @@ jobs:
         env:
           EL_TEST_COMM_IO_PROCESS: ${{ matrix.comm-io-process }}
         run: pytest -m core --timeout=300 -v --tb=short -W ignore::pytest.PytestUnraisableExceptionWarning --ignore=test_mcp.py --ignore=test_vllm.py
+
+  # Parsl's EnsembleExecutor (parsl.executors.el) lives in Parsl, so an EL change can break it
+  # without any other test noticing (0.2.0 did). Runs a small Parsl workflow through it, with
+  # the latest Parsl release and this checkout.
+  parsl-tests:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OpenMPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openmpi-bin libopenmpi-dev
+
+      - name: Install package and Parsl
+        run: |
+          pip install -e ".[dev-core]"
+          pip install parsl
+
+      - name: Run Parsl tests
+        working-directory: ensemble_launcher/tests
+        timeout-minutes: 15
+        run: pytest -m parsl --timeout=300 -v --tb=short -W ignore::pytest.PytestUnraisableExceptionWarning test_parsl.py

@@ -1,7 +1,26 @@
+import functools
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
+import cloudpickle
+
 logger = logging.getLogger(__name__)
+
+
+def _call_cloudpickled(blob: bytes, *args, **kwargs):
+    return cloudpickle.loads(blob)(*args, **kwargs)
+
+
+def for_process_pool(fn: Callable, by_value: bool) -> Callable:
+    """``fn`` as a stdlib process pool should send it. The pool pickles with plain pickle,
+    which sends a function by name. A task with ``serialize_executable_by_value`` (the
+    `Task` default; the worker passes it as the executor's ``by_value``) came by value and
+    must go on by value -- a Parsl app, a decorated function, a closure or a client's
+    ``__main__`` function can't be found by name -- so it goes as cloudpickle bytes.
+    Otherwise (``el submit --call``, the master launching child nodes) it goes by name."""
+    if not by_value:
+        return fn
+    return functools.partial(_call_cloudpickled, cloudpickle.dumps(fn))
 
 
 def run_callable_with_affinity(

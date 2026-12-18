@@ -431,3 +431,12 @@ def test_send_give_up_raises_send_failed():
     asyncio.run(c._send([b""], [b"u" * 16], None))
     with pytest.raises(SendFailed):
         fut.result(timeout=0)
+
+
+def test_cluster_client_accepts_deprecated_n_workers(tmp_path):
+    """``n_workers`` (removed in 0.2.0) is accepted with a DeprecationWarning, so callers
+    written for 0.1, such as Parsl's ``EnsembleExecutor``, still start."""
+    missing = str(tmp_path / "no_checkpoints")
+    with pytest.warns(DeprecationWarning, match="n_workers"):
+        with pytest.raises(TimeoutError):
+            ClusterClient(checkpoint_dir=missing, n_workers=4, checkpoint_timeout=0.1)

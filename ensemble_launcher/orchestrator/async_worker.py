@@ -807,6 +807,7 @@ class AsyncWorker(Node):
                             stdout_file=task.stdout_file,
                             stderr_file=task.stderr_file,
                             driver_only=task.driver_only,
+                            by_value=task.serialize_executable_by_value,
                         )
                         self._task_id_to_executor[task_id] = task.executor_name
                     else:
@@ -828,6 +829,7 @@ class AsyncWorker(Node):
                         stdout_file=task.stdout_file,
                         stderr_file=task.stderr_file,
                         driver_only=task.driver_only,
+                        by_value=task.serialize_executable_by_value,
                     )
                     self._task_id_to_executor[task_id] = self._default_executor_name
 

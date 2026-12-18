@@ -17,7 +17,7 @@ from ensemble_launcher.scheduler.resource import (
 )
 from ensemble_launcher.scheduler.resource.node import GpuId
 
-from .utils import executor_registry, run_callable_with_affinity, run_cmd
+from .utils import executor_registry, for_process_pool, run_callable_with_affinity, run_cmd
 
 
 def dummy_task():
@@ -139,7 +139,13 @@ class AsyncProcessPoolExecutor(ProcessPoolExecutor):
 
         if callable(fn):
             future = super().submit(
-                _tracked, run_callable_with_affinity, fn, task_args, task_kwargs, cpu_id, env
+                _tracked,
+                run_callable_with_affinity,
+                for_process_pool(fn, kwargs.get("by_value", False)),
+                task_args,
+                task_kwargs,
+                cpu_id,
+                env,
             )
         elif isinstance(fn, str):
             future = super().submit(
@@ -542,7 +548,14 @@ class AsyncPinnedExecutor:
 
         if callable(fn):
             future = pool.submit(
-                run_callable_with_affinity, *(fn, task_args, task_kwargs, cpu_id, env)
+                run_callable_with_affinity,
+                *(
+                    for_process_pool(fn, kwargs.get("by_value", False)),
+                    task_args,
+                    task_kwargs,
+                    cpu_id,
+                    env,
+                ),
             )
         elif isinstance(fn, str):
             future = pool.submit(

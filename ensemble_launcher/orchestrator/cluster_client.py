@@ -4,6 +4,7 @@ import os
 import secrets
 import threading
 import uuid
+import warnings
 from collections import deque
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import wait as wait_futures
@@ -96,6 +97,7 @@ class ClusterClient:
         task_buffer_size: int = 10000,
         task_flush_interval: float = 0.5,
         io_process: Optional[bool] = None,
+        n_workers: Optional[int] = None,
     ):
         """
         Args:
@@ -119,7 +121,18 @@ class ClusterClient:
             io_process:          Run the connection's IOProcess in its own process. None
                                  (default) follows the cluster's ``comm_io_process``. Only
                                  takes effect when the cluster uses ``req_res``.
+            n_workers:           Deprecated and ignored: the client has one connection and
+                                 one loop thread since 0.2.0. Accepted so that callers
+                                 written for 0.1 (e.g. Parsl's ``EnsembleExecutor``) still
+                                 start.
         """
+        if n_workers is not None:
+            warnings.warn(
+                "ClusterClient(n_workers=...) is deprecated and ignored: the client uses one "
+                "connection and one loop thread",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self._client_id = client_id or f"client-{secrets.token_hex(4)}"
         self._task_buffer_size = task_buffer_size
         self._task_flush_interval = task_flush_interval

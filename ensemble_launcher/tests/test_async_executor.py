@@ -137,6 +137,34 @@ def pool_stdout():
     ex.shutdown()
 
 
+class _App:
+    """Stands in for a decorator that rebinds the module name, as Parsl's ``@python_app``
+    does: ``tripled`` below is this object, so the function itself can't be pickled by name."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+
+def tripled(x):
+    return 3 * x
+
+
+_tripled_function = tripled
+tripled = _App(tripled)
+
+
+@pytest.mark.asyncio
+async def test_by_value_callables_not_importable_by_name(pool):
+    """A function the module rebinds, and a closure: plain pickle can't send either by name.
+    With ``by_value`` (what the worker passes for a `Task` with
+    ``serialize_executable_by_value``, the default) the pool gets them as cloudpickle bytes."""
+    assert await pool.submit(_jr(), _tripled_function, task_args=(4,), by_value=True) == 12
+    offset = 5
+    assert await pool.submit(_jr(), lambda x: x + offset, task_args=(1,), by_value=True) == 6
+    with pytest.raises(Exception, match="pickle"):
+        await pool.submit(_jr(), _tripled_function, task_args=(4,))
+
+
 @pytest.mark.asyncio
 async def test_command_nonzero_exit_fails(pool):
     with pytest.raises(RuntimeError, match="return code 1"):
