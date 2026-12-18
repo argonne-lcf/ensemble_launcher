@@ -306,9 +306,14 @@ def _log_tail(path: str, nlines: int = 20) -> str:
         return ""
 
 
+# Never through a proxy: the server is on this node (an http_proxy in the environment,
+# as on ALCF machines, would send the check to a proxy that can't reach compute nodes).
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _is_healthy(url: str) -> bool:
     try:
-        with urllib.request.urlopen(url, timeout=2) as resp:
+        with _NO_PROXY_OPENER.open(url, timeout=2) as resp:
             return resp.status == 200
     except Exception:
         return False
