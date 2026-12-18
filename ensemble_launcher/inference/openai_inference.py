@@ -1,7 +1,8 @@
 import os
-from typing import Dict
+from typing import Dict, Union
 
-from ensemble_launcher.ensemble.actor import PublicActor, action
+from ensemble_launcher.comm.pipe import ClientConnection, ServerConnection
+from ensemble_launcher.ensemble.actor import Actor, action
 from ensemble_launcher.logging import setup_logger
 
 _ALCF_HTTP_PROXY_ENV = {
@@ -13,18 +14,18 @@ _ALCF_HTTP_PROXY_ENV = {
 }
 
 
-class OpenAIInference(PublicActor):
+class OpenAIInference(Actor):
     def __init__(
         self,
         name: str,
+        conn: Union[ServerConnection, ClientConnection],
         model: str,
         base_url: str,
         api_key: str,
-        transport: str = "zmq",
         http_proxy_env: Dict = _ALCF_HTTP_PROXY_ENV,
-        ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
+        **kwargs,
     ):
-        super().__init__(name, transport, ckpt_dir=ckpt_dir)
+        super().__init__(name, conn, **kwargs)
         self.model = model
         self.base_url = base_url
         self.api_key = api_key

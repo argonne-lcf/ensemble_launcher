@@ -6,10 +6,10 @@ import time
 
 import cloudpickle
 
-from ensemble_launcher.ensemble.actor import PrivateActor, PublicActor, action
+from ensemble_launcher.ensemble.actor import Actor, action
 
 
-class WorkPrivateActor(PrivateActor):
+class WorkActor(Actor):
     @action
     def add(self, a, b):
         return a + b
@@ -31,17 +31,6 @@ class WorkPrivateActor(PrivateActor):
     @action
     async def freeze(self, t):
         time.sleep(t)  # blocks the actor's loop: no heartbeat answers meanwhile
-        return t
-
-
-class WorkPublicActor(PublicActor):
-    @action
-    def add(self, a, b):
-        return a + b
-
-    @action
-    async def slow(self, t):
-        await asyncio.sleep(t)
         return t
 
 

@@ -11,8 +11,13 @@ from typing import Any, Dict, List, Optional, Union
 
 import cloudpickle
 
-from ensemble_launcher.comm.pipe import ClientConnection, find_free_port, get_hsn_ip_cli
-from ensemble_launcher.ensemble.actor import PrivateActor, PublicActor, action
+from ensemble_launcher.comm.pipe import (
+    ClientConnection,
+    ServerConnection,
+    find_free_port,
+    get_hsn_ip_cli,
+)
+from ensemble_launcher.ensemble.actor import Actor, action
 from ensemble_launcher.logging import get_log_dir, setup_logger
 
 from .utils import _build_model_cache, _setup_vllm_file_logging
@@ -236,16 +241,17 @@ class _VLLMOfflineMixin:
                 self._engine = None
 
 
-class VLLMInference(_VLLMOfflineMixin, PublicActor):
+class VLLMInference(_VLLMOfflineMixin, Actor):
+    """vLLM in the actor's process. ``conn``: any connection (see `Actor`)."""
+
     def __init__(
         self,
         name: str,
+        conn: Union[ServerConnection, ClientConnection],
         model: str,
         cache_dir: str,
-        transport: str = "zmq",
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
-        ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
         llm_kwargs: Optional[Dict] = None,
         async_engine: bool = False,
         max_workers: int = 1,
@@ -253,16 +259,11 @@ class VLLMInference(_VLLMOfflineMixin, PublicActor):
     ):
         if llm_kwargs is None:
             llm_kwargs = {"max_model_len": 2048, "tensor_parallel_size": 1}
-        if async_engine:
-            _max_workers = max_workers
-        else:
-            _max_workers = 1
-        PublicActor.__init__(
+        Actor.__init__(
             self,
             name,
-            transport,
-            ckpt_dir=ckpt_dir,
-            max_workers=_max_workers,
+            conn,
+            max_workers=max_workers if async_engine else 1,
             run_in_executor=False,
             **kwargs,
         )
@@ -275,38 +276,9 @@ class VLLMInference(_VLLMOfflineMixin, PublicActor):
             async_engine=async_engine,
         )
 
-
-class PrivateVLLMInference(_VLLMOfflineMixin, PrivateActor):
-    def __init__(
-        self,
-        name: str,
-        model: str,
-        cache_dir: str,
-        client_conn: ClientConnection,
-        use_cached_modelinfo: bool = False,
-        model_info_cache: Optional[str] = None,
-        llm_kwargs: Optional[Dict] = None,
-        async_engine: bool = False,
-        max_workers: int = 1,
-        **kwargs,
-    ):
-        if llm_kwargs is None:
-            llm_kwargs = {"max_model_len": 2048, "tensor_parallel_size": 1}
-        if async_engine:
-            _max_workers = max_workers
-        else:
-            _max_workers = 1
-        PrivateActor.__init__(
-            self, name, client_conn, max_workers=_max_workers, run_in_executor=False, **kwargs
-        )
-        self._init_vllm(
-            model,
-            cache_dir,
-            use_cached_modelinfo=use_cached_modelinfo,
-            model_info_cache=model_info_cache,
-            llm_kwargs=llm_kwargs,
-            async_engine=async_engine,
-        )
+    @action
+    def model(self):
+        return self.model
 
 
 # ---------------------------------------------------------------------------
@@ -452,40 +424,15 @@ class _VLLMOnlineMixin:
         return self.model
 
 
-class OnlineVLLMInference(_VLLMOnlineMixin, PublicActor):
+class OnlineVLLMInference(_VLLMOnlineMixin, Actor):
+    """A vLLM OpenAI-compatible server run by the actor. ``conn``: any connection."""
+
     def __init__(
         self,
         name: str,
+        conn: Union[ServerConnection, ClientConnection],
         model: str,
         cache_dir: str,
-        server_args: Optional[Dict] = None,
-        transport: str = "zmq",
-        use_cached_modelinfo: bool = False,
-        model_info_cache: Optional[str] = None,
-        ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
-        **kwargs,
-    ):
-        if server_args is None:
-            server_args = {}
-        PublicActor.__init__(
-            self, name, transport, ckpt_dir=ckpt_dir, max_workers=1, run_in_executor=False, **kwargs
-        )
-        self._init_vllm_online(
-            model,
-            cache_dir,
-            use_cached_modelinfo=use_cached_modelinfo,
-            model_info_cache=model_info_cache,
-            server_args=server_args,
-        )
-
-
-class PrivateOnlineVLLMInference(_VLLMOnlineMixin, PrivateActor):
-    def __init__(
-        self,
-        name: str,
-        model: str,
-        cache_dir: str,
-        client_conn: ClientConnection,
         server_args: Optional[Dict] = None,
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
@@ -493,9 +440,7 @@ class PrivateOnlineVLLMInference(_VLLMOnlineMixin, PrivateActor):
     ):
         if server_args is None:
             server_args = {}
-        PrivateActor.__init__(
-            self, name, client_conn, max_workers=1, run_in_executor=False, **kwargs
-        )
+        Actor.__init__(self, name, conn, max_workers=1, run_in_executor=False, **kwargs)
         self._init_vllm_online(
             model,
             cache_dir,
@@ -803,59 +748,26 @@ class _MultiNodeVLLMMixin:
             raise RuntimeError(str(e)) from e
         self.logger.info(f"Rank {self._rank}: vLLM init done!")
 
-    async def _setup_rank0_connection(self):
-        raise NotImplementedError
+    # Rank 0 holds the connection and forwards each request to the other ranks, which run
+    # it too (SPMD) but never reply.
 
-    async def _run(self):
-        self._init_runtime()
-        await self.on_start()
-
+    async def _start_loops(self):
         if self._rank == 0:
-            await self._setup_rank0_connection()
-
-        signal_ready = getattr(self, "_signal_ready", None)
-        if callable(signal_ready):
-            self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
-
-        await asyncio.gather(self._recv(), self._send(), self._main_loop())
-
-        await self.on_stop()
-        if self._conn is not None:
-            await self._conn.close()
-
-    async def _recv(self):
-        if self._rank == 0:
-            self.logger.info("Rank 0: Receive loop started (ROUTER + PUB forward).")
-            while not self._stop.is_set():
-                try:
-                    frames = await asyncio.wait_for(self._conn.recv(), timeout=5.0)
-                    sender_id = self._extract_sender(frames)
-                    self.logger.info(f"Received args from {sender_id}")
-                    args = cloudpickle.loads(frames[1])
-                    await self._pub_socket.send(frames[1])
-                    await self._input_queue.put((sender_id, args))
-                except Exception:
-                    pass
+            await super()._start_loops()
         else:
-            self.logger.info(f"Rank {self._rank}: Receive loop started (SUB).")
-            while not self._stop.is_set():
-                try:
-                    raw = await asyncio.wait_for(self._sub_socket.recv(), timeout=5.0)
-                    args = cloudpickle.loads(raw)
-                    await self._input_queue.put((None, args))
-                except Exception:
-                    pass
+            self._main_loop_task = asyncio.create_task(self._main_loop())
 
-    async def _send(self):
+    async def _next_request(self):
         if self._rank == 0:
-            await super()._send()
-        else:
-            self.logger.info(f"Rank {self._rank}: Send loop (drain-only).")
-            while not self._stop.is_set():
-                try:
-                    await asyncio.wait_for(self._output_queue.get(), timeout=5.0)
-                except Exception:
-                    pass
+            peer, req_id, msg = await self._endpoint.recv()
+            await self._pub_socket.send(cloudpickle.dumps((req_id, msg)))
+            return peer, req_id, msg
+        req_id, msg = cloudpickle.loads(await self._sub_socket.recv())
+        return None, req_id, msg
+
+    def _reply(self, peer, action_name, result, req_id, ok):
+        if self._rank == 0:
+            super()._reply(peer, action_name, result, req_id, ok)
 
     async def on_stop(self):
         if self._engine is not None:
@@ -917,13 +829,18 @@ class _MultiNodeVLLMMixin:
             self.logger.error(f"Engine generate failed with exception: {e}")
 
 
-class MultiNodeVLLMInference(_MultiNodeVLLMMixin, PublicActor):
+class MultiNodeVLLMInference(_MultiNodeVLLMMixin, Actor):
+    """vLLM across ranks (``mpiexec``): rank 0 holds ``conn`` and forwards every request
+    to the others over PUB/SUB. ``ckpt_dir``: scratch for the ranks' sync files and the
+    model-info cache."""
+
     def __init__(
         self,
         name: str,
+        conn: Union[ServerConnection, ClientConnection],
         model: str,
         cache_dir: str,
-        transport: str = "zmq",
+        ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
         sync_location: Optional[str] = None,
@@ -942,68 +859,13 @@ class MultiNodeVLLMInference(_MultiNodeVLLMMixin, PublicActor):
                 "tensor_parallel_size": 1,
                 "pipeline_parallel_size": 1,
             }
-        if async_engine:
-            _max_workers = max_workers
-        else:
-            _max_workers = 1
-        PublicActor.__init__(
-            self, name, transport, max_workers=_max_workers, run_in_executor=False, **kwargs
-        )
-        self._init_multinode_vllm(
-            model,
-            cache_dir,
-            self.ckpt_dir,
-            use_cached_modelinfo=use_cached_modelinfo,
-            model_info_cache=model_info_cache,
-            sync_location=sync_location,
-            rank_env=rank_env,
-            local_rank_env=local_rank_env,
-            sync_timeout=sync_timeout,
-            llm_kwargs=llm_kwargs,
-            async_engine=async_engine,
-        )
-
-    async def _setup_rank0_connection(self):
-        self._start_transport()
-        await self._conn.open()
-        os.makedirs(self.ckpt_dir, exist_ok=True)
-        fname = f"{self.ckpt_dir}/{self.name}.ckpt"
-        with open(fname, "w") as f:
-            f.write(self._conn.get_state().serialize())
-        self.logger.info("Rank 0: ROUTER transport ready, checkpoint written.")
-
-
-class PrivateMultiNodeVLLMInference(_MultiNodeVLLMMixin, PrivateActor):
-    def __init__(
-        self,
-        name: str,
-        model: str,
-        cache_dir: str,
-        client_conn: ClientConnection,
-        ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
-        use_cached_modelinfo: bool = False,
-        model_info_cache: Optional[str] = None,
-        sync_location: Optional[str] = None,
-        rank_env: str = "PALS_RANKID",
-        local_rank_env: str = "PALS_LOCAL_RANKID",
-        sync_timeout: float = 60,
-        llm_kwargs: Optional[Dict] = None,
-        async_engine: bool = False,
-        max_workers: int = 1,
-        **kwargs,
-    ):
-        if llm_kwargs is None:
-            llm_kwargs = {
-                "max_model_len": 2048,
-                "tensor_parallel_size": 1,
-                "pipeline_parallel_size": 1,
-            }
-        if async_engine:
-            _max_workers = max_workers
-        else:
-            _max_workers = 1
-        PrivateActor.__init__(
-            self, name, client_conn, max_workers=_max_workers, run_in_executor=False, **kwargs
+        Actor.__init__(
+            self,
+            name,
+            conn,
+            max_workers=max_workers if async_engine else 1,
+            run_in_executor=False,
+            **kwargs,
         )
         self._init_multinode_vllm(
             model,
@@ -1017,16 +879,8 @@ class PrivateMultiNodeVLLMInference(_MultiNodeVLLMMixin, PrivateActor):
             sync_timeout=sync_timeout,
             llm_kwargs=llm_kwargs,
             async_engine=async_engine,
+            gpu_selector=gpu_selector,
         )
-
-    async def _setup_rank0_connection(self):
-        await self._conn.open()
-        self.logger.info("Rank 0: transport ready.")
-
-
-# ---------------------------------------------------------------------------
-# Mixin 4: Online Multi-Node vLLM server (in-process uvicorn + FastAPI of Rank 0. zmq sub on others)
-# ---------------------------------------------------------------------------
 
 
 class SPMDEngineCoreProc:
@@ -1451,39 +1305,29 @@ class _MultiNodeOnlineVLLMMixin:
             raise RuntimeError(str(e)) from e
         self.logger.info(f"Rank {self._rank}: vLLM init done!")
 
-    async def _setup_rank0_connection(self):
-        raise NotImplementedError
+    # Rank 0 holds the connection and serves; the other ranks only wait for its stop.
 
     async def _run(self):
+        if self._rank == 0:
+            await super()._run()
+            return
         self._init_runtime()
         await self.on_start()
+        await self._sub_recv()
+        await self.on_stop()
 
-        if self._rank == 0:
-            await self._setup_rank0_connection()
-            signal_ready = getattr(self, "_signal_ready", None)
-            if callable(signal_ready):
-                self._ready_task = asyncio.create_task(self._signal_ready())  # keep a reference
-            await asyncio.gather(self._recv(), self._send(), self._main_loop())
-            await self.on_stop()
-            if self._conn is not None:
-                await self._conn.close()
-        else:
-            await self._sub_recv()
-            await self.on_stop()
+    async def _finalize_stop(self, peer, req_id=None, reply=True):
+        if self._rank == 0 and self._pub_socket is not None:
+            await self._pub_socket.send(cloudpickle.dumps(("stop",)))
+        await super()._finalize_stop(peer, req_id, reply)
 
     async def _sub_recv(self):
         self.logger.info(f"Rank {self._rank}: SUB recv loop started.")
-        while not self._stop.is_set():
+        while True:
             try:
-                raw = await asyncio.wait_for(self._sub_socket.recv(), timeout=5.0)
-                msg = cloudpickle.loads(raw)
-                if not isinstance(msg, tuple) or len(msg) < 1:
-                    continue
-                if msg[0] == "stop":
-                    self._stop.set()
+                msg = cloudpickle.loads(await self._sub_socket.recv())
+                if isinstance(msg, tuple) and msg and msg[0] == "stop":
                     break
-            except asyncio.TimeoutError:
-                pass
             except Exception as e:
                 self.logger.error(f"Rank {self._rank}: SUB recv error: {e}")
 
@@ -1510,60 +1354,17 @@ class _MultiNodeOnlineVLLMMixin:
             self._zmq_context.term()
 
 
-class MultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PublicActor):
+class MultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, Actor):
+    """A vLLM OpenAI-compatible server across ranks: rank 0 holds ``conn`` and serves; the
+    other ranks wait for its stop. ``ckpt_dir``: scratch for the ranks' sync files and the
+    model-info cache."""
+
     def __init__(
         self,
         name: str,
+        conn: Union[ServerConnection, ClientConnection],
         model: str,
         cache_dir: str,
-        transport: str = "zmq",
-        use_cached_modelinfo: bool = False,
-        model_info_cache: Optional[str] = None,
-        sync_location: Optional[str] = None,
-        rank_env: str = "PALS_RANKID",
-        local_rank_env: str = "PALS_LOCAL_RANKID",
-        sync_timeout: float = 60,
-        gpu_selector: str = "ZE_AFFINITY_MASK",
-        server_kwargs: Optional[Dict] = None,
-        max_workers: int = 1,
-        **kwargs,
-    ):
-        if server_kwargs is None:
-            server_kwargs = {}
-        PublicActor.__init__(
-            self, name, transport, max_workers=max_workers, run_in_executor=False, **kwargs
-        )
-        self._init_multinode_vllm(
-            model,
-            cache_dir,
-            self.ckpt_dir,
-            use_cached_modelinfo=use_cached_modelinfo,
-            model_info_cache=model_info_cache,
-            sync_location=sync_location,
-            rank_env=rank_env,
-            local_rank_env=local_rank_env,
-            sync_timeout=sync_timeout,
-            server_kwargs=server_kwargs,
-            gpu_selector=gpu_selector,
-        )
-
-    async def _setup_rank0_connection(self):
-        self._start_transport()
-        await self._conn.open()
-        os.makedirs(self.ckpt_dir, exist_ok=True)
-        fname = f"{self.ckpt_dir}/{self.name}.ckpt"
-        with open(fname, "w") as f:
-            f.write(self._conn.get_state().serialize())
-        self.logger.info("Rank 0: ROUTER transport ready, checkpoint written.")
-
-
-class PrivateMultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PrivateActor):
-    def __init__(
-        self,
-        name: str,
-        model: str,
-        cache_dir: str,
-        client_conn: ClientConnection,
         ckpt_dir: str = f"{os.getcwd()}/.actor_ckpt",
         use_cached_modelinfo: bool = False,
         model_info_cache: Optional[str] = None,
@@ -1578,9 +1379,7 @@ class PrivateMultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PrivateActo
     ):
         if server_kwargs is None:
             server_kwargs = {}
-        PrivateActor.__init__(
-            self, name, client_conn, max_workers=max_workers, run_in_executor=False, **kwargs
-        )
+        Actor.__init__(self, name, conn, max_workers=max_workers, run_in_executor=False, **kwargs)
         self._init_multinode_vllm(
             model,
             cache_dir,
@@ -1594,7 +1393,3 @@ class PrivateMultiNodeOnlineVLLMInference(_MultiNodeOnlineVLLMMixin, PrivateActo
             server_kwargs=server_kwargs,
             gpu_selector=gpu_selector,
         )
-
-    async def _setup_rank0_connection(self):
-        await self._conn.open()
-        self.logger.info("Rank 0: transport ready.")

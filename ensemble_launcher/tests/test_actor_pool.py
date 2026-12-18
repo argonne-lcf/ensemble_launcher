@@ -6,11 +6,11 @@ import socket
 import uuid
 
 import pytest
-from actor_fixtures import WorkPrivateActor
+from actor_fixtures import WorkActor
 
 from ensemble_launcher.comm.pipe import transport_registry
 from ensemble_launcher.config import LauncherConfig, MPIConfig, SystemConfig
-from ensemble_launcher.ensemble.actor import ActorCallError, ActorLost, PrivateActor, action
+from ensemble_launcher.ensemble.actor import Actor, ActorCallError, ActorLost, action
 from ensemble_launcher.ensemble.actor_pool import ActorPool, AutoscaleConfig
 from ensemble_launcher.orchestrator import AsyncWorker, ClusterClient
 from ensemble_launcher.scheduler.resource import JobResource, NodeResourceList
@@ -18,7 +18,7 @@ from ensemble_launcher.scheduler.resource import JobResource, NodeResourceList
 pytestmark = pytest.mark.core
 
 
-class AddPrivateActor(PrivateActor):
+class AddActor(Actor):
     @action
     def add(self, a, b):
         return a + b
@@ -35,8 +35,8 @@ def test_actor_pool_construction():
 
     pool = ActorPool(
         name="pool",
-        client_conn=client,
-        actor_class=AddPrivateActor,
+        conn=client,
+        actor_class=AddActor,
         autoscale=AutoscaleConfig(min_actors=3, max_actors=3),
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
@@ -44,7 +44,7 @@ def test_actor_pool_construction():
     )
 
     assert pool._autoscale.min_actors == 3
-    assert pool._actor_class is AddPrivateActor
+    assert pool._actor_class is AddActor
     assert pool._actor_kwargs == {}
     assert pool._task_kwargs == {"nnodes": 1, "ppn": 1}
     assert pool._child_handle is None
@@ -63,8 +63,8 @@ def test_actor_pool_create_task():
 
     pool = ActorPool(
         name="pool3",
-        client_conn=client,
-        actor_class=AddPrivateActor,
+        conn=client,
+        actor_class=AddActor,
         autoscale=AutoscaleConfig(min_actors=2, max_actors=2),
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
@@ -130,8 +130,8 @@ async def test_actor_pool_get_status():
 
     pool = ActorPool(
         name="pool_info",
-        client_conn=client,
-        actor_class=AddPrivateActor,
+        conn=client,
+        actor_class=AddActor,
         autoscale=AutoscaleConfig(min_actors=2, max_actors=2),
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
@@ -143,7 +143,7 @@ async def test_actor_pool_get_status():
     cluster_client.start()
     cluster_client.submit(pool_task)
 
-    handle = ActorPool.create_handle(server, default_target_id=f"pool_info:{pool_secret}")
+    handle = ActorPool.create_handle(server, default_actor_id=f"pool_info:{pool_secret}")
     await handle.open()
     await handle.wait_for_ready(expected=1)
 
@@ -168,15 +168,15 @@ async def test_actor_pool_get_status():
 
 
 async def _start_pool(name, ckpt_dir, autoscale=None, **pool_kwargs):
-    """Submit a pool of WorkPrivateActors to the cluster and open a handle that has the
+    """Submit a pool of WorkActors to the cluster and open a handle that has the
     wrapped actor's actions."""
     transport = transport_registry.get("zmq")["transport"]()
     secret = f"{name}_secret"
     server, client = transport.create_child_pipe(f"{name}_parent", secret, name, secret)
     pool = ActorPool(
         name=name,
-        client_conn=client,
-        actor_class=WorkPrivateActor,
+        conn=client,
+        actor_class=WorkActor,
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},
         checkpoint_dir=ckpt_dir,
@@ -187,7 +187,7 @@ async def _start_pool(name, ckpt_dir, autoscale=None, **pool_kwargs):
     cluster_client.start()
     cluster_client.submit(pool.create_task(task_id=f"{name}-task", nnodes=1, ppn=1))
     handle = ActorPool.create_handle(
-        server, default_target_id=f"{name}:{secret}", actor_class=WorkPrivateActor
+        server, default_actor_id=f"{name}:{secret}", actor_class=WorkActor
     )
     await handle.open()
     await asyncio.wait_for(handle.wait_for_ready(expected=1), timeout=60.0)

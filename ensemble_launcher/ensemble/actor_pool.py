@@ -3,14 +3,14 @@ import enum
 import math
 import secrets
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, List, Optional, Type, Union
 
-from ensemble_launcher.comm.pipe import ServerConnection, transport_registry
+from ensemble_launcher.comm.pipe import ClientConnection, ServerConnection, transport_registry
 from ensemble_launcher.ensemble.actor import (
+    Actor,
     ActorCallError,
+    ActorHandle,
     ActorLost,
-    PrivateActor,
-    PrivateActorHandle,
     action,
 )
 
@@ -61,15 +61,19 @@ class Member:
 
     name: str
     launch_number: int  # the pool's launch counter when it was launched (name suffix)
-    target_id: str
+    actor_id: str
     state: MemberState = MemberState.STARTING
     inflight: int = 0
     idle_since: float = 0.0
     watcher: Optional[asyncio.Task] = field(default=None, repr=False)
 
 
-class ActorPool(PrivateActor):
-    """A PrivateActor that runs a pool of child PrivateActors as cluster tasks.
+class ActorPool(Actor):
+    """An Actor that runs a pool of child Actors as cluster tasks.
+
+    The pool answers on its own connection (either kind, like any actor) and reaches its
+    children through an `ActorHandle` on a server connection of its own: each child dials it
+    (fan-out).
 
     A handle made with ``ActorPool.create_handle(conn, actor_class=...)`` has the wrapped
     actor's actions: each call goes to a child with a free slot. The pool starts with
@@ -82,8 +86,8 @@ class ActorPool(PrivateActor):
     def __init__(
         self,
         name: str,
-        client_conn,
-        actor_class: Type[PrivateActor],
+        conn: Union[ServerConnection, ClientConnection],
+        actor_class: Type[Actor],
         actor_kwargs: Dict[str, Any],
         task_kwargs: Dict[str, Any],
         checkpoint_dir: str,
@@ -101,7 +105,13 @@ class ActorPool(PrivateActor):
         child_stop_timeout: float = 30.0,
         **kwargs,
     ):
-        super().__init__(name, client_conn, **kwargs)
+        super().__init__(
+            name,
+            conn,
+            heartbeat_interval=heartbeat_interval,
+            heartbeat_timeout=heartbeat_timeout,
+            **kwargs,
+        )
         self._actor_class = actor_class
         self._checkpoint_dir = checkpoint_dir
         self._checkpoint_timeout = checkpoint_timeout
@@ -111,8 +121,6 @@ class ActorPool(PrivateActor):
         self._child_send_timeout = child_send_timeout
         self._child_send_retries = child_send_retries
         self._child_ready_timeout = child_ready_timeout
-        self._heartbeat_interval = heartbeat_interval
-        self._heartbeat_timeout = heartbeat_timeout
         self._child_orphan_timeout = child_orphan_timeout
         self._child_stop_timeout = child_stop_timeout
 
@@ -122,7 +130,7 @@ class ActorPool(PrivateActor):
         self._actor_kwargs = dict(actor_kwargs)
         self._task_kwargs = dict(task_kwargs)
 
-        self._child_handle: Optional[PrivateActorHandle] = None
+        self._child_handle: Optional[ActorHandle] = None
         self._server_conn: Optional[ServerConnection] = None
         self._transport = None
         self._server_id: Optional[str] = None
@@ -147,16 +155,15 @@ class ActorPool(PrivateActor):
     @classmethod
     def create_handle(
         cls,
-        server_conn: ServerConnection,
-        default_target_id: Optional[str] = None,
-        actor_class: Optional[Type[PrivateActor]] = None,
+        conn: Union[ServerConnection, ClientConnection],
+        actor_class: Optional[Type[Actor]] = None,
         **kwargs,
-    ) -> PrivateActorHandle:
+    ) -> ActorHandle:
         """A handle on the pool. With ``actor_class`` it also has that actor's actions
         (the pool's own win on a name clash, e.g. ``stop``)."""
         sigs = actor_class._build_action_signatures() if actor_class is not None else {}
         sigs.update(cls._build_action_signatures())
-        return PrivateActorHandle(server_conn, sigs, default_target_id=default_target_id, **kwargs)
+        return ActorHandle(conn, sigs, **kwargs)
 
     # ------------------------------------------------------------------ #
     #  Start                                                               #
@@ -181,8 +188,9 @@ class ActorPool(PrivateActor):
             )
             await asyncio.to_thread(self._cluster_client.start)
 
-            self._child_handle = self._actor_class.create_handle(
+            self._child_handle = ActorHandle(
                 self._server_conn,
+                self._actor_class._build_action_signatures(),
                 send_timeout=self._child_send_timeout,
                 send_retries=self._child_send_retries,
                 heartbeat_interval=self._heartbeat_interval,
@@ -227,8 +235,9 @@ class ActorPool(PrivateActor):
         akw = dict(self._actor_kwargs)
         tkw = dict(self._task_kwargs)
 
-        if akw.pop("name", None) is not None:
-            self.logger.warning("actor_kwargs 'name' is ignored: the pool names its children")
+        for key in ("name", "conn"):
+            if akw.pop(key, None) is not None:
+                self.logger.warning(f"actor_kwargs {key!r} is ignored: the pool sets it")
         name = f"{self._name}-child-{k}"
 
         _, client = self._transport.create_child_pipe(
@@ -238,9 +247,7 @@ class ActorPool(PrivateActor):
             self._server_secret,
             req_res=self._req_res,
         )
-        akw["client_conn"] = client
-        akw["name"] = name
-        child = self._actor_class(**akw)
+        child = self._actor_class(name=name, conn=client, **akw)
         child.orphan_timeout = self._child_orphan_timeout
 
         task_id = tkw.pop("task_id", name)
@@ -249,7 +256,7 @@ class ActorPool(PrivateActor):
         )
         self._cluster_client.submit(task)
 
-        member = Member(name=name, launch_number=k, target_id=f"{name}:{self._server_secret}")
+        member = Member(name=name, launch_number=k, actor_id=f"{name}:{self._server_secret}")
         self._members[name] = member
         member.watcher = self._spawn(self._watch_member(member))
         self.logger.info(f"launched {name}")
@@ -261,7 +268,7 @@ class ActorPool(PrivateActor):
         `stop` (retired), stopped answering heartbeats, or was not ready within
         ``child_ready_timeout`` (the handle's ``ready_timeout``)."""
         try:
-            await self._child_handle.wait_actor_ready(m.target_id)
+            await self._child_handle.wait_actor_ready(m.actor_id)
         except ActorLost:
             pass  # never became ready: `lost` below returns at once
         else:
@@ -271,7 +278,7 @@ class ActorPool(PrivateActor):
                 self.logger.info(f"{m.name} ready")
                 for _ in range(self._autoscale.max_inflight_per_actor):
                     self._free_slots_by_child.put_nowait(m.name)
-        reason = await self._child_handle.lost(m.target_id)
+        reason = await self._child_handle.lost(m.actor_id)
         if m.state is MemberState.RETIRING:  # we stopped it: not a loss
             self.logger.info(f"{m.name} retired")
             self._remove_member(m)
@@ -287,7 +294,7 @@ class ActorPool(PrivateActor):
             return
         if m.watcher is not None and m.watcher is not asyncio.current_task():
             m.watcher.cancel()
-        self._child_handle.forget(m.target_id)
+        self._child_handle.forget(m.actor_id)
         self._server_conn.remove_expected_remote(m.name)
         self._wake_scaler_loop()
 
@@ -298,7 +305,7 @@ class ActorPool(PrivateActor):
         m.state = MemberState.RETIRING  # (callers may have set it already)
         self.logger.info(f"retiring {m.name}")
         try:
-            await self._child_handle.call_action("stop", target_id=m.target_id)
+            await self._child_handle.call_action("stop", actor_id=m.actor_id)
         except Exception as e:
             self.logger.warning(f"stopping {m.name} failed: {e!r}")
 
@@ -325,7 +332,7 @@ class ActorPool(PrivateActor):
         m.inflight += 1
         try:
             return await self._child_handle.call_action(
-                action_name, args, kwargs, target_id=m.target_id
+                action_name, args, kwargs, actor_id=m.actor_id
             )
         finally:
             m.inflight -= 1
@@ -334,7 +341,7 @@ class ActorPool(PrivateActor):
             if self._is_ready(m.name):
                 self._free_slots_by_child.put_nowait(m.name)
 
-    async def _invoke(self, target_id: str, req_id: str, msg):
+    async def _invoke(self, peer: str, req_id: str, msg):
         """Actions the pool has run here; the wrapped actor's go to a child (outside the
         pool's own worker slots: forwarding only awaits)."""
         action_name, args, kwargs = msg
@@ -342,17 +349,17 @@ class ActorPool(PrivateActor):
             action_name in type(self).__actions__
             or action_name not in self._actor_class.__actions__
         ):
-            return await super()._invoke(target_id, req_id, msg)
+            return await super()._invoke(peer, req_id, msg)
         self._calls += 1
         try:
             m = await self._acquire_slot()
             result = await self._call_member(m, action_name, args or (), kwargs)
         except ActorCallError as e:
-            self._queue_reply(target_id, action_name, e.info, req_id, False)
+            self._reply(peer, action_name, e.info, req_id, False)
             return
         finally:
             self._calls -= 1
-        self._queue_reply(target_id, action_name, result, req_id, True)
+        self._reply(peer, action_name, result, req_id, True)
 
     # ------------------------------------------------------------------ #
     #  Scaling                                                             #
@@ -453,7 +460,7 @@ class ActorPool(PrivateActor):
             m.inflight += 1  # a busy actor is never retired by the load loop
             try:
                 return await self._child_handle.call_action(
-                    action_name, args, kwargs, target_id=m.target_id
+                    action_name, args, kwargs, actor_id=m.actor_id
                 )
             finally:
                 m.inflight -= 1

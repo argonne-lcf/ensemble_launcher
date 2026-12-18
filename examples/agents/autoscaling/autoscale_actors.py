@@ -34,7 +34,7 @@ async def experiment(ckpt_dir: str):
     server, client_conn = transport.create_child_pipe("creator", secret, "pool", secret)
     pool = ActorPool(
         name="pool",
-        client_conn=client_conn,
+        conn=client_conn,
         actor_class=TestActor,
         actor_kwargs={},
         task_kwargs={"nnodes": 1, "ppn": 1},  # each child's task
@@ -42,7 +42,7 @@ async def experiment(ckpt_dir: str):
         autoscale=AutoscaleConfig(min_actors=1, max_actors=MAX_ACTORS, idle_timeout=IDLE_TIMEOUT),
     )
     pool_id = f"pool:{secret}"
-    handle = ActorPool.create_handle(server, default_target_id=pool_id, actor_class=TestActor)
+    handle = ActorPool.create_handle(server, default_actor_id=pool_id, actor_class=TestActor)
 
     samples, marks = [], []
     loop = asyncio.get_running_loop()

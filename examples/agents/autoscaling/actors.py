@@ -3,10 +3,10 @@ process pool ships it with plain pickle, which can't find a class defined in ``_
 
 import time
 
-from ensemble_launcher.ensemble.actor import PrivateActor, action
+from ensemble_launcher.ensemble.actor import Actor, action
 
 
-class TestActor(PrivateActor):
+class TestActor(Actor):
     @action
     def act(self, duration: float) -> float:
         time.sleep(duration)

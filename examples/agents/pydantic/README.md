@@ -20,7 +20,7 @@ A multi-agent example using [pydantic-ai](https://ai.pydantic.dev/) and Ensemble
                                                  OnlineVLLMInference Actor
 ```
 
-1. **OnlineVLLMInference** — launches a vLLM server as a `PublicActor`; exposes `get_address()` and `model()` actions.
+1. **OnlineVLLMInference** — launches a vLLM server as an `Actor`; exposes `get_address()` and `model()` actions.
 2. **JokeGenerationAgent** — wraps a pydantic-ai `Agent` that generates jokes via the vLLM server.
 3. **JokeSelectionAgent** — wraps a pydantic-ai `Agent` with `generate_jokes` registered as a tool. The LLM decides when to call the tool, the tool call is routed over ZMQ to the Generator, and the result is returned to the Selector for final selection.
 

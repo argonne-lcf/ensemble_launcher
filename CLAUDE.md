@@ -44,11 +44,9 @@ inside a test file is therefore invisible to the node. Put fixture policies in a
 module (see `tests/policy_fixtures.py`) and point the child at it with
 `EL_EXTERNAL_POLICY_PATH` / `EL_EXTERNAL_POLICY_MODULE`.
 
-Default scratch directories clean up after themselves: a `PublicActor`'s
-`.actor_ckpt_<hex>` is made in its own process when it runs and removed when it stops,
-and `AsyncMPIExecutor`'s `.mpi_tmp_<uuid>` is removed on `shutdown` / `ashutdown`
-(directories you pass in are kept). A killed run still leaves them, and tests that drive
-an actor's internals by hand (`test_actor.py`) write their own. `task-N/` from
+Default scratch directories clean up after themselves: `AsyncMPIExecutor`'s
+`.mpi_tmp_<uuid>` is removed on `shutdown` / `ashutdown` (directories you pass in are
+kept). A killed run still leaves them. `task-N/` from
 `test_async_worker.py`'s working-directory test is never cleaned up. The `task-N/` ones contain a *copy of the test file*, so an
 interrupted run breaks the next collection with `import file mismatch`. Clear them with
 `rm -rf task-[0-9]*` before re-running.
@@ -453,35 +451,61 @@ Orchestrator nodes follow a hierarchical naming scheme:
 
 `ClusterClient(node_id="global")` auto-resolves to the root master by reading checkpoints.
 
-### Actors (`ensemble_launcher/ensemble/actor.py`)
+### Actors (`ensemble_launcher/ensemble/`: `actor.py`, `peer_endpoint.py`, `actor_pool.py`)
 
 Long-lived stateful objects addressable from outside the run, independent of the task tree.
 
-- `@action` marks a method as remotely callable; `@actor` turns a function into a `PublicActor`.
-- `PublicActor` runs its own process **and its own event loop**, binds a dedicated ZMQ
-  ROUTER, and publishes the address to `<ckpt_dir>/<name>.ckpt`. `PrivateActor` is scoped
-  to the run instead of being externally discoverable.
-- `create_handle()` returns an `ActorHandle` (DEALER) that discovers the actor from that
-  ckpt file. Both handles share `_HandleBase` (calls, send/recv loops, heartbeats).
-- **Calls are matched by request id.** The uuid pickled with each request is its id; the
-  actor replies `(action, result, req_id, ok)` and `handle.call_action(...)` (what the action
-  proxies use) resolves that call's future. An action that raises replies `ok=False` with its
-  error (type, message, traceback tail) and the caller gets `ActorCallError`. Handles have
-  no raw `send` / `recv` and actors take no batches (lists of calls): run calls side by side
-  (`asyncio.gather`); calls queued for one actor leave in one ZMQ message anyway.
-- **Heartbeats live in the actor classes, not the comm layer** (both kinds): every
-  `heartbeat_interval` a handle pings each actor it watches (`PrivateActorHandle`: every
-  ready actor; `ActorHandle`: its one actor), the actor answers from its own event loop, and
-  an actor not heard from for `heartbeat_timeout` is lost: its pending calls fail with
-  `ActorLost`, `await handle.lost(id)` returns, `alive(id)` is False (a later answer clears
-  it). A `PrivateActorHandle` with `ready_timeout` also declares lost an actor it waits
-  for that hasn't signalled ready that long after the first wait (a failed start). Sentinels
-  skip dedup and never reach `_invoke`. An action that blocks the actor's loop
-  (`run_in_executor=False`, or sync code in an `async def`) stops the answers, so it must
-  finish within `heartbeat_timeout`. A `PrivateActor` stops itself when nothing came from its
-  handle for `orphan_timeout` (default 30 s; so a handle made with `heartbeat_interval=None`
-  must call it more often than that); a `PublicActor` outlives its handles.
-- `ActorPool` runs child `PrivateActor`s as cluster tasks. A handle made with
+**Role and topology are separate.** The *role* is who calls (`ActorHandle`) and who answers
+(`Actor`, always to the peer a request came from). The *topology* is who binds: **fan-in**
+(the actor has a server connection, many handles dial it) or **fan-out** (the handle has a
+server connection, many actors dial it). Both classes take **a connection, server or
+client**; nothing is public or private, and neither class looks at the connection kind.
+That lives in one place, the internal **`_PeerEndpoint(conn)`** (`peer_endpoint.py`, not
+exported), which each side owns:
+- `send(peer, data)` / `recv() -> (peer, msg_id, data)`, batching (priority queue, grouped
+  per peer, groups sent side by side), `send_retries`, dedup by msg id (LRU 10 000). A
+  `None` peer means `default_peer`; with no default `send` raises ValueError (a client
+  endpoint's default is its one peer, named `"{remote_identity}:{remote_secret}"`; server
+  peers are keyed by sender identity, `"name:secret"`). Wire frames are
+  `cloudpickle((msg_id, data))`.
+- **Ready = heard from.** A client endpoint says hello (a ping) on open and repeats it each
+  tick until answered; a server endpoint answers a new (or recovered) peer at once. So
+  whoever dialed learns the other side is up, in both topologies -- no ready sentinel, no
+  discovery file. `ready_timeout`: a peer waited for (`wait_ready`) and not heard from in
+  time is lost (`"not ready after Ns"`).
+- **Symmetric liveness.** Every `heartbeat_interval` each side pings its peers and answers
+  pings with pongs (so a side's timeout depends only on its own settings). Silent for
+  `heartbeat_timeout` -> lost (`on_peer_lost`, `lost(peer)`); anything heard later makes it
+  ready again. A server stops pinging a lost peer; messages that fail to send to a lost or
+  forgotten peer are dropped, not retried for ever. `forget(peer)` ignores it for good but
+  keeps why it was lost.
+- `@action` marks a method as remotely callable; `actor(fn)` returns an `Actor` subclass with
+  a `call` action. `Actor(name, conn, ...)` runs its own process and event loop (`__call__`,
+  or `create_task` for the cluster); the endpoint is built in that process (`_init_runtime`).
+  Hooks for subclasses: `_start_loops`, `_next_request`, `_reply` (multi-node vLLM: only
+  rank 0 opens the connection and forwards requests to the other ranks over PUB/SUB).
+- `Actor.create_handle(conn, default_actor_id=..., ...)` gives an `ActorHandle` with the
+  class's actions as methods taking `actor_id=` (needed on a server connection unless
+  `default_actor_id` is set).
+- **Calls are matched by request id** (= the msg id). The actor replies `(action, result,
+  req_id, ok)`; an action that raises replies `ok=False` with its error (type, message,
+  traceback tail) and the caller gets `ActorCallError`; a lost actor fails its pending calls
+  with `ActorLost`. Run calls side by side (`asyncio.gather`); calls queued for one actor
+  leave in one ZMQ message. A successful `stop` marks the actor lost (`"stopped"`) and
+  forgotten.
+- An action that blocks the actor's loop (`run_in_executor=False`, or sync code in an
+  `async def`) stops its pings and pongs, so it must finish within the peers'
+  `heartbeat_timeout`.
+- `orphan_timeout` (default None): the actor stops when no peer has been heard from for that
+  long (pings count, so: no live peer). Same rule in both topologies.
+- **Hosting.** A server connection's address is fixed when it is made, before the actor is
+  shipped. An actor submitted to the cluster (host unknown) should therefore be fan-out:
+  it dials a server the caller owns, as `ActorPool` does. Fan-in fits when the actor's host
+  is known (local runs, or the process that made the connection).
+- `ActorPool(name, conn, actor_class, ...)` is an `Actor` that runs child actors as
+  cluster tasks: it answers on its own connection (either kind) and reaches its children
+  through an `ActorHandle` on its own server, each child dialing it via `create_child_pipe`
+  (fan-out). A handle made with
   `ActorPool.create_handle(conn, actor_class=...)` has the wrapped actor's actions; each call
   takes a free call slot (`_free_slots_by_child`: a queue holding a child's name once per
   free slot -- a semaphore whose permits say which child; a child that leaves stops putting
@@ -503,16 +527,15 @@ Long-lived stateful objects addressable from outside the run, independent of the
   Note: a child that kills its own process breaks the worker's `ProcessPoolExecutor`, which
   then kills every pool process (the ActorPool's included).
 
-`PolicyEndpoint` deliberately mirrors this architecture — see the next section for where
-it differs.
+`PolicyEndpoint` resembles a fan-in actor — see the next section for where it differs.
 
 ### Policy state and `PolicyClient`
 
 Lets an external controller read and retune scheduling-policy state mid-run, so policies
 can react to *workflow* state and not just the `SchedulerState` they are handed per call.
 
-- **`PolicyEndpoint`** (`orchestrator/policy_endpoint.py`) — one per node. Same shape as
-  `PublicActor` (dedicated ROUTER, address + secret written to
+- **`PolicyEndpoint`** (`orchestrator/policy_endpoint.py`) — one per node. Same shape as a
+  fan-in `Actor` (dedicated ROUTER, here with address + secret written to
   `{node}_policy.ckpt` / `{node}_policy_secret`) with one deliberate difference: **it has no
   event loop of its own**. Its serve coroutine is an `asyncio.create_task` on the
   orchestrator's existing loop, and `apply()` is fully synchronous — which is what makes a

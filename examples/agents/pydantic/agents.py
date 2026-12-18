@@ -15,12 +15,11 @@ class JokeGenerationAgent(Actor):
     def __init__(
         self,
         name,
-        transport="zmq",
+        conn,
         llm_address: str = "localhost:8000",
         llm_model: str = "EMPTY",
-        ckpt_dir=...,
     ):
-        super().__init__(name, transport, ckpt_dir)
+        super().__init__(name, conn)
         self._pydantic_agent = None
         self._model = llm_model
         self._remote_address = llm_address
@@ -54,13 +53,14 @@ class JokeSelectionAgent(Actor):
     def __init__(
         self,
         name,
-        transport="zmq",
+        conn,
         llm_address="localhost:8000",
         llm_model="EMPTY",
         generation_agent_handle: Optional[ActorHandle] = None,
-        ckpt_dir=...,
     ):
-        super().__init__(name, transport, ckpt_dir)
+        """``generation_agent_handle``: a handle on the generator, opened in this actor's
+        process (its connection binds or dials from here)."""
+        super().__init__(name, conn)
         self._pydantic_agent = None
         self._generation_agent_handle = generation_agent_handle
         self._remote_address = llm_address

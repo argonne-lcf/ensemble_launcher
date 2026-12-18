@@ -1,5 +1,5 @@
 """ActorPool autoscaling with vLLM engines: send bursts of generate calls through a pool of
-`PrivateVLLMInference` actors and record how many engines it runs over time, then plot it
+`VLLMInference` actors and record how many engines it runs over time, then plot it
 (``actors_vs_time.png`` / ``.csv`` in ``OUTPUT_DIR``).
 
 Everything comes from the environment (set by ``sub_inference_aurora.sh``):
@@ -29,7 +29,7 @@ from ensemble_launcher.comm.pipe import transport_registry
 from ensemble_launcher.config import aurora_config, polaris_config
 from ensemble_launcher.ensemble.actor_pool import ActorPool, AutoscaleConfig
 from ensemble_launcher.helper_functions import get_gpus, get_nodes
-from ensemble_launcher.inference import PrivateVLLMInference, default_inference_launcher_config
+from ensemble_launcher.inference import VLLMInference, default_inference_launcher_config
 from ensemble_launcher.loop import run
 from ensemble_launcher.orchestrator import ClusterClient
 
@@ -60,8 +60,8 @@ async def experiment(ckpt_dir: str, max_actors: int, cpus_per_engine: int):
     )
     pool = ActorPool(
         name="pool",
-        client_conn=client_conn,
-        actor_class=PrivateVLLMInference,
+        conn=client_conn,
+        actor_class=VLLMInference,
         actor_kwargs={
             "model": MODEL,
             "cache_dir": CACHE_DIR,
@@ -87,9 +87,7 @@ async def experiment(ckpt_dir: str, max_actors: int, cpus_per_engine: int):
         child_ready_timeout=ENGINE_READY_TIMEOUT,
     )
     pool_id = f"pool:{secret}"
-    handle = ActorPool.create_handle(
-        server, default_target_id=pool_id, actor_class=PrivateVLLMInference
-    )
+    handle = ActorPool.create_handle(server, default_actor_id=pool_id, actor_class=VLLMInference)
     sampling_params = {"max_tokens": MAX_OUTPUT_TOKENS}
 
     samples, marks = [], []

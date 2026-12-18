@@ -1,8 +1,8 @@
 """Serve a node's scheduling-policy state to external ``PolicyClient``s.
 
-Architecturally this mirrors ``PublicActor`` (``ensemble_launcher/ensemble/actor.py``):
-a dedicated ZMQ ROUTER whose address is published to a checkpoint file, discovered
-from disk by a DEALER-based client. The one deliberate difference is that a policy
+Architecturally this resembles a fan-in ``Actor`` (``ensemble_launcher/ensemble/actor.py``):
+a dedicated ZMQ ROUTER that clients dial, here with its address published to a checkpoint
+file and discovered from disk by a DEALER-based client. The one deliberate difference is that a policy
 has no event loop of its own -- the serve coroutine is scheduled onto the
 orchestrator's existing loop, so policy mutations happen on the same loop that makes
 scheduling decisions. That is what makes the atomicity argument in :meth:`apply` hold.
@@ -12,11 +12,10 @@ Wire format -- a single cloudpickled frame each way:
     request:  (request_id, op, params)      op in {"get", "set"}
     reply:    (request_id, ok, payload)
 
-Replies are correlated by the explicit ``request_id``, not by operation name. This is
-the other deliberate departure from the actor layer: ``ActorHandle`` demuxes into
-per-action FIFO queues and so mismatches replies under concurrent same-action calls.
+Replies are correlated by the explicit ``request_id``, not by operation name (the actor
+layer does the same: its request id is the message id).
 
-Unlike ``PublicActor`` there is no ``msg_id`` in the envelope -- the endpoint runs with
+Unlike the actor layer (``_PeerEndpoint``) there is no ``msg_id`` in the envelope -- the endpoint runs with
 ``req_res=True``, and in that mode the connection's recv loop strips the id and ACKs
 before handing the payload up.
 """
@@ -134,7 +133,7 @@ class PolicyEndpoint:
             )
 
         self._transport = self._transport_classes["transport"]()
-        # req_res=True, unlike PublicActor: the connection's recv loop (and with it
+        # req_res=True, unlike the actor layer's default: the connection's recv loop (and with it
         # all sender bookkeeping) only runs in req_res mode, and it buys ACK-based
         # retry for replies.
         self._conn = self._transport.get_server_connection(
