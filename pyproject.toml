@@ -62,6 +62,9 @@ Issues = "https://github.com/argonne-lcf/ensemble_launcher/issues"
 [tool.setuptools.packages.find]
 include = ["ensemble_launcher*"]
 
+[tool.setuptools.package-data]
+ensemble_launcher = ["inference/*.sh"]
+
 [tool.ruff]
 line-length = 100
 

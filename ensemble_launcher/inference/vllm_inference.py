@@ -2,11 +2,14 @@ import asyncio
 import multiprocessing as mp
 import os
 import random
+import signal
 import socket
 import tempfile
 import time
+import urllib.request
 import uuid
 from glob import glob
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import cloudpickle
@@ -117,6 +120,22 @@ def _create_engine(
         raise RuntimeError(str(e)) from e
 
 
+def _server_args_to_cli(server_args: Dict) -> List[str]:
+    """``{"tensor_parallel_size": 2, "enforce_eager": True}`` -> vLLM CLI flags."""
+    cli = []
+    for key, value in server_args.items():
+        arg_key = f"--{key.replace('_', '-')}"
+        if isinstance(value, bool):
+            if value:
+                cli.append(arg_key)
+        elif isinstance(value, list):
+            cli.append(arg_key)
+            cli.extend(str(v) for v in value)
+        else:
+            cli.extend([arg_key, str(value)])
+    return cli
+
+
 def _create_online_engine(snapshots, server_args: Optional[Dict] = None, engine_cls=None):
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.engine.async_llm_engine import AsyncLLMEngine
@@ -128,17 +147,7 @@ def _create_online_engine(snapshots, server_args: Optional[Dict] = None, engine_
     if engine_cls is None:
         engine_cls = AsyncLLMEngine
 
-    cli_overrides = []
-    for key, value in server_args.items():
-        arg_key = f"--{key.replace('_', '-')}"
-        if isinstance(value, bool):
-            if value:
-                cli_overrides.append(arg_key)
-        elif isinstance(value, list):
-            cli_overrides.append(arg_key)
-            cli_overrides.extend(str(v) for v in value)
-        else:
-            cli_overrides.extend([arg_key, str(value)])
+    cli_overrides = _server_args_to_cli(server_args)
 
     parser = FlexibleArgumentParser()
     parser = make_arg_parser(parser)
@@ -282,8 +291,27 @@ class VLLMInference(_VLLMOfflineMixin, Actor):
 
 
 # ---------------------------------------------------------------------------
-# Mixin 2: Online vLLM server (in-process uvicorn + FastAPI)
+# Mixin 2: Online vLLM server (`vllm serve` in a subprocess)
 # ---------------------------------------------------------------------------
+
+_SERVE_SCRIPT = Path(__file__).with_name("serve_vllm.sh")
+_SERVER_STOP_TIMEOUT = 30.0
+
+
+def _log_tail(path: str, nlines: int = 20) -> str:
+    try:
+        with open(path, errors="replace") as f:
+            return "".join(f.readlines()[-nlines:])
+    except OSError:
+        return ""
+
+
+def _is_healthy(url: str) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=2) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
 
 
 class _VLLMOnlineMixin:
@@ -299,15 +327,23 @@ class _VLLMOnlineMixin:
             server_args = {}
         self.model = model
         self.cache_dir = cache_dir
-        self._engine = None
-        self._args = None
-        self._serve_task = None
+        self._proc: Optional[asyncio.subprocess.Process] = None
+        self._proc_watch: Optional[asyncio.Task] = None
         self._use_cached_modelinfo = use_cached_modelinfo
         self._model_info_cache = model_info_cache
         self.server_args = server_args
         self.server_args["served_model_name"] = self.model
         if self._use_cached_modelinfo:
             assert model_info_cache is not None, "model_info_cache can't be None"
+
+    def _serve_command(self, snapshot: str) -> List[str]:
+        return [
+            "bash",
+            str(_SERVE_SCRIPT),
+            snapshot,
+            "--trust-remote-code",
+            *_server_args_to_cli(self.server_args),
+        ]
 
     async def on_start(self):
         if self.logger is None:
@@ -341,79 +377,68 @@ class _VLLMOnlineMixin:
         self.server_args["host"] = self._hostname
         self.server_args["port"] = self.port
 
-        self.logger.info("Before starting engine")
-        if self._engine is None:
-            self._args, self._engine = _create_online_engine(snapshots, self.server_args)
+        # The server inherits the environment `_setup_env` set up (model-info cache, ports,
+        # vLLM's log config).
+        cmd = self._serve_command(snapshots[0])
+        log_dir = get_log_dir("vllm")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, f"vllm_{self._name}.server.log")
+        self.logger.info(f"Starting vLLM server: {' '.join(cmd)} (output: {log_path})")
+        with open(log_path, "ab") as log:
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=log, stderr=asyncio.subprocess.STDOUT, start_new_session=True
+            )
 
+        health_url = f"http://{self._hostname}:{self.port}/health"
+        wait_exit = asyncio.ensure_future(self._proc.wait())
         try:
-            self.logger.info("Starting build_and_serve import")
-            from vllm.entrypoints.openai.api_server import build_and_serve
-        except Exception:
-            self.logger.warning("Installed vllm does not have build_and_serve using custom")
+            while not await asyncio.to_thread(_is_healthy, health_url):
+                done, _ = await asyncio.wait({wait_exit}, timeout=1.0)
+                if done:
+                    raise RuntimeError(
+                        f"vLLM server exited with code {self._proc.returncode} before it was "
+                        f"ready; last output:\n{_log_tail(log_path)}"
+                    )
+        except BaseException:
+            wait_exit.cancel()
+            await self._kill_server()
+            raise
+        wait_exit.cancel()
 
-            import vllm.envs as envs  # isort: skip
-            from vllm.entrypoints.openai.api_server import build_app, init_app_state, serve_http
-
-            async def build_and_serve(engine_client, listen_address, sock, args, **uvicorn_kwargs):
-                app = build_app(args)
-                await init_app_state(engine_client, app.state, args)
-                return await serve_http(
-                    app,
-                    sock=sock,
-                    enable_ssl_refresh=args.enable_ssl_refresh,
-                    host=args.host,
-                    port=args.port,
-                    log_level=args.uvicorn_log_level,
-                    access_log=not args.disable_uvicorn_access_log,
-                    timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
-                    ssl_keyfile=args.ssl_keyfile,
-                    ssl_certfile=args.ssl_certfile,
-                    ssl_ca_certs=args.ssl_ca_certs,
-                    ssl_cert_reqs=args.ssl_cert_reqs,
-                    ssl_ciphers=args.ssl_ciphers,
-                    h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
-                    h11_max_header_count=args.h11_max_header_count,
-                    **uvicorn_kwargs,
-                )
-
-        from vllm.reasoning import ReasoningParserManager
-        from vllm.tool_parsers import ToolParserManager
-
-        if (
-            getattr(self._args, "tool_parser_plugin", None)
-            and len(self._args.tool_parser_plugin) > 3
-        ):
-            ToolParserManager.import_tool_parser(self._args.tool_parser_plugin)
-
-        if (
-            getattr(self._args, "reasoning_parser_plugin", None)
-            and len(self._args.reasoning_parser_plugin) > 3
-        ):
-            ReasoningParserManager.import_reasoning_parser(self._args.reasoning_parser_plugin)
-
-        self._serve_task = asyncio.create_task(
-            build_and_serve(self._engine, None, None, self._args)
-        )
-
-        def _serve_done(task):
-            if task.cancelled():
-                self.logger.info("serve task cancelled")
-            elif task.exception():
-                self.logger.error(f"serve task failed: {task.exception()}")
-            else:
-                self.logger.info("serve task finished")
-
-        self._serve_task.add_done_callback(_serve_done)
-
+        self._proc_watch = asyncio.create_task(self._watch_server(log_path))
         self.logger.info(f"vLLM server ready at {self._hostname}:{self.port}")
 
+    async def _watch_server(self, log_path: str):
+        """The server died on its own: stop the actor, so its callers see it lost."""
+        code = await self._proc.wait()
+        self.logger.error(
+            f"vLLM server exited with code {code}; stopping. Last output:\n{_log_tail(log_path)}"
+        )
+        self._proc_watch = None  # `_finalize_stop` -> `on_stop` must not cancel this task
+        await self._finalize_stop(None, reply=False)
+
+    async def _kill_server(self):
+        """SIGTERM the server's process group (vLLM and its engine/worker processes), then
+        SIGKILL what is left after `_SERVER_STOP_TIMEOUT`."""
+        proc, self._proc = self._proc, None
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), _SERVER_STOP_TIMEOUT)
+            except asyncio.TimeoutError:
+                self.logger.warning("vLLM server ignored SIGTERM; killing it")
+                os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+        except ProcessLookupError:
+            pass
+
     async def on_stop(self):
-        if self._serve_task is not None:
-            self._serve_task.cancel()
-            self._serve_task = None
-        if self._engine is not None:
-            self._engine.shutdown()
-            self._engine = None
+        if self._proc_watch is not None:
+            self._proc_watch.cancel()
+            self._proc_watch = None
+        await self._kill_server()
 
     @action
     def get_address(self):
