@@ -17,6 +17,7 @@ from ensemble_launcher.config import MPIConfig
 from ensemble_launcher.scheduler.resource import JobResource, NodeResourceList
 
 from .utils import (
+    _env_safe_hostname,
     executor_registry,
     gen_affinity_bash_script_1,
     gen_affinity_bash_script_2,
@@ -184,7 +185,7 @@ class AsyncMPIExecutor(Executor):
                     for nid, node in enumerate(job_resource.nodes):
                         env.update(
                             {
-                                f"AVAILABLE_GPUS_{node}": ",".join(
+                                f"AVAILABLE_GPUS_{_env_safe_hostname(node)}": ",".join(
                                     [str(i) for i in job_resource.resources[nid].gpus]
                                 )
                             }
