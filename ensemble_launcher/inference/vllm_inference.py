@@ -15,6 +15,8 @@ from ensemble_launcher.comm.pipe import ClientConnection, find_free_port, get_hs
 from ensemble_launcher.ensemble.actor import PrivateActor, PublicActor, action
 from ensemble_launcher.logging import get_log_dir, setup_logger
 
+from ensemble_launcher.executors.utils import _env_safe_hostname
+
 from .utils import _build_model_cache, _setup_vllm_file_logging
 
 # ---------------------------------------------------------------------------
@@ -631,7 +633,7 @@ async def _set_multinode_env(
     logger.info("after setting local rank")
     os.environ.pop(gpu_selector, None)
     os.environ[gpu_selector] = os.environ.get(
-        f"AVAILABLE_GPUS_{socket.gethostname()}",
+        f"AVAILABLE_GPUS_{_env_safe_hostname(socket.gethostname())}",
         os.environ.get(
             "AVAILABLE_GPUS",
             ",".join(map(str, list(range(tensor_parallel_size)))),

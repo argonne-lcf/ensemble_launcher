@@ -1,10 +1,27 @@
 import functools
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 import cloudpickle
 
 logger = logging.getLogger(__name__)
+
+
+_ENV_NAME_INVALID = re.compile(r"[^A-Za-z0-9_]")
+
+
+def _env_safe_hostname(hostname: str) -> str:
+    """Replace every character outside ``[A-Za-z0-9_]`` with ``_`` so a hostname can
+    be the suffix of a shell identifier (e.g. ``AVAILABLE_GPUS_<host>``). HPC
+    hostnames like Polaris (``x3001c0s13b0n0.hsn.cm.polaris.alcf.anl.gov``) or
+    Aurora (``aurora-node-01``) otherwise contain ``.``/``-`` that ``export`` and
+    parameter expansion reject. The bash consumer in ``gen_affinity_bash_script_2``
+    applies the identical normalization ``${h//[!a-zA-Z0-9_]/_}``; the
+    ``AVAILABLE_GPUS_`` prefix already starts with a letter, so a leading-digit
+    host still yields a valid shell identifier.
+    """
+    return _ENV_NAME_INVALID.sub("_", hostname)
 
 
 def _call_cloudpickled(blob: bytes, *args, **kwargs):
@@ -208,8 +225,11 @@ def gen_affinity_bash_script_2(num_gpus: int, num_ranks: int, gpu_selector: str)
         "#!/bin/bash",
         "##get the hostname",
         "hname=$(hostname)",
+        "##sanitize to a valid shell identifier (mirrors _env_safe_hostname)",
+        r'safe_hname="${hname//[!a-zA-Z0-9_]/_}"',
         "##get the free gpus from the environment variable",
-        r'IFS="," read -ra my_free_gpus <<< "${AVAILABLE_GPUS_${hname}}"',
+        r'var="AVAILABLE_GPUS_${safe_hname}"',
+        r'IFS="," read -ra my_free_gpus <<< "${!var}"',
         "# Get the RankID from different launcher",
         "if [[ -v MPI_LOCALRANKID ]]; then",
         "   _MPI_RANKID=$MPI_LOCALRANKID ",
